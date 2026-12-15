@@ -78,7 +78,12 @@ function OutlineRow(props: { entry: TreeEntry }) {
 
 export function Outline() {
   let tree: TreeRef | undefined;
-  bindShortcut("focusOutline", () => tree?.focus());
+  bindShortcut("focusOutline", () => {
+    store.activePane.set("outline");
+    tree?.focus();
+  });
+  bindShortcut("toggleActivePane", () => store.toggleActivePane());
+  bindShortcut("openNodeUrl", () => void store.openNodeUrl());
 
   let pickedHere: string | null = null;
   const pick = (id: string) => {

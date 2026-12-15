@@ -1,4 +1,4 @@
-import { computed, signal, type Signal, Storage } from "nsh";
+import { computed, openUrl, signal, type Signal, Storage } from "nsh";
 import { AlertDialog, type TreeItem } from "nsh/base";
 import { LeoEngine, NativeDialogs } from "leonsh-native";
 import type {
@@ -75,6 +75,8 @@ export class LeoStore {
   readonly lowerTab = signal<"log" | "nav" | "find" | "preview">("log");
   readonly editingId = signal<string | null>(null);
   readonly outlineFocusRequests = signal(0);
+  readonly bodyFocusRequests = signal(0);
+  readonly activePane = signal<"outline" | "body">("outline");
   readonly shortcutsOpen = signal(false);
   readonly bodyCaret = signal<BodyCaret | null>({ line: 1, column: 1, carets: 1 });
   readonly reveal = signal<RevealMatch | null>(null);
@@ -171,7 +173,11 @@ export class LeoStore {
         name: cc.name,
         does: "@command user script",
       }));
-      return [...custom, ...this.leoCommands()];
+      const uiBuiltins = [
+        { name: "open-url", does: "Open the @url or first HTTP(S) link in the selected node" },
+        { name: "toggle-active-pane", does: "Toggle keyboard focus between Outline and Body" },
+      ];
+      return [...custom, ...uiBuiltins, ...this.leoCommands()];
     });
     this.logLines = computed(() => this.state().logs);
 
@@ -309,6 +315,14 @@ export class LeoStore {
     const clean = trimmed.replace(/^[-!]/, "");
     if (clean === "execute-script") {
       this.runScript();
+      return;
+    }
+    if (clean === "open-url") {
+      void this.openNodeUrl();
+      return;
+    }
+    if (clean === "toggle-active-pane") {
+      this.toggleActivePane();
       return;
     }
     const custom = this.customCommands().find((cc) => cc.name === clean.toLowerCase());
@@ -503,6 +517,50 @@ export class LeoStore {
     });
     if (res.action === "refresh") {
       this.run("refresh-from-disk");
+    }
+  }
+
+  toggleActivePane() {
+    if (this.activePane() === "body") {
+      this.activePane.set("outline");
+      this.outlineFocusRequests.update((n) => n + 1);
+    } else {
+      this.activePane.set("body");
+      this.bodyFocusRequests.update((n) => n + 1);
+    }
+  }
+
+  extractNodeUrl(posId?: string): string | null {
+    const id = posId ?? this.selectedId();
+    if (!id) return null;
+    const node = this.nodes()[id];
+    if (!node) return null;
+    const h = node.label.trim();
+    if (h.startsWith("@url ")) {
+      const rest = h.slice(5).trim();
+      if (/^(https?:|mailto:)/i.test(rest)) return rest;
+    }
+    const body = this.engine.getBodyAt(id);
+    const m = body.match(/https?:\/\/[^\s<>)"']+/i);
+    return m ? m[0] : null;
+  }
+
+  async openNodeUrl(posId?: string): Promise<boolean> {
+    const url = this.extractNodeUrl(posId);
+    if (!url) {
+      this.engine.appendLog("info", "No @url or HTTP(S) link found in selected node.");
+      this.refresh();
+      return false;
+    }
+    try {
+      await openUrl(url);
+      this.engine.appendLog("info", `opened URL: ${url}`);
+      this.refresh();
+      return true;
+    } catch (err) {
+      this.engine.appendLog("error", `openUrl failed: ${String(err)}`);
+      this.refresh();
+      return false;
     }
   }
 

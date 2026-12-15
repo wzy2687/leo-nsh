@@ -167,7 +167,8 @@ function build(): MenuItem[] {
     {
       label: "Run",
       submenu: [
-        command("Run Node as JS Script", "runScript", noNode),
+        command("Run Node as Script", "runScript", noNode),
+        command("Open @url / Link", "openNodeUrl", noNode || !store.extractNodeUrl()),
         leo("Make Script Button from Node", "script-button", noNode),
         separator,
         command("Minibuffer", "focusMinibuffer", false),
@@ -176,6 +177,7 @@ function build(): MenuItem[] {
     {
       label: "View",
       submenu: [
+        command("Toggle Outline / Body Focus", "toggleActivePane"),
         command("Outline", "focusOutline"),
         command("Body", "focusBody"),
         separator,

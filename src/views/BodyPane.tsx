@@ -219,7 +219,17 @@ function showBodyMenu(at: { x: number; y: number }) {
 function BodyEditor(props: { shown: Shown }) {
   const { session, text, language, selections, focus } = props.shown;
   let editor: EditorRef | undefined;
-  bindShortcut("focusBody", () => editor?.focus());
+  bindShortcut("focusBody", () => {
+    store.activePane.set("body");
+    editor?.focus();
+  });
+  let handledBodyFocus = store.bodyFocusRequests();
+  effect(() => {
+    const req = store.bodyFocusRequests();
+    if (req === handledBodyFocus) return;
+    handledBodyFocus = req;
+    requestAnimationFrame(() => editor?.focus());
+  });
   store.bodyCaret.set({ line: 1, column: 1, carets: 1 });
   requestAnimationFrame(() => {
     liveEditor = editor;
@@ -262,6 +272,7 @@ function BodyEditor(props: { shown: Shown }) {
         const head = primary.head;
         store.bodyCaret.set({ line: head.line + 1, column: head.column + 1, carets: sels.length });
       }}
+      onFocus={() => store.activePane.set("body")}
       onContextMenu={({ x, y }) => showBodyMenu({ x, y })}
       onChange={({ value }) => store.editBody(value)}
       accessibilityLabel="Body"

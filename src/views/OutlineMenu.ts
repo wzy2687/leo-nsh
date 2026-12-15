@@ -61,6 +61,7 @@ export function showNodeMenu(id: string, at: Point) {
         focusNavInput();
       }),
       item("Run as Script", () => store.runScript(), "runScript"),
+      item("Open URL", () => void store.openNodeUrl(id), "openNodeUrl", !store.extractNodeUrl(id)),
       SEPARATOR,
       item("Write External File", () => store.run("write-selected-at-file"), undefined, !node.is_at_file),
       item("Refresh from Disk…", () => void store.refreshFromDiskWithPrompt(), undefined, !node.is_at_file),

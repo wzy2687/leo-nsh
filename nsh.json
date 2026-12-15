@@ -11,6 +11,7 @@
   "capabilities": {
     "windows": true,
     "clipboard": true,
-    "application": true
+    "application": true,
+    "openUrl": { "schemes": ["https", "http", "mailto"] }
   }
 }

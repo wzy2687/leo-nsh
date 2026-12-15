@@ -38,8 +38,10 @@ export const shortcuts = {
 
   // Scripts
   runScript: ["mod+b"],
+  openNodeUrl: ["mod+shift+u"],
 
   // Focus
+  toggleActivePane: ["ctrl+t"],
   focusOutline: ["alt+t"],
   focusBody: ["alt+d"],
   focusNav: ["mod+shift+f"],
@@ -159,6 +161,7 @@ export const shortcutGroups: { title: string; note?: string; items: { name: Shor
   {
     title: "Panes",
     items: [
+      { name: "toggleActivePane", does: "Toggle focus between Outline and Body" },
       { name: "focusOutline", does: "Outline" },
       { name: "focusBody", does: "Body" },
       { name: "focusNav", does: "Nav search" },
@@ -175,7 +178,8 @@ export const shortcutGroups: { title: string; note?: string; items: { name: Shor
       { name: "save", does: "Save" },
       { name: "saveAs", does: "Save as" },
       { name: "closeOutline", does: "Close the outline" },
-      { name: "runScript", does: "Run the node as a JS script" },
+      { name: "runScript", does: "Run the node as a Python/JS script" },
+      { name: "openNodeUrl", does: "Open @url or link in node" },
       { name: "showShortcuts", does: "Show this window" },
     ],
   },
