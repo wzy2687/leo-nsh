@@ -13,7 +13,7 @@ pub fn choose_open_leo_file() -> Option<String> {
         let out = Command::new("/usr/bin/osascript")
             .args([
                 "-e",
-                r#"POSIX path of (choose file with prompt "Open a Leo outline" of type {"leo", "xml"})"#,
+                r#"POSIX path of (choose file with prompt "Open a Leo outline" of type {"leo", "leojs", "xml", "json"})"#,
             ])
             .output()
             .ok()?;
@@ -104,7 +104,7 @@ pub fn choose_save_leo_file(suggested_name: &str) -> Option<String> {
         if path.is_empty() {
             return None;
         }
-        if !path.ends_with(".leo") {
+        if !path.ends_with(".leo") && !path.ends_with(".leojs") {
             path.push_str(".leo");
         }
         Some(path)
@@ -135,7 +135,7 @@ if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ Write-Outp
         if path.is_empty() {
             return None;
         }
-        if !path.ends_with(".leo") {
+        if !path.ends_with(".leo") && !path.ends_with(".leojs") {
             path.push_str(".leo");
         }
         Some(path)

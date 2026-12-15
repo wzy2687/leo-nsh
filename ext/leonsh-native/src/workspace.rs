@@ -4,6 +4,7 @@
 
 use crate::atfile;
 use crate::find::{self, NavEntryDto, SearchHit, SearchOptions};
+use crate::leojs;
 use crate::model::{
     decode_pos, encode_pos, CustomCommandDto, Outline, ScriptButtonDto, SubtreeClip, TreeNodeDto,
 };
@@ -304,7 +305,11 @@ impl Workspace {
         }
 
         let start = std::time::Instant::now();
-        let mut parsed = xml::parse_leo_xml(xml_content)?;
+        let mut parsed = if leojs::is_leojs_path(path) || xml_content.trim_start().starts_with('{') {
+            leojs::parse_leojs(xml_content)?
+        } else {
+            xml::parse_leo_xml(xml_content)?
+        };
         if !path.is_empty() {
             parsed.file_path = Some(path.to_string());
         }
@@ -436,13 +441,17 @@ impl Workspace {
             }
         }
 
-        let xml_out = xml::write_leo_xml(&doc.outline)?;
+        let serialized = if leojs::is_leojs_path(&target) {
+            leojs::write_leojs(&doc.outline)?
+        } else {
+            xml::write_leo_xml(&doc.outline)?
+        };
         if let Some(parent) = std::path::Path::new(&target).parent() {
             if !parent.as_os_str().is_empty() {
                 let _ = std::fs::create_dir_all(parent);
             }
         }
-        std::fs::write(&target, xml_out).map_err(|e| format!("Failed to write {target}: {e}"))?;
+        std::fs::write(&target, serialized).map_err(|e| format!("Failed to write {target}: {e}"))?;
         let leo_p = PathBuf::from(&target);
         if let Some(st) = FileStamp::of(&leo_p) {
             doc.file_stamps.insert(leo_p, st);
@@ -572,7 +581,11 @@ impl Workspace {
             .ok_or("Outline has not been saved to disk yet")?;
         let content = std::fs::read_to_string(&path)
             .map_err(|e| format!("Failed to read {path}: {e}"))?;
-        let mut parsed = xml::parse_leo_xml(&content)?;
+        let mut parsed = if leojs::is_leojs_path(&path) || content.trim_start().starts_with('{') {
+            leojs::parse_leojs(&content)?
+        } else {
+            xml::parse_leo_xml(&content)?
+        };
         parsed.file_path = Some(path.clone());
 
         let mut stamps = HashMap::new();
