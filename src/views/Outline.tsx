@@ -1,0 +1,146 @@
+import { cleanup, effect, keymap, type Point, signal, Text, View, type ViewRef } from "nsh";
+import { Button, Input, Tree, type TreeEntry, type TreeRef } from "nsh/base";
+import chevron from "../../assets/icons/chevron-right.svg";
+import cloneIcon from "../../assets/icons/clone.svg";
+import { bindShortcut } from "../shortcuts";
+import { store } from "../store";
+import { Icon } from "../ui/Icon";
+import { showNodeMenu, showOutlineMenu } from "./OutlineMenu";
+
+const rowViews = new Map<string, ViewRef>();
+
+async function rowAt(point: Point) {
+  const frames = await Promise.all([...rowViews].map(async ([id, view]) => ({ id, frame: await view.measure() })));
+  for (const { id, frame } of frames) {
+    if (frame && point.y >= frame.pagePosition.y && point.y < frame.pagePosition.y + frame.bounds.size.height) {
+      return id;
+    }
+  }
+  return null;
+}
+
+function HeadlineEditor(props: { id: string; headline: string }) {
+  const draft = signal(props.headline);
+  keymap.bind("escape", () => store.endRename(props.id, null, true), { when: "always" });
+  return (
+    <Input
+      testID="inline-headline-input"
+      autoFocus
+      selectTextOnFocus
+      value={draft()}
+      onChange={({ value }) => draft.set(value)}
+      onSubmit={() => store.endRename(props.id, draft(), true)}
+      onBlur={() => store.endRename(props.id, draft())}
+      accessibilityLabel="Edit headline"
+      class="h-6 flex-1 rounded border border-ring bg-background px-1 text-sm text-foreground"
+    />
+  );
+}
+
+function OutlineRow(props: { entry: TreeEntry }) {
+  const node = () => store.nodes()[props.entry.id];
+  cleanup(() => rowViews.delete(props.entry.id));
+  return (
+    <View
+      ref={(view: ViewRef) => rowViews.set(props.entry.id, view)}
+      class="h-7 flex-1 flex-row items-center gap-1.5 pr-2"
+      style={{ paddingLeft: 6 + props.entry.depth * 16 }}
+    >
+      <View class="h-3.5 w-3.5 items-center justify-center transition-transform group-aria-expanded:rotate-90">
+        <If when={node()?.has_children === true}>
+          <Icon src={chevron} size={12} tone="muted" />
+        </If>
+      </View>
+      <View
+        class="h-2.5 w-3.5 items-center justify-center rounded-[2px] border"
+        classList={{
+          "border-destructive": node()?.is_marked === true,
+          "border-muted-foreground": node()?.is_marked !== true,
+        }}
+      >
+        <If when={node()?.has_body === true}>
+          <View class="h-1 w-2 rounded-[1px] bg-muted-foreground" />
+        </If>
+      </View>
+      {store.editingId() === props.entry.id ? (
+        <HeadlineEditor id={props.entry.id} headline={node()?.label ?? props.entry.label} />
+      ) : (
+        <Text style={{ numberOfLines: 1 }} class="flex-1 text-sm text-foreground">
+          {node()?.label ?? props.entry.label}
+        </Text>
+      )}
+      <If when={node()?.is_clone === true}>
+        <Icon src={cloneIcon} size={12} tone="primary" />
+      </If>
+    </View>
+  );
+}
+
+export function Outline() {
+  let tree: TreeRef | undefined;
+  bindShortcut("focusOutline", () => tree?.focus());
+
+  let pickedHere: string | null = null;
+  const pick = (id: string) => {
+    pickedHere = id;
+    store.select(id);
+  };
+
+  effect(() => {
+    const id = store.selectedId();
+    if (id !== null && id !== pickedHere) {
+      requestAnimationFrame(() => tree?.revealItem(id));
+    }
+    pickedHere = null;
+  });
+
+  let handled = store.outlineFocusRequests();
+  effect(() => {
+    const req = store.outlineFocusRequests();
+    if (req === handled) return;
+    handled = req;
+    requestAnimationFrame(() => tree?.focus());
+  });
+
+  return (
+    <View class="flex-1">
+      <If when={store.hoistDepth() > 0}>
+        <View class="h-7 flex-row items-center justify-between border-b border-border bg-accent/70 px-2.5">
+          <Text style={{ numberOfLines: 1 }} class="flex-1 text-xs font-medium text-accent-foreground">
+            {`Hoisted: ${store.hoistLabel() ?? ""}`}
+          </Text>
+          <Button
+            testID="btn-exit-hoist"
+            onPress={() => store.run("dehoist")}
+            class="h-5 rounded border border-border bg-background px-1.5 text-xs text-foreground hover:bg-accent"
+          >
+            Exit Hoist
+          </Button>
+        </View>
+      </If>
+      <Tree
+        ref={tree}
+        testID="outline-tree"
+        items={store.items()}
+        expanded={store.expanded()}
+        selected={store.selectedId()}
+        onExpandedChange={({ expanded: next }) => store.setExpanded(next)}
+        onSelectedChange={({ selected }) => pick(selected)}
+        onAction={({ id }) => store.startRename(id)}
+        onContextMenu={async ({ pagePosition }) => {
+          const id = await rowAt(pagePosition);
+          if (id === null) showOutlineMenu(pagePosition);
+          else {
+            pick(id);
+            showNodeMenu(id, pagePosition);
+          }
+        }}
+        accessibilityLabel="Outline"
+        class="flex-1"
+        listClass="p-1"
+        itemClass="group h-7 rounded-md hover:bg-accent selected:bg-primary/10 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
+        renderItem={(entry) => <OutlineRow entry={entry} />}
+      />
+    </View>
+  );
+}

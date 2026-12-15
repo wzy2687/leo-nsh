@@ -1,0 +1,4 @@
+.nsh/
+target/
+ext/*/target/
+.DS_Store

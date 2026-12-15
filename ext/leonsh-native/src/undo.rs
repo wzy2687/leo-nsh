@@ -1,0 +1,121 @@
+//! Unified Undo/Redo manager covering both outline structure mutations and node text edits.
+
+use crate::model::{Outline, OutlineSnapshot};
+use std::time::{Duration, Instant};
+
+const MAX_UNDO_DEPTH: usize = 200;
+const COALESCE_WINDOW: Duration = Duration::from_millis(1200);
+
+#[derive(Debug, Clone)]
+struct UndoEntry {
+    label: String,
+    snapshot: OutlineSnapshot,
+    coalesce_key: Option<String>,
+    timestamp: Instant,
+}
+
+#[derive(Debug, Default)]
+pub struct UndoManager {
+    undo_stack: Vec<UndoEntry>,
+    redo_stack: Vec<UndoEntry>,
+}
+
+impl UndoManager {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&mut self) {
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+    }
+
+    /// Saves the pre-mutation state onto the undo stack.
+    /// If `coalesce_key` matches the top entry within `COALESCE_WINDOW` (e.g., continuous body typing),
+    /// the existing pre-edit snapshot is kept so one Undo reverses the whole typing burst.
+    pub fn record(&mut self, outline: &Outline, label: impl Into<String>, coalesce_key: Option<String>) {
+        let now = Instant::now();
+        if let (Some(key), Some(top)) = (&coalesce_key, self.undo_stack.last_mut()) {
+            if top.coalesce_key.as_deref() == Some(key.as_str())
+                && now.duration_since(top.timestamp) <= COALESCE_WINDOW
+            {
+                top.timestamp = now;
+                self.redo_stack.clear();
+                return;
+            }
+        }
+
+        self.undo_stack.push(UndoEntry {
+            label: label.into(),
+            snapshot: outline.snapshot(),
+            coalesce_key,
+            timestamp: now,
+        });
+        if self.undo_stack.len() > MAX_UNDO_DEPTH {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    pub fn undo(&mut self, outline: &mut Outline) -> Option<String> {
+        let entry = self.undo_stack.pop()?;
+        let current = outline.snapshot();
+        outline.restore(entry.snapshot);
+        self.redo_stack.push(UndoEntry {
+            label: entry.label.clone(),
+            snapshot: current,
+            coalesce_key: None,
+            timestamp: Instant::now(),
+        });
+        Some(entry.label)
+    }
+
+    pub fn redo(&mut self, outline: &mut Outline) -> Option<String> {
+        let entry = self.redo_stack.pop()?;
+        let current = outline.snapshot();
+        outline.restore(entry.snapshot);
+        self.undo_stack.push(UndoEntry {
+            label: entry.label.clone(),
+            snapshot: current,
+            coalesce_key: None,
+            timestamp: Instant::now(),
+        });
+        Some(entry.label)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn undo_and_redo_restore_clones_and_body() {
+        let mut o = Outline::new_empty();
+        let mut um = UndoManager::new();
+
+        um.record(&o, "Insert Node", None);
+        o.insert_node(&[0], "Second").unwrap();
+        assert_eq!(o.root_children.len(), 2);
+
+        um.record(&o, "Clone Node", None);
+        o.clone_node(&[1]).unwrap();
+        assert_eq!(o.root_children.len(), 3);
+
+        assert_eq!(um.undo(&mut o).as_deref(), Some("Clone Node"));
+        assert_eq!(o.root_children.len(), 2);
+
+        assert_eq!(um.undo(&mut o).as_deref(), Some("Insert Node"));
+        assert_eq!(o.root_children.len(), 1);
+
+        assert_eq!(um.redo(&mut o).as_deref(), Some("Insert Node"));
+        assert_eq!(o.root_children.len(), 2);
+    }
+}

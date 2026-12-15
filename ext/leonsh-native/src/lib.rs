@@ -1,0 +1,307 @@
+//! `leonsh-native`: Pure Rust Leo Editor workspace engine & cross-platform dialogs exposed to NSH TSX.
+
+pub mod atfile;
+pub mod dialogs;
+pub mod find;
+pub mod model;
+pub mod undo;
+pub mod workspace;
+pub mod xml;
+
+use crate::find::SearchOptions;
+use crate::model::decode_pos;
+use crate::workspace::Workspace;
+use nsh_core::prelude::*;
+use std::collections::HashSet;
+
+#[native_module("leonsh-native")]
+fn native(registry: &mut Registry) {
+    registry.class::<LeoEngine>().module::<NativeDialogs>();
+}
+
+/// Cross-platform native Open/Save `.leo` file dialogs.
+#[module]
+pub struct NativeDialogs;
+
+#[module]
+impl NativeDialogs {
+    /// Opens a native OS file picker for `.leo` outlines; returns path or empty string if cancelled.
+    pub async fn choose_open_file() -> String {
+        dialogs::choose_open_leo_file().unwrap_or_default()
+    }
+
+    /// Opens a native OS save dialog for `.leo` outlines; returns path or empty string if cancelled.
+    pub async fn choose_save_file(suggested_name: String) -> String {
+        dialogs::choose_save_leo_file(&suggested_name).unwrap_or_default()
+    }
+}
+
+/// Multi-document Leo workspace controller backed by pure Rust DAG, `.leo` XML, Undo/Redo, Nav, Find/Clone-Find, and `@file`/`@clean`/`@edit`.
+#[class]
+pub struct LeoEngine {
+    ws: Workspace,
+}
+
+#[class]
+impl LeoEngine {
+    /// Creates a new workspace preloaded with `demo.leo`.
+    pub fn new() -> Self {
+        Self {
+            ws: Workspace::new(),
+        }
+    }
+
+    /// Serializes the full workspace UI state as JSON.
+    pub fn state_json(&self) -> String {
+        serde_json::to_string(&self.ws.state_dto()).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    /// Returns the complete Minibuffer command catalog as JSON.
+    pub fn commands_json(&self) -> String {
+        serde_json::to_string(Workspace::command_catalog()).unwrap_or_else(|_| "[]".to_string())
+    }
+
+    /// Creates a new untitled outline tab and makes it active.
+    pub fn new_outline(&mut self) -> u32 {
+        self.ws.new_outline()
+    }
+
+    /// Opens a `.leo` XML string into a new tab; returns empty string on success or error message.
+    pub fn open_xml(&mut self, xml_content: String, file_path: String) -> String {
+        match self.ws.open_xml(&xml_content, &file_path) {
+            Ok(_) => String::new(),
+            Err(e) => {
+                self.ws.log_err(&e);
+                e
+            }
+        }
+    }
+
+    /// Reads and opens a `.leo` file from disk into a tab; returns empty string on success or error message.
+    pub fn open_file(&mut self, path: String) -> String {
+        match self.ws.open_file(&path) {
+            Ok(_) => String::new(),
+            Err(e) => {
+                self.ws.log_err(&e);
+                e
+            }
+        }
+    }
+
+    /// Switches the active outline tab by ID.
+    pub fn switch_file(&mut self, id: u32) -> bool {
+        self.ws.switch_file(id)
+    }
+
+    /// Closes an open outline tab by ID.
+    pub fn close_file(&mut self, id: u32) -> bool {
+        self.ws.close_file(id)
+    }
+
+    /// Saves the active outline to `path` (or its current path if empty); returns empty string on success or error.
+    pub fn save_file(&mut self, path: String) -> String {
+        let arg = if path.trim().is_empty() {
+            None
+        } else {
+            Some(path.as_str())
+        };
+        match self.ws.save_active(arg) {
+            Ok(_) => String::new(),
+            Err(e) => {
+                self.ws.log_err(&e);
+                e
+            }
+        }
+    }
+
+    /// Selects a node by its encoded position ID.
+    pub fn select(&mut self, pos_id: String) {
+        self.ws.select(&pos_id);
+    }
+
+    /// Expands all ancestors of `pos_id` and selects it.
+    pub fn reveal_and_select(&mut self, pos_id: String) {
+        self.ws.reveal_and_select(&pos_id);
+    }
+
+    /// Jumps to the first occurrence of `gnx` in the active outline.
+    pub fn goto_gnx(&mut self, gnx: String) -> bool {
+        self.ws.goto_gnx(&gnx)
+    }
+
+    /// Updates expanded nodes from the Tree component's `onExpandedChange` JSON array.
+    pub fn set_expanded_ids(&mut self, ids_json: String) {
+        let Some(doc) = self.ws.active_doc_mut() else {
+            return;
+        };
+        if let Ok(ids) = serde_json::from_str::<Vec<String>>(&ids_json) {
+            let mut next = HashSet::new();
+            for id in ids {
+                if let Some(path) = decode_pos(&id) {
+                    if let Some(gnx) = doc.outline.gnx_at(&path) {
+                        next.insert(gnx.to_string());
+                    }
+                }
+            }
+            doc.outline.expanded_gnxs = next;
+        }
+    }
+
+    /// Updates the headline of the node at `pos_id` (or currently selected node if empty).
+    pub fn set_headline(&mut self, pos_id: String, headline: String) {
+        let Some(doc) = self.ws.active_doc_mut() else {
+            return;
+        };
+        let path = if pos_id.is_empty() {
+            doc.outline.selected.clone()
+        } else if let Some(p) = decode_pos(&pos_id) {
+            p
+        } else {
+            return;
+        };
+        let key = doc.outline.gnx_at(&path).map(|g| format!("headline:{g}"));
+        let changed = doc
+            .outline
+            .node_at(&path)
+            .map(|n| n.headline != headline)
+            .unwrap_or(false);
+        if changed {
+            doc.undo.record(&doc.outline, "Edit Headline", key);
+            let _ = doc.outline.set_headline(&path, headline);
+        }
+    }
+
+    /// Updates the selected node's body text (live-synced across all clones).
+    pub fn set_body(&mut self, body: String) {
+        let Some(doc) = self.ws.active_doc_mut() else {
+            return;
+        };
+        let sel = doc.outline.selected.clone();
+        let key = doc.outline.gnx_at(&sel).map(|g| format!("body:{g}"));
+        let changed = doc
+            .outline
+            .node_at(&sel)
+            .map(|n| n.body != body)
+            .unwrap_or(false);
+        if changed {
+            doc.undo.record(&doc.outline, "Edit Body", key);
+            let _ = doc.outline.set_body(&sel, body);
+        }
+    }
+
+    /// Executes any Leo command by name (e.g. `"sort-siblings"`, `"clone-node"`, `"open foo.leo"`).
+    /// Returns empty string on success or error message on failure.
+    pub fn run_command(&mut self, command: String) -> String {
+        match self.ws.run_command(&command) {
+            Ok(_) => String::new(),
+            Err(e) => {
+                self.ws.log_err(&e);
+                e
+            }
+        }
+    }
+
+    /// Searches the active outline for the Nav tab and returns JSON array of `NavEntryDto`.
+    pub fn nav_search_json(&self, query: String, include_bodies: bool, scope: u32) -> String {
+        let entries = self.ws.nav_search(&query, include_bodies, scope as u8);
+        serde_json::to_string(&entries).unwrap_or_else(|_| "[]".to_string())
+    }
+
+    /// Returns Nav quick-list JSON (`"marked"`, `"changed"`, or `"history"`).
+    pub fn nav_list_json(&self, kind: String) -> String {
+        let entries = self.ws.nav_quick_list(&kind);
+        serde_json::to_string(&entries).unwrap_or_else(|_| "[]".to_string())
+    }
+
+    /// Steps to the next or previous match in the outline; returns JSON `SearchHit` or `"null"`.
+    pub fn find_step_json(&mut self, opts_json: String, forward: bool) -> String {
+        let Ok(opts) = serde_json::from_str::<SearchOptions>(&opts_json) else {
+            return "null".to_string();
+        };
+        match self.ws.find_step(&opts, forward) {
+            Some(hit) => serde_json::to_string(&hit).unwrap_or_else(|_| "null".to_string()),
+            None => "null".to_string(),
+        }
+    }
+
+    /// Replaces one match in the selected node (optionally advancing to the next match); returns JSON `{ replaced, next }`.
+    pub fn replace_one_json(&mut self, opts_json: String, replacement: String, then_find: bool) -> String {
+        let Ok(opts) = serde_json::from_str::<SearchOptions>(&opts_json) else {
+            return r#"{"replaced":false,"next":null}"#.to_string();
+        };
+        let (replaced, next) = self.ws.replace_one(&opts, &replacement, then_find);
+        serde_json::json!({ "replaced": replaced, "next": next }).to_string()
+    }
+
+    /// Replaces all matches in scope and returns total replacement count.
+    pub fn replace_all_json(&mut self, opts_json: String, replacement: String) -> u32 {
+        let Ok(opts) = serde_json::from_str::<SearchOptions>(&opts_json) else {
+            return 0;
+        };
+        self.ws.replace_all(&opts, &replacement) as u32
+    }
+
+    /// Runs Clone-Find using `opts_json`; returns empty string on success or error message.
+    pub fn clone_find_json(&mut self, opts_json: String) -> String {
+        let Ok(opts) = serde_json::from_str::<SearchOptions>(&opts_json) else {
+            return "Invalid search options".to_string();
+        };
+        match self.ws.clone_find_all(&opts) {
+            Ok(_) => String::new(),
+            Err(e) => {
+                self.ws.log_err(&e);
+                e
+            }
+        }
+    }
+
+    /// Composes a node's subtree cleanly (expanding `@others` and `<< section >>`). Empty `gnx` uses selected node.
+    pub fn compose_script(&self, gnx: String) -> String {
+        self.ws.compose_by_gnx(&gnx)
+    }
+
+    /// Returns the detected language for `gnx` (or selected node if empty).
+    pub fn script_language(&self, gnx: String) -> String {
+        self.ws.language_for_gnx(&gnx)
+    }
+
+    /// Runs a node's composed script via local `python3` with Leo's `(g, c, p)` shim. Returns empty string on success or error.
+    pub fn run_python_script(&mut self, gnx: String) -> String {
+        match self.ws.run_python_script(&gnx) {
+            Ok(_) => String::new(),
+            Err(e) => e,
+        }
+    }
+
+    /// Removes a user-pinned script button by `gnx`.
+    pub fn remove_script_button(&mut self, gnx: String) {
+        self.ws.remove_pinned_script_button(&gnx);
+    }
+
+    /// Appends a log line (`kind`: `"log"`, `"info"`, or `"error"`).
+    pub fn append_log(&mut self, kind: String, text: String) {
+        self.ws.log_msg(&kind, text);
+    }
+
+    /// Checks whether the active `.leo` file or any synced `@<file>` changed externally on disk; returns JSON `ExternalChangesDto`.
+    pub fn check_external_changes_json(&self) -> String {
+        serde_json::to_string(&self.ws.check_external_changes())
+            .unwrap_or_else(|_| r#"{"leoChanged":false,"leoPath":null,"externalChanged":[]}"#.to_string())
+    }
+
+    /// Reloads externally modified `.leo` or `@<file>` files into the active outline. Returns empty string on success or error.
+    pub fn reload_external_changes(&mut self) -> String {
+        match self.ws.reload_external_changes() {
+            Ok(_) => String::new(),
+            Err(e) => {
+                self.ws.log_err(&e);
+                e
+            }
+        }
+    }
+
+    /// Acknowledges current disk timestamps so ignored external changes do not re-prompt.
+    pub fn acknowledge_external_changes(&mut self) {
+        self.ws.acknowledge_external_changes();
+    }
+}

@@ -1,0 +1,16 @@
+{
+  "name": "LeoNSH",
+  "id": "com.example.leonsh",
+  "version": "1.0.0",
+  "build": 1,
+  "dependencies": {
+    "leonsh-native": {
+      "path": "ext/leonsh-native"
+    }
+  },
+  "capabilities": {
+    "windows": true,
+    "clipboard": true,
+    "application": true
+  }
+}

@@ -1,0 +1,1682 @@
+//! Multi-document Leo workspace: manages open outline tabs, recent files, node clipboard,
+//! visited history, `@button` / `+ script-button` script buttons, structured log lines,
+//! and the complete Minibuffer command registry.
+
+use crate::atfile;
+use crate::find::{self, NavEntryDto, SearchHit, SearchOptions};
+use crate::model::{decode_pos, encode_pos, Outline, ScriptButtonDto, SubtreeClip, TreeNodeDto};
+use crate::undo::UndoManager;
+use crate::xml;
+use serde::Serialize;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileStamp {
+    pub modified_nanos: u128,
+    pub len: u64,
+}
+
+impl FileStamp {
+    pub fn of(path: &Path) -> Option<Self> {
+        let meta = std::fs::metadata(path).ok()?;
+        let modified_nanos = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        Some(Self {
+            modified_nanos,
+            len: meta.len(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangedExternalDto {
+    pub pos_id: String,
+    pub headline: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalChangesDto {
+    pub leo_changed: bool,
+    pub leo_path: Option<String>,
+    pub external_changed: Vec<ChangedExternalDto>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogLineDto {
+    pub id: u64,
+    /// "log" | "info" | "error"
+    pub kind: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenFileDto {
+    pub id: u32,
+    pub path: String,
+    pub changed: bool,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LeoCommandDto {
+    pub name: &'static str,
+    pub does: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceStateDto {
+    pub files: Vec<OpenFileDto>,
+    pub recent_files: Vec<String>,
+    pub active_file_id: Option<u32>,
+    pub file_path: Option<String>,
+    pub changed: bool,
+    pub tree: Vec<TreeNodeDto>,
+    pub expanded: Vec<String>,
+    pub selected_id: Option<String>,
+    pub selected_gnx: String,
+    pub selected_headline: String,
+    pub selected_body: String,
+    pub selected_path: String,
+    pub selected_language: String,
+    pub selected_tab_width: i32,
+    pub selected_wrap: bool,
+    pub selected_is_clone: bool,
+    pub selected_is_marked: bool,
+    pub selected_is_dirty: bool,
+    pub selected_is_at_file: bool,
+    pub hoist_depth: usize,
+    pub hoist_label: Option<String>,
+    pub can_undo: bool,
+    pub can_redo: bool,
+    pub node_count: usize,
+    pub clone_count: usize,
+    pub script_buttons: Vec<ScriptButtonDto>,
+    pub logs: Vec<LogLineDto>,
+}
+
+pub struct OpenDoc {
+    pub id: u32,
+    pub display_name: String,
+    pub outline: Outline,
+    pub undo: UndoManager,
+    pub history: Vec<String>,
+    /// User-pinned script buttons created via `+ script-button`: (name, gnx)
+    pub pinned_buttons: Vec<(String, String)>,
+    pub last_find_key: Option<String>,
+    /// Disk mtime/size stamps for `.leo` and synced external files to detect external modifications.
+    pub file_stamps: HashMap<PathBuf, FileStamp>,
+}
+
+impl OpenDoc {
+    fn new(id: u32, display_name: String, outline: Outline) -> Self {
+        let mut history = Vec::new();
+        if let Some(gnx) = outline.gnx_at(&outline.selected) {
+            history.push(gnx.to_string());
+        }
+        Self {
+            id,
+            display_name,
+            outline,
+            undo: UndoManager::new(),
+            history,
+            pinned_buttons: Vec::new(),
+            last_find_key: None,
+            file_stamps: HashMap::new(),
+        }
+    }
+
+    fn record_visit(&mut self) {
+        if let Some(gnx) = self.outline.gnx_at(&self.outline.selected).map(|s| s.to_string()) {
+            if self.history.last() != Some(&gnx) {
+                self.history.retain(|g| g != &gnx);
+                self.history.push(gnx);
+                if self.history.len() > 80 {
+                    self.history.remove(0);
+                }
+            }
+        }
+    }
+
+    fn effective_path(&self) -> String {
+        self.outline
+            .file_path
+            .clone()
+            .unwrap_or_else(|| self.display_name.clone())
+    }
+
+    fn build_script_buttons(&self) -> Vec<ScriptButtonDto> {
+        let mut out = Vec::new();
+        // Always offer Leo's `+ script-button` creator first
+        out.push(ScriptButtonDto {
+            index: 0,
+            name: "script-button".to_string(),
+            gnx: String::new(),
+            rclicks: Vec::new(),
+        });
+        for btn in self.outline.scan_script_buttons() {
+            let mut b = btn;
+            b.index = out.len();
+            out.push(b);
+        }
+        for (name, gnx) in &self.pinned_buttons {
+            if self.outline.nodes.contains_key(gnx) {
+                out.push(ScriptButtonDto {
+                    index: out.len(),
+                    name: name.clone(),
+                    gnx: gnx.clone(),
+                    rclicks: Vec::new(),
+                });
+            }
+        }
+        out
+    }
+}
+
+pub struct Workspace {
+    pub docs: Vec<OpenDoc>,
+    pub active_id: Option<u32>,
+    next_doc_id: u32,
+    untitled_seq: u32,
+    pub recent_files: Vec<String>,
+    pub clipboard: Option<SubtreeClip>,
+    pub logs: Vec<LogLineDto>,
+    next_log_id: u64,
+}
+
+impl Default for Workspace {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Workspace {
+    pub fn new() -> Self {
+        let mut ws = Self {
+            docs: Vec::new(),
+            active_id: None,
+            next_doc_id: 1,
+            untitled_seq: 1,
+            recent_files: Vec::new(),
+            clipboard: None,
+            logs: Vec::new(),
+            next_log_id: 1,
+        };
+        let demo = Outline::new_starter();
+        let doc = OpenDoc::new(ws.alloc_doc_id(), "demo.leo".to_string(), demo);
+        ws.active_id = Some(doc.id);
+        ws.docs.push(doc);
+        ws.log_info("Leo NSH ready (Rust core + native NSH UI).");
+        ws
+    }
+
+    fn alloc_doc_id(&mut self) -> u32 {
+        let id = self.next_doc_id;
+        self.next_doc_id += 1;
+        id
+    }
+
+    pub fn log_msg(&mut self, kind: &str, text: impl Into<String>) {
+        let id = self.next_log_id;
+        self.next_log_id += 1;
+        self.logs.push(LogLineDto {
+            id,
+            kind: kind.to_string(),
+            text: text.into(),
+        });
+        if self.logs.len() > 400 {
+            let drain = self.logs.len() - 400;
+            self.logs.drain(0..drain);
+        }
+    }
+
+    pub fn log_info(&mut self, text: impl Into<String>) {
+        self.log_msg("info", text);
+    }
+
+    pub fn log_out(&mut self, text: impl Into<String>) {
+        self.log_msg("log", text);
+    }
+
+    pub fn log_err(&mut self, text: impl Into<String>) {
+        self.log_msg("error", text);
+    }
+
+    pub fn active_doc(&self) -> Option<&OpenDoc> {
+        let id = self.active_id?;
+        self.docs.iter().find(|d| d.id == id)
+    }
+
+    pub fn active_doc_mut(&mut self) -> Option<&mut OpenDoc> {
+        let id = self.active_id?;
+        self.docs.iter_mut().find(|d| d.id == id)
+    }
+
+    fn push_recent(&mut self, path: &str) {
+        if path.is_empty() {
+            return;
+        }
+        self.recent_files.retain(|p| p != path);
+        self.recent_files.insert(0, path.to_string());
+        if self.recent_files.len() > 15 {
+            self.recent_files.truncate(15);
+        }
+    }
+
+    pub fn new_outline(&mut self) -> u32 {
+        let name = format!("untitled-{}.leo", self.untitled_seq);
+        self.untitled_seq += 1;
+        let id = self.alloc_doc_id();
+        let doc = OpenDoc::new(id, name.clone(), Outline::new_empty());
+        self.docs.push(doc);
+        self.active_id = Some(id);
+        self.log_info(format!("created: {name}"));
+        id
+    }
+
+    pub fn open_xml(&mut self, xml_content: &str, path: &str) -> Result<u32, String> {
+        // If already open by exact path, switch to it
+        if !path.is_empty() {
+            if let Some(existing) = self
+                .docs
+                .iter()
+                .find(|d| d.outline.file_path.as_deref() == Some(path))
+            {
+                let id = existing.id;
+                self.active_id = Some(id);
+                return Ok(id);
+            }
+        }
+
+        let start = std::time::Instant::now();
+        let mut parsed = xml::parse_leo_xml(xml_content)?;
+        if !path.is_empty() {
+            parsed.file_path = Some(path.to_string());
+        }
+        let outline_elapsed = start.elapsed().as_secs_f64();
+
+        // Automatically read existing external @file / @clean / @edit files from disk (like original Leo)
+        let mut file_stamps: HashMap<PathBuf, FileStamp> = HashMap::new();
+        if !path.is_empty() {
+            let leo_p = PathBuf::from(path);
+            if let Some(st) = FileStamp::of(&leo_p) {
+                file_stamps.insert(leo_p, st);
+            }
+        }
+
+        let ext_start = std::time::Instant::now();
+        let mut ext_read_count = 0usize;
+        let mut ext_errors: Vec<String> = Vec::new();
+        if !path.is_empty() {
+            let targets = atfile::external_file_targets(&parsed);
+            for (pos, target_path) in targets {
+                if target_path.exists() {
+                    match atfile::read_external_node_ex(&mut parsed, &pos, false) {
+                        Ok((p, _)) => {
+                            if let Some(st) = FileStamp::of(&p) {
+                                file_stamps.insert(p, st);
+                            }
+                            ext_read_count += 1;
+                        }
+                        Err(e) => ext_errors.push(e),
+                    }
+                }
+            }
+            parsed.changed = false;
+            for n in parsed.nodes.values_mut() {
+                n.dirty = false;
+            }
+        }
+        let ext_elapsed = ext_start.elapsed().as_secs_f64();
+
+        let count = parsed.nodes.len();
+        let display = if path.is_empty() {
+            let n = format!("outline-{}.leo", self.untitled_seq);
+            self.untitled_seq += 1;
+            n
+        } else {
+            path.rsplit(['/', '\\']).next().unwrap_or(path).to_string()
+        };
+        let id = self.alloc_doc_id();
+        let mut doc = OpenDoc::new(id, display.clone(), parsed);
+        doc.file_stamps = file_stamps;
+        self.docs.push(doc);
+        self.active_id = Some(id);
+        if !path.is_empty() {
+            self.push_recent(path);
+        }
+        self.log_out(format!(
+            "read outline in {outline_elapsed:.2} seconds ({count} nodes): {display}"
+        ));
+        if ext_read_count > 0 {
+            self.log_out(format!(
+                "read {ext_read_count} files in {ext_elapsed:.2} seconds"
+            ));
+        }
+        for err in ext_errors.into_iter().take(5) {
+            self.log_err(err);
+        }
+        Ok(id)
+    }
+
+    pub fn open_file(&mut self, path: &str) -> Result<u32, String> {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return Err("File path is empty".to_string());
+        }
+        let content = std::fs::read_to_string(trimmed)
+            .map_err(|e| format!("Failed to read {trimmed}: {e}"))?;
+        self.open_xml(&content, trimmed)
+    }
+
+    pub fn switch_file(&mut self, id: u32) -> bool {
+        if self.docs.iter().any(|d| d.id == id) {
+            self.active_id = Some(id);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn close_file(&mut self, id: u32) -> bool {
+        let Some(idx) = self.docs.iter().position(|d| d.id == id) else {
+            return false;
+        };
+        self.docs.remove(idx);
+        if self.active_id == Some(id) {
+            self.active_id = if self.docs.is_empty() {
+                None
+            } else {
+                Some(self.docs[idx.min(self.docs.len() - 1)].id)
+            };
+        }
+        true
+    }
+
+    pub fn save_active(&mut self, explicit_path: Option<&str>) -> Result<String, String> {
+        let Some(doc) = self.active_doc_mut() else {
+            return Err("No active outline".to_string());
+        };
+        let target = if let Some(p) = explicit_path.filter(|s| !s.trim().is_empty()) {
+            p.trim().to_string()
+        } else if let Some(existing) = &doc.outline.file_path {
+            existing.clone()
+        } else {
+            return Err("No file path specified".to_string());
+        };
+
+        // Ensure relative @file/@clean/@edit paths resolve against the target .leo path
+        doc.outline.file_path = Some(target.clone());
+
+        // Auto-write all dirty (or not-yet-created) non-ignored external files before saving .leo
+        let mut written_ext = 0usize;
+        let ext_targets = atfile::external_file_targets(&doc.outline);
+        for (pos, ext_path) in ext_targets {
+            if atfile::is_subtree_dirty(&doc.outline, &pos) || !ext_path.exists() {
+                let written_path = atfile::write_external_node(&doc.outline, &pos)?;
+                if let Some(st) = FileStamp::of(&written_path) {
+                    doc.file_stamps.insert(written_path, st);
+                }
+                written_ext += 1;
+            }
+        }
+
+        let xml_out = xml::write_leo_xml(&doc.outline)?;
+        if let Some(parent) = std::path::Path::new(&target).parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        std::fs::write(&target, xml_out).map_err(|e| format!("Failed to write {target}: {e}"))?;
+        let leo_p = PathBuf::from(&target);
+        if let Some(st) = FileStamp::of(&leo_p) {
+            doc.file_stamps.insert(leo_p, st);
+        }
+        doc.display_name = target
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(&target)
+            .to_string();
+        doc.outline.changed = false;
+        for n in doc.outline.nodes.values_mut() {
+            n.dirty = false;
+        }
+        let name = doc.display_name.clone();
+        self.push_recent(&target);
+        if written_ext > 0 {
+            self.log_out(format!("wrote {written_ext} external file(s)"));
+        }
+        self.log_out(format!("saved: {name}"));
+        Ok(target)
+    }
+
+    /// Checks whether the active `.leo` file or any of its tracked external `@<file>` files
+    /// have changed on disk since Leo last read or wrote them.
+    pub fn check_external_changes(&self) -> ExternalChangesDto {
+        let Some(doc) = self.active_doc() else {
+            return ExternalChangesDto {
+                leo_changed: false,
+                leo_path: None,
+                external_changed: Vec::new(),
+            };
+        };
+
+        let mut leo_changed = false;
+        let leo_path = doc.outline.file_path.clone();
+        if let Some(ref lp) = leo_path {
+            let p = PathBuf::from(lp);
+            if let (Some(prev), Some(curr)) = (doc.file_stamps.get(&p), FileStamp::of(&p)) {
+                if *prev != curr {
+                    leo_changed = true;
+                }
+            }
+        }
+
+        let mut external_changed = Vec::new();
+        for (pos, ext_path) in atfile::external_file_targets(&doc.outline) {
+            if let (Some(prev), Some(curr)) =
+                (doc.file_stamps.get(&ext_path), FileStamp::of(&ext_path))
+            {
+                if *prev != curr {
+                    let headline = doc
+                        .outline
+                        .node_at(&pos)
+                        .map(|n| n.headline.clone())
+                        .unwrap_or_default();
+                    external_changed.push(ChangedExternalDto {
+                        pos_id: encode_pos(&pos),
+                        headline,
+                        path: ext_path.display().to_string(),
+                    });
+                }
+            }
+        }
+
+        ExternalChangesDto {
+            leo_changed,
+            leo_path,
+            external_changed,
+        }
+    }
+
+    /// Reloads externally modified `.leo` or `@<file>` files into the active outline and updates stamps.
+    pub fn reload_external_changes(&mut self) -> Result<usize, String> {
+        let changes = self.check_external_changes();
+        if changes.leo_changed {
+            self.revert_active()?;
+            return Ok(1);
+        }
+        let mut reloaded = 0usize;
+        for ch in changes.external_changed {
+            if let Some(pos) = decode_pos(&ch.pos_id) {
+                let res = {
+                    let Some(doc) = self.active_doc_mut() else {
+                        break;
+                    };
+                    doc.undo.record(&doc.outline, "Reload External File", None);
+                    atfile::read_external_node_ex(&mut doc.outline, &pos, false)
+                };
+                if let Ok((p, _)) = res {
+                    if let Some(st) = FileStamp::of(&p) {
+                        if let Some(doc) = self.active_doc_mut() {
+                            doc.file_stamps.insert(p, st);
+                        }
+                    }
+                    reloaded += 1;
+                }
+            }
+        }
+        if reloaded > 0 {
+            self.log_out(format!("reloaded {reloaded} externally changed file(s)"));
+        }
+        Ok(reloaded)
+    }
+
+    /// Marks current disk stamps as acknowledged (used when user chooses Ignore or Overwrite).
+    pub fn acknowledge_external_changes(&mut self) {
+        let Some(doc) = self.active_doc_mut() else {
+            return;
+        };
+        if let Some(ref lp) = doc.outline.file_path {
+            let p = PathBuf::from(lp);
+            if let Some(st) = FileStamp::of(&p) {
+                doc.file_stamps.insert(p, st);
+            }
+        }
+        for (_, ext_path) in atfile::external_file_targets(&doc.outline) {
+            if let Some(st) = FileStamp::of(&ext_path) {
+                doc.file_stamps.insert(ext_path, st);
+            }
+        }
+    }
+
+    pub fn revert_active(&mut self) -> Result<(), String> {
+        let path = self
+            .active_doc()
+            .and_then(|d| d.outline.file_path.clone())
+            .ok_or("Outline has not been saved to disk yet")?;
+        let content = std::fs::read_to_string(&path)
+            .map_err(|e| format!("Failed to read {path}: {e}"))?;
+        let mut parsed = xml::parse_leo_xml(&content)?;
+        parsed.file_path = Some(path.clone());
+
+        let mut stamps = HashMap::new();
+        let leo_p = PathBuf::from(&path);
+        if let Some(st) = FileStamp::of(&leo_p) {
+            stamps.insert(leo_p, st);
+        }
+        let mut ext_count = 0usize;
+        for (pos, target_path) in atfile::external_file_targets(&parsed) {
+            if target_path.exists() {
+                if let Ok((p, _)) = atfile::read_external_node_ex(&mut parsed, &pos, false) {
+                    if let Some(st) = FileStamp::of(&p) {
+                        stamps.insert(p, st);
+                    }
+                    ext_count += 1;
+                }
+            }
+        }
+        parsed.changed = false;
+        for n in parsed.nodes.values_mut() {
+            n.dirty = false;
+        }
+
+        if let Some(doc) = self.active_doc_mut() {
+            doc.outline = parsed;
+            doc.file_stamps = stamps;
+            doc.undo.clear();
+            doc.history.clear();
+            doc.record_visit();
+        }
+        self.log_out(format!("reverted: {path} ({ext_count} external file(s) synced)"));
+        Ok(())
+    }
+
+    pub fn state_dto(&self) -> WorkspaceStateDto {
+        let files: Vec<OpenFileDto> = self
+            .docs
+            .iter()
+            .map(|d| OpenFileDto {
+                id: d.id,
+                path: d.effective_path(),
+                changed: d.outline.changed,
+                active: self.active_id == Some(d.id),
+            })
+            .collect();
+
+        if let Some(doc) = self.active_doc() {
+            let (tree, expanded) = doc.outline.build_tree_view();
+            let selected_id = Some(encode_pos(&doc.outline.selected));
+            let sel_node = doc.outline.node_at(&doc.outline.selected);
+            let counts = doc.outline.ref_counts();
+            let clone_count = counts.values().filter(|&&c| c > 1).count();
+            let (gnx, headline, body, is_clone, is_marked, is_dirty, is_at_file) = match sel_node {
+                Some(n) => (
+                    n.gnx.clone(),
+                    n.headline.clone(),
+                    n.body.clone(),
+                    counts.get(&n.gnx).copied().unwrap_or(0) > 1,
+                    n.marked,
+                    n.dirty,
+                    n.at_file_directive().is_some(),
+                ),
+                None => (String::new(), String::new(), String::new(), false, false, false, false),
+            };
+            let selected_path = doc.outline.breadcrumb_path(&doc.outline.selected);
+            let selected_language = doc.outline.detect_language(&doc.outline.selected);
+            let selected_tab_width = doc.outline.detect_tabwidth(&doc.outline.selected);
+            let selected_wrap = doc.outline.detect_wrap(&doc.outline.selected);
+            let hoist_label = doc
+                .outline
+                .hoist_stack
+                .last()
+                .and_then(|p| doc.outline.node_at(p))
+                .map(|n| n.headline.clone());
+
+            WorkspaceStateDto {
+                files,
+                recent_files: self.recent_files.clone(),
+                active_file_id: self.active_id,
+                file_path: Some(doc.effective_path()),
+                changed: doc.outline.changed,
+                tree,
+                expanded,
+                selected_id,
+                selected_gnx: gnx,
+                selected_headline: headline,
+                selected_body: body,
+                selected_path,
+                selected_language,
+                selected_tab_width,
+                selected_wrap,
+                selected_is_clone: is_clone,
+                selected_is_marked: is_marked,
+                selected_is_dirty: is_dirty,
+                selected_is_at_file: is_at_file,
+                hoist_depth: doc.outline.hoist_stack.len(),
+                hoist_label,
+                can_undo: doc.undo.can_undo(),
+                can_redo: doc.undo.can_redo(),
+                node_count: doc.outline.nodes.len(),
+                clone_count,
+                script_buttons: doc.build_script_buttons(),
+                logs: self.logs.clone(),
+            }
+        } else {
+            WorkspaceStateDto {
+                files,
+                recent_files: self.recent_files.clone(),
+                active_file_id: None,
+                file_path: None,
+                changed: false,
+                tree: Vec::new(),
+                expanded: Vec::new(),
+                selected_id: None,
+                selected_gnx: String::new(),
+                selected_headline: String::new(),
+                selected_body: String::new(),
+                selected_path: String::new(),
+                selected_language: "plain".to_string(),
+                selected_tab_width: -4,
+                selected_wrap: false,
+                selected_is_clone: false,
+                selected_is_marked: false,
+                selected_is_dirty: false,
+                selected_is_at_file: false,
+                hoist_depth: 0,
+                hoist_label: None,
+                can_undo: false,
+                can_redo: false,
+                node_count: 0,
+                clone_count: 0,
+                script_buttons: Vec::new(),
+                logs: self.logs.clone(),
+            }
+        }
+    }
+
+    pub fn select(&mut self, pos_id: &str) {
+        if let Some(doc) = self.active_doc_mut() {
+            if let Some(path) = decode_pos(pos_id) {
+                if doc.outline.gnx_at(&path).is_some() {
+                    doc.outline.selected = path;
+                    doc.record_visit();
+                }
+            }
+        }
+    }
+
+    pub fn reveal_and_select(&mut self, pos_id: &str) {
+        if let Some(doc) = self.active_doc_mut() {
+            if let Some(path) = decode_pos(pos_id) {
+                if doc.outline.gnx_at(&path).is_some() {
+                    doc.outline.reveal_position(&path);
+                    doc.outline.selected = path;
+                    doc.record_visit();
+                }
+            }
+        }
+    }
+
+    pub fn goto_gnx(&mut self, gnx: &str) -> bool {
+        if let Some(doc) = self.active_doc_mut() {
+            if let Some(path) = doc.outline.find_position_of_gnx(gnx) {
+                doc.outline.reveal_position(&path);
+                doc.outline.selected = path;
+                doc.record_visit();
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn copy_node(&mut self) -> Result<(), String> {
+        let Some(doc) = self.active_doc() else {
+            return Err("No active outline".to_string());
+        };
+        let clip = doc
+            .outline
+            .copy_subtree(&doc.outline.selected)
+            .ok_or("No selected node")?;
+        let title = doc
+            .outline
+            .node_at(&doc.outline.selected)
+            .map(|n| n.headline.clone())
+            .unwrap_or_default();
+        self.clipboard = Some(clip);
+        self.log_info(format!("copied node: {title}"));
+        Ok(())
+    }
+
+    pub fn cut_node(&mut self) -> Result<(), String> {
+        self.copy_node()?;
+        let Some(doc) = self.active_doc_mut() else {
+            return Err("No active outline".to_string());
+        };
+        let sel = doc.outline.selected.clone();
+        doc.undo.record(&doc.outline, "Cut Node", None);
+        doc.outline.delete_node(&sel)?;
+        doc.record_visit();
+        Ok(())
+    }
+
+    pub fn paste_node(&mut self, as_clone: bool) -> Result<(), String> {
+        let clip = self
+            .clipboard
+            .clone()
+            .ok_or("Node clipboard is empty")?;
+        let Some(doc) = self.active_doc_mut() else {
+            return Err("No active outline".to_string());
+        };
+        let sel = doc.outline.selected.clone();
+        doc.undo.record(
+            &doc.outline,
+            if as_clone { "Paste Node as Clone" } else { "Paste Node" },
+            None,
+        );
+        doc.outline.paste_subtree(&sel, &clip, as_clone)?;
+        doc.record_visit();
+        Ok(())
+    }
+
+    pub fn add_pinned_script_button(&mut self) -> Result<String, String> {
+        let Some(doc) = self.active_doc_mut() else {
+            return Err("No active outline".to_string());
+        };
+        let node = doc
+            .outline
+            .node_at(&doc.outline.selected)
+            .ok_or("No selected node")?;
+        let name = node
+            .headline
+            .trim()
+            .trim_start_matches("@button ")
+            .trim()
+            .to_string();
+        let gnx = node.gnx.clone();
+        if !doc.pinned_buttons.iter().any(|(_, g)| g == &gnx) {
+            doc.pinned_buttons.push((name.clone(), gnx));
+        }
+        self.log_info(format!("created script-button: {name}"));
+        Ok(name)
+    }
+
+    pub fn remove_pinned_script_button(&mut self, gnx: &str) {
+        if let Some(doc) = self.active_doc_mut() {
+            doc.pinned_buttons.retain(|(_, g)| g != gnx);
+        }
+    }
+
+    pub fn compose_by_gnx(&self, gnx: &str) -> String {
+        let Some(doc) = self.active_doc() else {
+            return String::new();
+        };
+        let target = if gnx.is_empty() {
+            match doc.outline.gnx_at(&doc.outline.selected) {
+                Some(g) => g,
+                None => return String::new(),
+            }
+        } else {
+            gnx
+        };
+        atfile::compose_clean_text(&doc.outline, target)
+    }
+
+    /// Returns the detected language (`"python"`, `"javascript"`, `"rust"`, `"plain"`, ...) for `gnx` (or selected node).
+    pub fn language_for_gnx(&self, gnx: &str) -> String {
+        let Some(doc) = self.active_doc() else {
+            return "plain".to_string();
+        };
+        if gnx.is_empty() {
+            return doc.outline.detect_language(&doc.outline.selected);
+        }
+        if let Some(path) = doc.outline.find_position_of_gnx(gnx) {
+            doc.outline.detect_language(&path)
+        } else {
+            "plain".to_string()
+        }
+    }
+
+    /// Executes a composed script using the local `python3` interpreter with a lightweight Leo `(g, c, p)` shim.
+    /// Captures `g.es(...)` / `print(...)` into the Log pane and applies any `p.h`/`p.b` edits back to the outline.
+    pub fn run_python_script(&mut self, gnx: &str) -> Result<Vec<String>, String> {
+        let code = self.compose_by_gnx(gnx);
+        if code.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Snapshot minimal outline state for Python's `c` and `p` objects
+        let (selected_gnx, file_path, nodes_json) = {
+            let doc = self.active_doc().ok_or("No active outline")?;
+            let sel_gnx = doc
+                .outline
+                .gnx_at(&doc.outline.selected)
+                .unwrap_or("")
+                .to_string();
+            let fp = doc.effective_path();
+            let all_pos: Vec<serde_json::Value> = doc
+                .outline
+                .all_positions()
+                .into_iter()
+                .filter_map(|(path, g)| {
+                    let n = doc.outline.nodes.get(&g)?;
+                    Some(serde_json::json!({
+                        "gnx": g,
+                        "pos": encode_pos(&path),
+                        "h": n.headline,
+                        "b": n.body,
+                        "marked": n.marked,
+                    }))
+                })
+                .collect();
+            (sel_gnx, fp, serde_json::Value::Array(all_pos))
+        };
+
+        let payload = serde_json::json!({
+            "code": code,
+            "selectedGnx": selected_gnx,
+            "filePath": file_path,
+            "positions": nodes_json,
+        })
+        .to_string();
+
+        let shim = r#"
+import io, json, sys, traceback
+
+data = json.loads(sys.stdin.read())
+logs = []
+mutations = {}
+
+class _G:
+    def es(self, *args, **kwargs):
+        sep = kwargs.get("sep", " ")
+        logs.append(("log", sep.join(str(a) for a in args)))
+    def es_print(self, *args, **kwargs):
+        self.es(*args, **kwargs)
+    def note(self, *args, **kwargs):
+        sep = kwargs.get("sep", " ")
+        logs.append(("info", sep.join(str(a) for a in args)))
+    def warning(self, *args, **kwargs):
+        sep = kwargs.get("sep", " ")
+        logs.append(("error", sep.join(str(a) for a in args)))
+    def error(self, *args, **kwargs):
+        sep = kwargs.get("sep", " ")
+        logs.append(("error", sep.join(str(a) for a in args)))
+
+class _Pos:
+    def __init__(self, d):
+        self._d = d
+        self.gnx = d["gnx"]
+    @property
+    def h(self):
+        return mutations.get(self.gnx, {}).get("h", self._d["h"])
+    @h.setter
+    def h(self, val):
+        mutations.setdefault(self.gnx, {})["h"] = str(val)
+    @property
+    def b(self):
+        return mutations.get(self.gnx, {}).get("b", self._d["b"])
+    @b.setter
+    def b(self, val):
+        mutations.setdefault(self.gnx, {})["b"] = str(val)
+    def isMarked(self):
+        return bool(self._d.get("marked", False))
+    def copy(self):
+        return _Pos(self._d)
+
+_positions = [_Pos(d) for d in data["positions"]]
+_sel = next((x for x in _positions if x.gnx == data["selectedGnx"]), _positions[0] if _positions else None)
+
+class _Cmdr:
+    def __init__(self):
+        self.p = _sel
+    def all_positions(self):
+        return list(_positions)
+    def all_unique_nodes(self):
+        seen = set()
+        out = []
+        for x in _positions:
+            if x.gnx not in seen:
+                seen.add(x.gnx)
+                out.append(x)
+        return out
+    def fileName(self):
+        return data["filePath"]
+    def redraw(self):
+        pass
+
+g = _G()
+c = _Cmdr()
+p = c.p
+
+buf = io.StringIO()
+old_stdout = sys.stdout
+sys.stdout = buf
+err = None
+try:
+    exec(compile(data["code"], "<leo-script>", "exec"), {"g": g, "c": c, "p": p, "__name__": "__main__"})
+except Exception:
+    err = traceback.format_exc()
+finally:
+    sys.stdout = old_stdout
+
+out_text = buf.getvalue()
+if out_text:
+    for line in out_text.splitlines():
+        logs.append(("log", line))
+
+print(json.dumps({"logs": logs, "mutations": mutations, "error": err}))
+"#;
+
+        let mut child = std::process::Command::new("python3")
+            .args(["-c", shim])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("Failed to launch python3: {e}"))?;
+
+        if let Some(mut stdin) = child.stdin.take() {
+            use std::io::Write;
+            stdin
+                .write_all(payload.as_bytes())
+                .map_err(|e| format!("Failed sending script to python3: {e}"))?;
+        }
+
+        let output = child
+            .wait_with_output()
+            .map_err(|e| format!("python3 execution failed: {e}"))?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(if stderr.is_empty() {
+                "python3 exited with non-zero status".to_string()
+            } else {
+                stderr
+            });
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let parsed: serde_json::Value = serde_json::from_str(stdout.trim())
+            .map_err(|e| format!("Invalid python3 bridge output: {e}"))?;
+
+        // Apply any node headline/body mutations made by the script
+        if let Some(muts) = parsed.get("mutations").and_then(|v| v.as_object()) {
+            if !muts.is_empty() {
+                if let Some(doc) = self.active_doc_mut() {
+                    doc.undo.record(&doc.outline, "Run Python Script", None);
+                    for (m_gnx, fields) in muts {
+                        if let Some(node) = doc.outline.nodes.get_mut(m_gnx) {
+                            if let Some(h) = fields.get("h").and_then(|v| v.as_str()) {
+                                node.headline = h.to_string();
+                                node.dirty = true;
+                                doc.outline.changed = true;
+                            }
+                            if let Some(b) = fields.get("b").and_then(|v| v.as_str()) {
+                                node.body = b.to_string();
+                                node.dirty = true;
+                                doc.outline.changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut collected = Vec::new();
+        if let Some(arr) = parsed.get("logs").and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(pair) = item.as_array() {
+                    let kind = pair.first().and_then(|v| v.as_str()).unwrap_or("log");
+                    let text = pair.get(1).and_then(|v| v.as_str()).unwrap_or("");
+                    self.log_msg(kind, text);
+                    collected.push(text.to_string());
+                }
+            }
+        }
+
+        if let Some(err) = parsed.get("error").and_then(|v| v.as_str()) {
+            if !err.is_empty() {
+                for line in err.lines() {
+                    self.log_err(line);
+                }
+                return Err(err.to_string());
+            }
+        }
+
+        if collected.is_empty() {
+            self.log_info("script finished.");
+        }
+        Ok(collected)
+    }
+
+    pub fn nav_search(&self, query: &str, include_bodies: bool, scope: u8) -> Vec<NavEntryDto> {
+        let Some(doc) = self.active_doc() else {
+            return Vec::new();
+        };
+        find::nav_search(&doc.outline, query, include_bodies, scope)
+    }
+
+    pub fn nav_quick_list(&self, kind: &str) -> Vec<NavEntryDto> {
+        let Some(doc) = self.active_doc() else {
+            return Vec::new();
+        };
+        find::nav_quick_list(&doc.outline, kind, &doc.history)
+    }
+
+    pub fn find_step(&mut self, opts: &SearchOptions, forward: bool) -> Option<SearchHit> {
+        let doc = self.active_doc_mut()?;
+        let last_key = doc.last_find_key.clone();
+        let hit = find::find_step(&mut doc.outline, opts, forward, last_key.as_deref())?;
+        doc.last_find_key = Some(format!("{}:{}:{}", hit.pos_id, hit.line, hit.column));
+        doc.record_visit();
+        Some(hit)
+    }
+
+    pub fn replace_one(&mut self, opts: &SearchOptions, replacement: &str, then_find: bool) -> (bool, Option<SearchHit>) {
+        let Some(doc) = self.active_doc_mut() else {
+            return (false, None);
+        };
+        doc.undo.record(&doc.outline, "Replace", None);
+        let replaced = find::replace_one_in_selected(&mut doc.outline, opts, replacement);
+        let next = if then_find {
+            let last = doc.last_find_key.clone();
+            let h = find::find_step(&mut doc.outline, opts, true, last.as_deref());
+            if let Some(ref hit) = h {
+                doc.last_find_key = Some(format!("{}:{}:{}", hit.pos_id, hit.line, hit.column));
+                doc.record_visit();
+            }
+            h
+        } else {
+            None
+        };
+        (replaced, next)
+    }
+
+    pub fn replace_all(&mut self, opts: &SearchOptions, replacement: &str) -> usize {
+        let Some(doc) = self.active_doc_mut() else {
+            return 0;
+        };
+        doc.undo.record(&doc.outline, "Replace All", None);
+        let n = find::replace_all(&mut doc.outline, opts, replacement);
+        self.log_out(format!("replaced {n} occurrence(s) of '{}'", opts.query));
+        n
+    }
+
+    pub fn clone_find_all(&mut self, opts: &SearchOptions) -> Result<usize, String> {
+        let Some(doc) = self.active_doc_mut() else {
+            return Err("No active outline".to_string());
+        };
+        doc.undo.record(&doc.outline, "Clone-Find", None);
+        let (_, count) = find::clone_find_all(&mut doc.outline, opts)?;
+        doc.record_visit();
+        self.log_out(format!("clone-find '{}': gathered {count} live clone(s)", opts.query));
+        Ok(count)
+    }
+
+    /// Complete catalog of Leo commands exposed to the Minibuffer autocomplete.
+    pub fn command_catalog() -> &'static [LeoCommandDto] {
+        &[
+            LeoCommandDto { name: "insert-node", does: "Insert a new sibling node after the selected node" },
+            LeoCommandDto { name: "insert-child", does: "Insert a new child node under the selected node" },
+            LeoCommandDto { name: "clone-node", does: "Create a live clone of the selected node" },
+            LeoCommandDto { name: "delete-node", does: "Delete the selected node occurrence" },
+            LeoCommandDto { name: "cut-node", does: "Cut the selected node to the node clipboard" },
+            LeoCommandDto { name: "copy-node", does: "Copy the selected node to the node clipboard" },
+            LeoCommandDto { name: "paste-node", does: "Paste the clipboard node as a new copy" },
+            LeoCommandDto { name: "paste-retaining-clones", does: "Paste the clipboard node as a live clone" },
+            LeoCommandDto { name: "move-outline-up", does: "Move the selected node up among siblings" },
+            LeoCommandDto { name: "move-outline-down", does: "Move the selected node down among siblings" },
+            LeoCommandDto { name: "move-outline-left", does: "Move the selected node out one level" },
+            LeoCommandDto { name: "move-outline-right", does: "Move the selected node under its previous sibling" },
+            LeoCommandDto { name: "promote", does: "Promote all children of the selected node to siblings" },
+            LeoCommandDto { name: "demote", does: "Demote all following siblings into children" },
+            LeoCommandDto { name: "sort-siblings", does: "Sort siblings of the selected node alphabetically" },
+            LeoCommandDto { name: "sort-children", does: "Sort children of the selected node alphabetically" },
+            LeoCommandDto { name: "hoist", does: "Hoist the outline to focus on the selected subtree" },
+            LeoCommandDto { name: "dehoist", does: "Exit one hoist level" },
+            LeoCommandDto { name: "toggle-mark", does: "Mark or unmark the selected node" },
+            LeoCommandDto { name: "mark-subheads", does: "Mark all descendant nodes" },
+            LeoCommandDto { name: "mark-changed-items", does: "Mark all modified (dirty) nodes" },
+            LeoCommandDto { name: "unmark-all", does: "Clear all marks in the outline" },
+            LeoCommandDto { name: "expand-all", does: "Expand all nodes in the outline" },
+            LeoCommandDto { name: "expand-all-subheads", does: "Expand all nodes under the selected node" },
+            LeoCommandDto { name: "contract-all", does: "Collapse all nodes in the outline" },
+            LeoCommandDto { name: "contract-all-other-nodes", does: "Collapse everything except the path to this node" },
+            LeoCommandDto { name: "expand-to-level-1", does: "Expand outline to level 1" },
+            LeoCommandDto { name: "expand-to-level-2", does: "Expand outline to level 2" },
+            LeoCommandDto { name: "expand-to-level-3", does: "Expand outline to level 3" },
+            LeoCommandDto { name: "goto-next-visible", does: "Select the next visible node" },
+            LeoCommandDto { name: "goto-prev-visible", does: "Select the previous visible node" },
+            LeoCommandDto { name: "contract-or-go-left", does: "Collapse the node, or move to its parent" },
+            LeoCommandDto { name: "expand-and-go-right", does: "Expand the node, or move to its first child" },
+            LeoCommandDto { name: "goto-next-marked", does: "Jump to the next marked node" },
+            LeoCommandDto { name: "goto-next-changed", does: "Jump to the next modified node" },
+            LeoCommandDto { name: "goto-next-clone", does: "Jump to the next clone of the selected node" },
+            LeoCommandDto { name: "goto-first-node", does: "Jump to the first node in the outline" },
+            LeoCommandDto { name: "goto-last-node", does: "Jump to the last visible node" },
+            LeoCommandDto { name: "undo", does: "Undo the last outline or text change" },
+            LeoCommandDto { name: "redo", does: "Redo the last undone change" },
+            LeoCommandDto { name: "clone-find-all", does: "Usage: clone-find-all <query> — gather live clones of matches" },
+            LeoCommandDto { name: "write-at-file-nodes", does: "Write all @clean / @file / @edit external files to disk" },
+            LeoCommandDto { name: "write-selected-at-file", does: "Write the selected @clean / @file / @edit node to disk" },
+            LeoCommandDto { name: "refresh-from-disk", does: "Sync the selected @clean / @file / @edit node from disk" },
+            LeoCommandDto { name: "revert", does: "Revert the active outline to its last saved state on disk" },
+            LeoCommandDto { name: "script-button", does: "Pin the selected node as a button in the script-button bar" },
+            LeoCommandDto { name: "new-outline", does: "Open a fresh untitled outline tab" },
+            LeoCommandDto { name: "open", does: "Usage: open <path> — open a .leo outline from disk" },
+            LeoCommandDto { name: "save", does: "Save the active outline to disk" },
+            LeoCommandDto { name: "save-as", does: "Usage: save-as <path> — save the active outline to a new path" },
+        ]
+    }
+
+    /// Executes a Leo command by name (with optional arguments, e.g. `open foo.leo`, `clone-find-all greet`).
+    pub fn run_command(&mut self, raw: &str) -> Result<String, String> {
+        let trimmed = raw.trim().trim_start_matches(['-', '!']);
+        if trimmed.is_empty() {
+            return Ok(String::new());
+        }
+        let (cmd, arg) = match trimmed.split_once(' ') {
+            Some((c, a)) => (c.trim().to_lowercase(), a.trim()),
+            None => (trimmed.to_lowercase(), ""),
+        };
+
+        match cmd.as_str() {
+            "new-outline" => {
+                self.new_outline();
+                Ok("Created new outline".to_string())
+            }
+            "open" => {
+                if arg.is_empty() {
+                    return Err("Usage: open <path-to-file.leo>".to_string());
+                }
+                self.open_file(arg)?;
+                Ok(format!("Opened {arg}"))
+            }
+            "save" => {
+                let p = self.save_active(None)?;
+                Ok(format!("Saved {p}"))
+            }
+            "save-as" => {
+                if arg.is_empty() {
+                    return Err("Usage: save-as <path-to-file.leo>".to_string());
+                }
+                let p = self.save_active(Some(arg))?;
+                Ok(format!("Saved {p}"))
+            }
+            "revert" => {
+                self.revert_active()?;
+                Ok("Reverted outline".to_string())
+            }
+            "insert-node" => {
+                let doc = self.active_doc_mut().ok_or("No active outline")?;
+                let sel = doc.outline.selected.clone();
+                doc.undo.record(&doc.outline, "Insert Node", None);
+                let title = if arg.is_empty() { "New Node" } else { arg };
+                doc.outline.insert_node(&sel, title)?;
+                doc.record_visit();
+                Ok(format!("Inserted '{title}'"))
+            }
+            "insert-child" => {
+                let doc = self.active_doc_mut().ok_or("No active outline")?;
+                let sel = doc.outline.selected.clone();
+                doc.undo.record(&doc.outline, "Insert Child", None);
+                let title = if arg.is_empty() { "New Child" } else { arg };
+                doc.outline.insert_child(&sel, title)?;
+                doc.record_visit();
+                Ok(format!("Inserted child '{title}'"))
+            }
+            "clone-node" | "clone_node" => {
+                let doc = self.active_doc_mut().ok_or("No active outline")?;
+                let sel = doc.outline.selected.clone();
+                doc.undo.record(&doc.outline, "Clone Node", None);
+                doc.outline.clone_node(&sel)?;
+                doc.record_visit();
+                Ok("Cloned node".to_string())
+            }
+            "delete-node" | "delete_node" => {
+                let doc = self.active_doc_mut().ok_or("No active outline")?;
+                let sel = doc.outline.selected.clone();
+                doc.undo.record(&doc.outline, "Delete Node", None);
+                doc.outline.delete_node(&sel)?;
+                doc.record_visit();
+                Ok("Deleted node".to_string())
+            }
+            "cut-node" => {
+                self.cut_node()?;
+                Ok("Cut node".to_string())
+            }
+            "copy-node" => {
+                self.copy_node()?;
+                Ok("Copied node".to_string())
+            }
+            "paste-node" => {
+                self.paste_node(false)?;
+                Ok("Pasted node".to_string())
+            }
+            "paste-retaining-clones" => {
+                self.paste_node(true)?;
+                Ok("Pasted node as clone".to_string())
+            }
+            "move-outline-up" => {
+                let doc = self.active_doc_mut().ok_or("No active outline")?;
+                let sel = doc.outline.selected.clone();
+                doc.undo.record(&doc.outline, "Move Up", None);
+                doc.outline.move_up(&sel)?;
+                Ok(String::new())
+            }
+            "move-outline-down" => {
+                let doc = self.active_doc_mut().ok_or("No active outline")?;
+                let sel = doc.outline.selected.clone();
+                doc.undo.record(&doc.outline, "Move Down", None);
+                doc.outline.move_down(&sel)?;
+                Ok(String::new())
+            }
+            "move-outline-left" => {
+                let doc = self.active_doc_mut().ok_or("No active outline")?;
+                let sel = doc.outline.selected.clone();
+                doc.undo.record(&doc.outline, "Move Left", None);
+                doc.outline.move_left(&sel)?;
+                Ok(String::new())
+            }
+            "move-outline-right" => {
+                let doc = self.active_doc_mut().ok_or("No active outline")?;
+                let sel = doc.outline.selected.clone();
+                doc.undo.record(&doc.outline, "Move Right", None);
+                doc.outline.move_right(&sel)?;
+                Ok(String::new())
+            }
+            "promote" => {
+                let doc = self.active_doc_mut().ok_or("No active outline")?;
+                let sel = doc.outline.selected.clone();
+                doc.undo.record(&doc.outline, "Promote", None);
+                doc.outline.promote(&sel)?;
+                Ok("Promoted children".to_string())
+            }
+            "demote" => {
+                let doc = self.active_doc_mut().ok_or("No active outline")?;
+                let sel = doc.outline.selected.clone();
+                doc.undo.record(&doc.outline, "Demote", None);
+                doc.outline.demote(&sel)?;
+                Ok("Demoted siblings".to_string())
+            }
+            "sort-siblings" => {
+                let doc = self.active_doc_mut().ok_or("No active outline")?;
+                let sel = doc.outline.selected.clone();
+                doc.undo.record(&doc.outline, "Sort Siblings", None);
+                doc.outline.sort_siblings(&sel)?;
+                self.log_info("sorted siblings");
+                Ok("Sorted siblings".to_string())
+            }
+            "sort-children" => {
+                let doc = self.active_doc_mut().ok_or("No active outline")?;
+                let sel = doc.outline.selected.clone();
+                doc.undo.record(&doc.outline, "Sort Children", None);
+                doc.outline.sort_children(&sel)?;
+                self.log_info("sorted children");
+                Ok("Sorted children".to_string())
+            }
+            "hoist" => {
+                let doc = self.active_doc_mut().ok_or("No active outline")?;
+                let sel = doc.outline.selected.clone();
+                doc.outline.hoist(&sel)?;
+                let h = doc.outline.node_at(&sel).map(|n| n.headline.clone()).unwrap_or_default();
+                self.log_info(format!("hoisted: {h}"));
+                Ok(format!("Hoisted '{h}'"))
+            }
+            "dehoist" => {
+                let doc = self.active_doc_mut().ok_or("No active outline")?;
+                if doc.outline.dehoist() {
+                    self.log_info("de-hoisted outline");
+                    Ok("De-hoisted".to_string())
+                } else {
+                    Err("Outline is not hoisted".to_string())
+                }
+            }
+            "toggle-mark" | "toggle_mark" | "mark" => {
+                let doc = self.active_doc_mut().ok_or("No active outline")?;
+                let sel = doc.outline.selected.clone();
+                doc.undo.record(&doc.outline, "Toggle Mark", None);
+                doc.outline.toggle_mark(&sel)?;
+                Ok(String::new())
+            }
+            "mark-subheads" => {
+                let doc = self.active_doc_mut().ok_or("No active outline")?;
+                let sel = doc.outline.selected.clone();
+                doc.undo.record(&doc.outline, "Mark Subheads", None);
+                let n = doc.outline.mark_subheads(&sel);
+                self.log_info(format!("marked {n} subhead(s)"));
+                Ok(format!("Marked {n} subhead(s)"))
+            }
+            "mark-changed-items" => {
+                let doc = self.active_doc_mut().ok_or("No active outline")?;
+                doc.undo.record(&doc.outline, "Mark Changed", None);
+                let n = doc.outline.mark_changed_items();
+                self.log_info(format!("marked {n} changed node(s)"));
+                Ok(format!("Marked {n} changed node(s)"))
+            }
+            "unmark-all" => {
+                let doc = self.active_doc_mut().ok_or("No active outline")?;
+                doc.undo.record(&doc.outline, "Unmark All", None);
+                let n = doc.outline.unmark_all();
+                self.log_info(format!("unmarked {n} node(s)"));
+                Ok(format!("Unmarked {n} node(s)"))
+            }
+            "expand-all" => {
+                let doc = self.active_doc_mut().ok_or("No active outline")?;
+                doc.outline.expand_all();
+                Ok(String::new())
+            }
+            "expand-all-subheads" => {
+                let doc = self.active_doc_mut().ok_or("No active outline")?;
+                let sel = doc.outline.selected.clone();
+                doc.outline.expand_all_subheads(&sel);
+                Ok(String::new())
+            }
+            "contract-all" | "collapse-all" => {
+                let doc = self.active_doc_mut().ok_or("No active outline")?;
+                doc.outline.collapse_all();
+                Ok(String::new())
+            }
+            "contract-all-other-nodes" => {
+                let doc = self.active_doc_mut().ok_or("No active outline")?;
+                let sel = doc.outline.selected.clone();
+                doc.outline.contract_all_other_nodes(&sel);
+                Ok(String::new())
+            }
+            "expand-to-level-1" => {
+                let doc = self.active_doc_mut().ok_or("No active outline")?;
+                doc.outline.expand_to_level(1);
+                Ok(String::new())
+            }
+            "expand-to-level-2" => {
+                let doc = self.active_doc_mut().ok_or("No active outline")?;
+                doc.outline.expand_to_level(2);
+                Ok(String::new())
+            }
+            "expand-to-level-3" => {
+                let doc = self.active_doc_mut().ok_or("No active outline")?;
+                doc.outline.expand_to_level(3);
+                Ok(String::new())
+            }
+            "goto-next-visible" => {
+                let doc = self.active_doc_mut().ok_or("No active outline")?;
+                if doc.outline.goto_next_visible() {
+                    doc.record_visit();
+                }
+                Ok(String::new())
+            }
+            "goto-prev-visible" => {
+                let doc = self.active_doc_mut().ok_or("No active outline")?;
+                if doc.outline.goto_prev_visible() {
+                    doc.record_visit();
+                }
+                Ok(String::new())
+            }
+            "contract-or-go-left" => {
+                let doc = self.active_doc_mut().ok_or("No active outline")?;
+                if doc.outline.contract_or_go_left() {
+                    doc.record_visit();
+                }
+                Ok(String::new())
+            }
+            "expand-and-go-right" => {
+                let doc = self.active_doc_mut().ok_or("No active outline")?;
+                if doc.outline.expand_and_go_right() {
+                    doc.record_visit();
+                }
+                Ok(String::new())
+            }
+            "goto-next-marked" => {
+                let doc = self.active_doc_mut().ok_or("No active outline")?;
+                if !doc.outline.goto_next_marked() {
+                    self.log_info("no marked node found");
+                } else {
+                    doc.record_visit();
+                }
+                Ok(String::new())
+            }
+            "goto-next-changed" => {
+                let doc = self.active_doc_mut().ok_or("No active outline")?;
+                if !doc.outline.goto_next_changed() {
+                    self.log_info("no changed node found");
+                } else {
+                    doc.record_visit();
+                }
+                Ok(String::new())
+            }
+            "goto-next-clone" => {
+                let doc = self.active_doc_mut().ok_or("No active outline")?;
+                if !doc.outline.goto_next_clone() {
+                    self.log_info("no other clone of this node");
+                } else {
+                    doc.record_visit();
+                }
+                Ok(String::new())
+            }
+            "goto-first-node" => {
+                let doc = self.active_doc_mut().ok_or("No active outline")?;
+                doc.outline.goto_first_node();
+                doc.record_visit();
+                Ok(String::new())
+            }
+            "goto-last-node" => {
+                let doc = self.active_doc_mut().ok_or("No active outline")?;
+                doc.outline.goto_last_node();
+                doc.record_visit();
+                Ok(String::new())
+            }
+            "undo" => {
+                let doc = self.active_doc_mut().ok_or("No active outline")?;
+                if let Some(label) = doc.undo.undo(&mut doc.outline) {
+                    self.log_info(format!("undo: {label}"));
+                    Ok(format!("Undo: {label}"))
+                } else {
+                    Ok(String::new())
+                }
+            }
+            "redo" => {
+                let doc = self.active_doc_mut().ok_or("No active outline")?;
+                if let Some(label) = doc.undo.redo(&mut doc.outline) {
+                    self.log_info(format!("redo: {label}"));
+                    Ok(format!("Redo: {label}"))
+                } else {
+                    Ok(String::new())
+                }
+            }
+            "clone-find-all" => {
+                if arg.is_empty() {
+                    return Err("Usage: clone-find-all <query>".to_string());
+                }
+                let opts = SearchOptions {
+                    query: arg.to_string(),
+                    case_sensitive: false,
+                    whole_word: false,
+                    search_headline: true,
+                    search_body: true,
+                    scope: 0,
+                    mark_finds: false,
+                    mark_changes: false,
+                };
+                let n = self.clone_find_all(&opts)?;
+                Ok(format!("Clone-Find gathered {n} node(s)"))
+            }
+            "write-at-file-nodes" => {
+                let doc = self.active_doc_mut().ok_or("No active outline")?;
+                let positions = atfile::find_all_external_positions(&doc.outline);
+                if positions.is_empty() {
+                    self.log_info("no @clean / @file / @edit nodes in outline");
+                    return Ok(String::new());
+                }
+                let mut written = 0usize;
+                for pos in positions {
+                    let p = atfile::write_external_node(&doc.outline, &pos)?;
+                    if let Some(st) = FileStamp::of(&p) {
+                        doc.file_stamps.insert(p, st);
+                    }
+                    written += 1;
+                }
+                self.log_out(format!("wrote {written} external file(s)"));
+                Ok(format!("Wrote {written} external file(s)"))
+            }
+            "write-selected-at-file" => {
+                let doc = self.active_doc_mut().ok_or("No active outline")?;
+                let sel = doc.outline.selected.clone();
+                let path = atfile::write_external_node(&doc.outline, &sel)?;
+                if let Some(st) = FileStamp::of(&path) {
+                    doc.file_stamps.insert(path.clone(), st);
+                }
+                self.log_out(format!("wrote: {}", path.display()));
+                Ok(format!("Wrote {}", path.display()))
+            }
+            "refresh-from-disk" => {
+                let doc = self.active_doc_mut().ok_or("No active outline")?;
+                let sel = doc.outline.selected.clone();
+                doc.undo.record(&doc.outline, "Refresh from Disk", None);
+                let (path, updated) = atfile::read_external_node(&mut doc.outline, &sel)?;
+                if let Some(st) = FileStamp::of(&path) {
+                    doc.file_stamps.insert(path.clone(), st);
+                }
+                self.log_out(format!("refreshed {} ({updated} node(s) updated)", path.display()));
+                Ok(format!("Refreshed {}", path.display()))
+            }
+            "script-button" => {
+                let name = self.add_pinned_script_button()?;
+                Ok(format!("Pinned button '{name}'"))
+            }
+            other => Err(format!("Unknown command: {other}")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workspace_multi_tabs_and_clipboard() {
+        let mut ws = Workspace::new();
+        assert_eq!(ws.docs.len(), 1);
+        let id2 = ws.new_outline();
+        assert_eq!(ws.docs.len(), 2);
+        assert_eq!(ws.active_id, Some(id2));
+
+        // Copy & paste as clone inside doc2
+        ws.run_command("insert-node Alpha").unwrap();
+        ws.copy_node().unwrap();
+        ws.paste_node(true).unwrap();
+        let dto = ws.state_dto();
+        assert!(dto.selected_is_clone);
+
+        // Sort siblings
+        ws.run_command("sort-siblings").unwrap();
+
+        // Close doc2 -> falls back to demo.leo
+        assert!(ws.close_file(id2));
+        assert_eq!(ws.docs.len(), 1);
+        assert_eq!(ws.active_id, Some(1));
+    }
+
+    #[test]
+    fn p0_auto_write_on_save_auto_read_on_open_and_external_change_reload() {
+        let dir = std::env::temp_dir().join(format!(
+            "leo_nsh_p0_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let leo_path = dir.join("proj.leo");
+
+        let mut ws = Workspace::new();
+        ws.new_outline();
+        let fn_gnx = {
+            let doc = ws.active_doc_mut().unwrap();
+            doc.outline.set_headline(&[0], "@path src".into()).unwrap();
+            let app_pos = doc.outline.insert_child(&[0], "@clean app.py").unwrap();
+            doc.outline
+                .set_body(
+                    &app_pos,
+                    "@first #!/usr/bin/env python3\n@language python\n@\nApp doc\n@c\n@others\n"
+                        .into(),
+                )
+                .unwrap();
+            let fn_pos = doc.outline.insert_child(&app_pos, "def greet").unwrap();
+            doc.outline
+                .set_body(&fn_pos, "def greet():\n    return 'v1'\n".into())
+                .unwrap();
+            let g = doc.outline.gnx_at(&fn_pos).unwrap().to_string();
+
+            // Ignored subtree should NOT be written
+            let ign_pos = doc.outline.insert_node(&[0], "@ignore").unwrap();
+            let ign_file = doc.outline.insert_child(&ign_pos, "@clean skip.py").unwrap();
+            doc.outline.set_body(&ign_file, "SKIP = True\n".into()).unwrap();
+            g
+        };
+
+        // 1. Save .leo -> automatically writes src/app.py and skips @ignore
+        ws.save_active(Some(leo_path.to_str().unwrap())).unwrap();
+        let ext_file = dir.join("src/app.py");
+        assert!(ext_file.exists(), "expected @path + @clean file to be written on save");
+        assert!(!dir.join("src/skip.py").exists(), "@ignore file must not be written");
+        let disk_v1 = std::fs::read_to_string(&ext_file).unwrap();
+        assert!(disk_v1.starts_with("#!/usr/bin/env python3\n"));
+        assert!(disk_v1.contains("# App doc\n"));
+        assert!(disk_v1.contains("return 'v1'"));
+
+        // Initially no external changes
+        let ch0 = ws.check_external_changes();
+        assert!(!ch0.leo_changed);
+        assert!(ch0.external_changed.is_empty());
+
+        // 2. Simulate external editor modifying src/app.py on disk (different length guarantees stamp change)
+        let disk_v2 = disk_v1.replace("return 'v1'", "return 'v2-from-disk'");
+        std::fs::write(&ext_file, &disk_v2).unwrap();
+
+        let ch1 = ws.check_external_changes();
+        assert_eq!(ch1.external_changed.len(), 1);
+        assert!(ch1.external_changed[0].path.ends_with("src/app.py"));
+
+        // 3. Reload external changes -> child node `def greet` updated in memory
+        let reloaded = ws.reload_external_changes().unwrap();
+        assert_eq!(reloaded, 1);
+        let fn_body = ws
+            .active_doc()
+            .unwrap()
+            .outline
+            .nodes
+            .get(&fn_gnx)
+            .unwrap()
+            .body
+            .clone();
+        assert!(fn_body.contains("return 'v2-from-disk'"));
+        assert!(ws.check_external_changes().external_changed.is_empty());
+
+        // 4. Open .leo fresh in a brand-new Workspace -> auto-reads src/app.py on open!
+        let mut ws2 = Workspace::new();
+        ws2.open_file(leo_path.to_str().unwrap()).unwrap();
+        let fn_body_fresh = ws2
+            .active_doc()
+            .unwrap()
+            .outline
+            .nodes
+            .get(&fn_gnx)
+            .unwrap()
+            .body
+            .clone();
+        assert!(fn_body_fresh.contains("return 'v2-from-disk'"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
