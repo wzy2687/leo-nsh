@@ -149,3 +149,15 @@ test("discovers @chapters and switches via chapter-select", async () => {
   await app.type("id:minibuffer-input", "chapter-select main\n");
   expect(app.texts()).toContain("Welcome to Leo NSH");
 });
+
+test("preview tab renders Markdown headings and switches to Composed Code", async () => {
+  const app = await openDesktop();
+
+  await app.press("id:tab-preview");
+  expect(app.texts()).toContain("Rendered");
+  expect(app.texts()).toContain("Composed Code");
+  expect(app.texts()).toContain("Leo NSH — Native Rust + NSH Rewrite of Leo Editor");
+
+  await app.press("id:btn-preview-composed");
+  expect(app.texts()).toContain("# Leo NSH — Native Rust + NSH Rewrite of Leo Editor");
+});

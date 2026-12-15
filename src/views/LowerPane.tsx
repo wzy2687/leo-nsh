@@ -1,10 +1,11 @@
 import { Text, View } from "nsh";
-import { Editor, Tab, Tabs } from "nsh/base";
+import { Tab, Tabs } from "nsh/base";
 import { bindShortcuts, shortcutLabel, type ShortcutName } from "../shortcuts";
 import { store } from "../store";
 import { FindView, focusFindInput } from "./FindView";
 import { LogView } from "./LogView";
 import { focusNavInput, NavView } from "./NavView";
+import { PreviewView } from "./PreviewView";
 
 function PaneTab(props: {
   testID: string;
@@ -65,14 +66,7 @@ export function LowerPane() {
       ) : store.lowerTab() === "find" ? (
         <FindView />
       ) : (
-        <Editor
-          class="flex-1"
-          readOnly
-          value={store.composedPreview()}
-          language={store.bodyLanguage()}
-          lineNumbers
-          classes={{ gutter: "border-r border-border bg-muted pl-2 pr-2", content: "pl-2" }}
-        />
+        <PreviewView />
       )}
     </View>
   );
