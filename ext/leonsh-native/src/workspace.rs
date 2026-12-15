@@ -6,7 +6,8 @@ use crate::atfile;
 use crate::find::{self, NavEntryDto, SearchHit, SearchOptions};
 use crate::leojs;
 use crate::model::{
-    decode_pos, encode_pos, CustomCommandDto, Outline, ScriptButtonDto, SubtreeClip, TreeNodeDto,
+    decode_pos, encode_pos, ChapterDto, CustomCommandDto, Outline, ScriptButtonDto, SubtreeClip,
+    TreeNodeDto,
 };
 use crate::undo::UndoManager;
 use crate::xml;
@@ -108,6 +109,8 @@ pub struct WorkspaceStateDto {
     pub clone_count: usize,
     pub script_buttons: Vec<ScriptButtonDto>,
     pub custom_commands: Vec<CustomCommandDto>,
+    pub chapters: Vec<ChapterDto>,
+    pub active_chapter: String,
     pub logs: Vec<LogLineDto>,
 }
 
@@ -682,13 +685,19 @@ impl Workspace {
                 selected_is_dirty: is_dirty,
                 selected_is_at_file: is_at_file,
                 hoist_depth: doc.outline.hoist_stack.len(),
-                hoist_label,
+                hoist_label: hoist_label.clone(),
                 can_undo: doc.undo.can_undo(),
                 can_redo: doc.undo.can_redo(),
                 node_count: doc.outline.nodes.len(),
                 clone_count,
                 script_buttons: doc.build_script_buttons(),
                 custom_commands: doc.outline.scan_custom_commands(),
+                chapters: doc.outline.scan_chapters(),
+                active_chapter: hoist_label
+                    .as_deref()
+                    .and_then(|h| h.trim().strip_prefix("@chapter "))
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_else(|| "main".to_string()),
                 logs: self.logs.clone(),
             }
         } else {
@@ -720,6 +729,8 @@ impl Workspace {
                 clone_count: 0,
                 script_buttons: Vec::new(),
                 custom_commands: Vec::new(),
+                chapters: Vec::new(),
+                active_chapter: "main".to_string(),
                 logs: self.logs.clone(),
             }
         }
@@ -1415,6 +1426,7 @@ print(json.dumps({"logs": logs, "mutations": mutations, "ops": ops, "error": err
             LeoCommandDto { name: "save-as", does: "Usage: save-as <path> — save the active outline to a new path" },
             LeoCommandDto { name: "import-file", does: "Usage: import-file <path> — import a file as @clean outline nodes" },
             LeoCommandDto { name: "recursive-import", does: "Usage: recursive-import <dir> — recursively import a directory into @clean nodes" },
+            LeoCommandDto { name: "chapter-select", does: "Usage: chapter-select <name|main> — switch active @chapter" },
         ]
     }
 
@@ -1818,6 +1830,13 @@ print(json.dumps({"logs": logs, "mutations": mutations, "ops": ops, "error": err
                 doc.record_visit();
                 self.log_out(format!("recursively imported {count} file(s) from {}", dir.display()));
                 Ok(format!("Imported {count} file(s)"))
+            }
+            "chapter-select" => {
+                let target = if arg.is_empty() { "main" } else { arg };
+                let doc = self.active_doc_mut().ok_or("No active outline")?;
+                doc.outline.select_chapter(target)?;
+                self.log_info(format!("chapter: {target}"));
+                Ok(format!("Chapter: {target}"))
             }
             other => Err(format!("Unknown command: {other}")),
         }

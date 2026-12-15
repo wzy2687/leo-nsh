@@ -133,3 +133,19 @@ test("script API supports p.insertAsLastChild and p.children()", async () => {
   expect(texts).toContain("GenChild");
   expect(texts).toContain("kids:1");
 });
+
+test("discovers @chapters and switches via chapter-select", async () => {
+  const app = await openDesktop();
+
+  await app.press("id:btn-insert");
+  await app.type("id:inline-headline-input", "@chapters\n");
+  await app.type("id:minibuffer-input", "insert-child @chapter notes\n");
+  expect(app.texts()).toContain("Chapter");
+
+  await app.type("id:minibuffer-input", "chapter-select notes\n");
+  expect(app.texts()).toContain("notes");
+  expect(app.texts()).not.toContain("Welcome to Leo NSH");
+
+  await app.type("id:minibuffer-input", "chapter-select main\n");
+  expect(app.texts()).toContain("Welcome to Leo NSH");
+});

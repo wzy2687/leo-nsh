@@ -131,6 +131,8 @@ export class LeoStore {
   readonly hoistLabel;
   readonly scriptButtons;
   readonly customCommands;
+  readonly chapters;
+  readonly activeChapter;
   readonly allCommands;
   readonly logLines;
 
@@ -168,6 +170,8 @@ export class LeoStore {
     this.hoistLabel = computed(() => this.state().hoistLabel);
     this.scriptButtons = computed(() => this.state().scriptButtons);
     this.customCommands = computed(() => this.state().customCommands);
+    this.chapters = computed(() => this.state().chapters);
+    this.activeChapter = computed(() => this.state().activeChapter);
     this.allCommands = computed(() => {
       const custom = this.state().customCommands.map((cc) => ({
         name: cc.name,

@@ -152,6 +152,13 @@ pub struct CustomCommandDto {
     pub gnx: String,
 }
 
+/// A `@chapter <name>` node under `@chapters`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChapterDto {
+    pub name: String,
+    pub pos_id: String,
+}
+
 /// Deep-copied subtree for Cut / Copy / Paste / Paste-as-Clone operations.
 #[derive(Debug, Clone)]
 pub struct SubtreeClip {
@@ -1456,6 +1463,52 @@ impl Outline {
             }
         }
         out
+    }
+
+    /// Scans `@chapters` nodes for `@chapter <name>` children.
+    pub fn scan_chapters(&self) -> Vec<ChapterDto> {
+        let mut out = Vec::new();
+        for (path, gnx) in self.all_positions() {
+            if let Some(n) = self.nodes.get(&gnx) {
+                if n.headline.trim() == "@chapters" {
+                    for (idx, ch_gnx) in n.children.iter().enumerate() {
+                        if let Some(ch) = self.nodes.get(ch_gnx) {
+                            if let Some(rest) = ch.headline.trim().strip_prefix("@chapter ") {
+                                let name = rest.trim();
+                                if !name.is_empty() {
+                                    let mut ch_path = path.clone();
+                                    ch_path.push(idx);
+                                    out.push(ChapterDto {
+                                        name: name.to_string(),
+                                        pos_id: encode_pos(&ch_path),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Selects a chapter by name (`"main"` returns to full outline).
+    pub fn select_chapter(&mut self, name: &str) -> Result<(), String> {
+        let target = name.trim();
+        if target.eq_ignore_ascii_case("main") || target.is_empty() {
+            self.hoist_stack.clear();
+            self.ensure_non_empty();
+            return Ok(());
+        }
+        let chapters = self.scan_chapters();
+        let found = chapters
+            .into_iter()
+            .find(|c| c.name.eq_ignore_ascii_case(target))
+            .ok_or_else(|| format!("Chapter not found: {target}"))?;
+        let path = decode_pos(&found.pos_id).ok_or("Invalid chapter path")?;
+        self.hoist_stack = vec![path.clone()];
+        self.selected = path;
+        Ok(())
     }
 
     /// Finds the first position of a given `gnx` in the outline.

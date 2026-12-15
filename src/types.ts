@@ -42,6 +42,11 @@ export interface CustomCommandDto {
   gnx: string;
 }
 
+export interface ChapterDto {
+  name: string;
+  pos_id: string;
+}
+
 export interface LeoCommandDto {
   name: string;
   does: string;
@@ -75,6 +80,8 @@ export interface WorkspaceStateDto {
   cloneCount: number;
   scriptButtons: ScriptButtonDto[];
   customCommands: CustomCommandDto[];
+  chapters: ChapterDto[];
+  activeChapter: string;
   logs: LogLineDto[];
 }
 

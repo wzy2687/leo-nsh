@@ -1,5 +1,5 @@
 import { cleanup, effect, keymap, type Point, signal, Text, View, type ViewRef } from "nsh";
-import { Button, Input, Tree, type TreeEntry, type TreeRef } from "nsh/base";
+import { Button, Input, Menu, MenuItem, Tree, type TreeEntry, type TreeRef } from "nsh/base";
 import chevron from "../../assets/icons/chevron-right.svg";
 import cloneIcon from "../../assets/icons/clone.svg";
 import { bindShortcut } from "../shortcuts";
@@ -109,7 +109,48 @@ export function Outline() {
 
   return (
     <View class="flex-1">
-      <If when={store.hoistDepth() > 0}>
+      <If when={store.chapters().length > 0}>
+        <View class="h-7 flex-row items-center justify-between border-b border-border bg-muted/40 px-2">
+          <Text class="text-xs text-muted-foreground">Chapter</Text>
+          <Menu
+            offset={4}
+            align="end"
+            popupClass="min-w-40 rounded-md border border-border bg-popover p-1 shadow-md"
+            trigger={
+              <Button
+                hasPopup
+                testID="btn-chapter-switcher"
+                class="h-5 flex-row items-center gap-1 rounded border border-border bg-background px-2 text-xs text-foreground hover:bg-accent"
+              >
+                <Text class="text-xs text-foreground">{store.activeChapter()}</Text>
+                <View class="rotate-90">
+                  <Icon src={chevron} size={10} tone="muted" />
+                </View>
+              </Button>
+            }
+          >
+            <MenuItem
+              checked={store.activeChapter() === "main"}
+              onSelect={() => store.run("chapter-select main")}
+              class="rounded px-2 py-1 text-xs hover:bg-accent"
+            >
+              <Text class="text-xs text-popover-foreground">main</Text>
+            </MenuItem>
+            <Each of={store.chapters()} key={(ch) => ch.pos_id}>
+              {(ch) => (
+                <MenuItem
+                  checked={store.activeChapter() === ch().name}
+                  onSelect={() => store.run(`chapter-select ${ch().name}`)}
+                  class="rounded px-2 py-1 text-xs hover:bg-accent"
+                >
+                  <Text class="text-xs text-popover-foreground">{ch().name}</Text>
+                </MenuItem>
+              )}
+            </Each>
+          </Menu>
+        </View>
+      </If>
+      <If when={store.hoistDepth() > 0 && store.activeChapter() === "main"}>
         <View class="h-7 flex-row items-center justify-between border-b border-border bg-accent/70 px-2.5">
           <Text style={{ numberOfLines: 1 }} class="flex-1 text-xs font-medium text-accent-foreground">
             {`Hoisted: ${store.hoistLabel() ?? ""}`}
