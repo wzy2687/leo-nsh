@@ -1,6 +1,7 @@
 //! Global search, Nav quick-search/lists, step-by-step Outline Find/Replace, and Clone-Find.
 
 use crate::model::{encode_pos, Outline, PosPath};
+use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -11,6 +12,8 @@ pub struct SearchOptions {
     pub case_sensitive: bool,
     #[serde(default)]
     pub whole_word: bool,
+    #[serde(default)]
+    pub regexp: bool,
     #[serde(default = "default_true")]
     pub search_headline: bool,
     #[serde(default = "default_true")]
@@ -55,6 +58,31 @@ pub struct NavEntryDto {
 
 fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
+}
+
+fn build_matcher(opts: &SearchOptions) -> Option<Regex> {
+    if opts.query.is_empty() {
+        return None;
+    }
+    let mut pat = if opts.regexp {
+        opts.query.clone()
+    } else {
+        regex::escape(&opts.query)
+    };
+    if opts.whole_word {
+        pat = format!(r"\b(?:{pat})\b");
+    }
+    RegexBuilder::new(&pat)
+        .case_insensitive(!opts.case_sensitive)
+        .build()
+        .ok()
+}
+
+fn find_match_with_regex(re: &Regex, line: &str) -> Option<(usize, usize)> {
+    let m = re.find(line)?;
+    let col = line[..m.start()].chars().count();
+    let len = m.as_str().chars().count();
+    Some((col, len))
 }
 
 fn find_match_in_line(line: &str, query: &str, case_sensitive: bool, whole_word: bool) -> Option<(usize, usize)> {
@@ -121,9 +149,9 @@ fn scoped_positions(outline: &Outline, scope: u8) -> Vec<(PosPath, String)> {
 
 /// Searches positions within scope and returns all matching hits.
 pub fn search_all(outline: &Outline, opts: &SearchOptions) -> Vec<SearchHit> {
-    if opts.query.is_empty() {
+    let Some(re) = build_matcher(opts) else {
         return Vec::new();
-    }
+    };
     let mut hits = Vec::new();
     for (path, gnx) in scoped_positions(outline, opts.scope) {
         let Some(node) = outline.nodes.get(&gnx) else {
@@ -131,9 +159,7 @@ pub fn search_all(outline: &Outline, opts: &SearchOptions) -> Vec<SearchHit> {
         };
         let pos_id = encode_pos(&path);
         if opts.search_headline {
-            if let Some((col, len)) =
-                find_match_in_line(&node.headline, &opts.query, opts.case_sensitive, opts.whole_word)
-            {
+            if let Some((col, len)) = find_match_with_regex(&re, &node.headline) {
                 hits.push(SearchHit {
                     pos_id: pos_id.clone(),
                     gnx: gnx.clone(),
@@ -148,9 +174,7 @@ pub fn search_all(outline: &Outline, opts: &SearchOptions) -> Vec<SearchHit> {
         }
         if opts.search_body {
             for (idx, line) in node.body.lines().enumerate() {
-                if let Some((col, len)) =
-                    find_match_in_line(line, &opts.query, opts.case_sensitive, opts.whole_word)
-                {
+                if let Some((col, len)) = find_match_with_regex(&re, line) {
                     hits.push(SearchHit {
                         pos_id: pos_id.clone(),
                         gnx: gnx.clone(),
@@ -222,42 +246,51 @@ pub fn replace_one_in_selected(
     opts: &SearchOptions,
     replacement: &str,
 ) -> bool {
+    let Some(re) = build_matcher(opts) else {
+        return false;
+    };
     let Some(gnx) = outline.gnx_at(&outline.selected).map(|s| s.to_string()) else {
         return false;
     };
     let Some(node) = outline.nodes.get_mut(&gnx) else {
         return false;
     };
-    if opts.search_headline {
-        if let Some((new_h, true)) = replace_first(&node.headline, &opts.query, replacement, opts.case_sensitive, opts.whole_word) {
-            node.headline = new_h;
-            node.dirty = true;
-            if opts.mark_changes {
-                node.marked = true;
-            }
-            outline.changed = true;
-            return true;
+    if opts.search_headline && re.is_match(&node.headline) {
+        let new_h = if opts.regexp {
+            re.replace(&node.headline, replacement).into_owned()
+        } else {
+            re.replace(&node.headline, regex::NoExpand(replacement)).into_owned()
+        };
+        node.headline = new_h;
+        node.dirty = true;
+        if opts.mark_changes {
+            node.marked = true;
         }
+        outline.changed = true;
+        return true;
     }
-    if opts.search_body {
-        if let Some((new_b, true)) = replace_first(&node.body, &opts.query, replacement, opts.case_sensitive, opts.whole_word) {
-            node.body = new_b;
-            node.dirty = true;
-            if opts.mark_changes {
-                node.marked = true;
-            }
-            outline.changed = true;
-            return true;
+    if opts.search_body && re.is_match(&node.body) {
+        let new_b = if opts.regexp {
+            re.replace(&node.body, replacement).into_owned()
+        } else {
+            re.replace(&node.body, regex::NoExpand(replacement)).into_owned()
+        };
+        node.body = new_b;
+        node.dirty = true;
+        if opts.mark_changes {
+            node.marked = true;
         }
+        outline.changed = true;
+        return true;
     }
     false
 }
 
 /// Replaces all occurrences across unique VNodes in scope (clones are never double-replaced).
 pub fn replace_all(outline: &mut Outline, opts: &SearchOptions, replacement: &str) -> usize {
-    if opts.query.is_empty() {
+    let Some(re) = build_matcher(opts) else {
         return 0;
-    }
+    };
     let mut seen = HashSet::new();
     let target_gnxs: Vec<String> = scoped_positions(outline, opts.scope)
         .into_iter()
@@ -270,19 +303,25 @@ pub fn replace_all(outline: &mut Outline, opts: &SearchOptions, replacement: &st
         if let Some(node) = outline.nodes.get_mut(&gnx) {
             let mut node_changed = false;
             if opts.search_headline {
-                let (new_h, n) =
-                    replace_text(&node.headline, &opts.query, replacement, opts.case_sensitive, opts.whole_word);
+                let n = re.find_iter(&node.headline).count();
                 if n > 0 {
-                    node.headline = new_h;
+                    node.headline = if opts.regexp {
+                        re.replace_all(&node.headline, replacement).into_owned()
+                    } else {
+                        re.replace_all(&node.headline, regex::NoExpand(replacement)).into_owned()
+                    };
                     total += n;
                     node_changed = true;
                 }
             }
             if opts.search_body {
-                let (new_b, n) =
-                    replace_text(&node.body, &opts.query, replacement, opts.case_sensitive, opts.whole_word);
+                let n = re.find_iter(&node.body).count();
                 if n > 0 {
-                    node.body = new_b;
+                    node.body = if opts.regexp {
+                        re.replace_all(&node.body, replacement).into_owned()
+                    } else {
+                        re.replace_all(&node.body, regex::NoExpand(replacement)).into_owned()
+                    };
                     total += n;
                     node_changed = true;
                 }
@@ -297,59 +336,6 @@ pub fn replace_all(outline: &mut Outline, opts: &SearchOptions, replacement: &st
         }
     }
     total
-}
-
-fn replace_first(
-    text: &str,
-    query: &str,
-    replacement: &str,
-    case_sensitive: bool,
-    whole_word: bool,
-) -> Option<(String, bool)> {
-    let (col, len) = find_match_in_line(text, query, case_sensitive, whole_word)?;
-    let byte_start = text.char_indices().nth(col).map(|(b, _)| b)?;
-    let byte_end = text
-        .char_indices()
-        .nth(col + len)
-        .map(|(b, _)| b)
-        .unwrap_or(text.len());
-    let mut out = String::with_capacity(text.len() + replacement.len());
-    out.push_str(&text[..byte_start]);
-    out.push_str(replacement);
-    out.push_str(&text[byte_end..]);
-    Some((out, true))
-}
-
-fn replace_text(
-    text: &str,
-    query: &str,
-    replacement: &str,
-    case_sensitive: bool,
-    whole_word: bool,
-) -> (String, usize) {
-    if query.is_empty() {
-        return (text.to_string(), 0);
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut count = 0usize;
-    let mut rest = text;
-    while let Some((col, len)) = find_match_in_line(rest, query, case_sensitive, whole_word) {
-        let byte_start = rest.char_indices().nth(col).map(|(b, _)| b).unwrap_or(rest.len());
-        let byte_end = rest
-            .char_indices()
-            .nth(col + len)
-            .map(|(b, _)| b)
-            .unwrap_or(rest.len());
-        out.push_str(&rest[..byte_start]);
-        out.push_str(replacement);
-        rest = &rest[byte_end..];
-        count += 1;
-        if len == 0 {
-            break;
-        }
-    }
-    out.push_str(rest);
-    (out, count)
 }
 
 /// Nav tab quick search: searches headlines (and optionally bodies) grouped nicely with parent headers.
@@ -516,6 +502,7 @@ mod tests {
             query: "greet".into(),
             case_sensitive: false,
             whole_word: false,
+            regexp: false,
             search_headline: true,
             search_body: true,
             scope: 0,
@@ -541,6 +528,7 @@ mod tests {
             query: "foo".into(),
             case_sensitive: true,
             whole_word: true,
+            regexp: false,
             search_headline: false,
             search_body: true,
             scope: 0,
@@ -563,5 +551,27 @@ mod tests {
 
         let with_bodies = nav_search(&o, "greet", true, 0);
         assert!(with_bodies.iter().any(|e| e.kind == "body"));
+    }
+
+    #[test]
+    fn regexp_search_and_capture_group_replace() {
+        let mut o = Outline::new_empty();
+        o.set_body(&[0], "item_12 and item_34".into()).unwrap();
+        let opts = SearchOptions {
+            query: r"item_(\d+)".into(),
+            case_sensitive: true,
+            whole_word: false,
+            regexp: true,
+            search_headline: false,
+            search_body: true,
+            scope: 0,
+            mark_finds: false,
+            mark_changes: false,
+        };
+        let hits = search_all(&o, &opts);
+        assert_eq!(hits.len(), 1);
+        let n = replace_all(&mut o, &opts, "id-$1");
+        assert_eq!(n, 2);
+        assert_eq!(o.node_at(&[0]).unwrap().body, "id-12 and id-34");
     }
 }

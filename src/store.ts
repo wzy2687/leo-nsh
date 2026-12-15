@@ -38,6 +38,7 @@ export interface RevealMatch {
 export interface FindOptionsState {
   ignoreCase: boolean;
   wholeWord: boolean;
+  regexp: boolean;
   headlines: boolean;
   bodies: boolean;
   markFinds: boolean;
@@ -94,6 +95,7 @@ export class LeoStore {
   readonly findOptions = signal<FindOptionsState>({
     ignoreCase: true,
     wholeWord: false,
+    regexp: false,
     headlines: true,
     bodies: true,
     markFinds: false,
@@ -728,6 +730,7 @@ export class LeoStore {
       query: this.findText(),
       case_sensitive: !o.ignoreCase,
       whole_word: o.wholeWord,
+      regexp: o.regexp,
       search_headline: o.headlines,
       search_body: o.bodies,
       scope: o.scope,

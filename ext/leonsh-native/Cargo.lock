@@ -739,6 +739,7 @@ dependencies = [
  "nsh-base",
  "nsh-core",
  "quick-xml",
+ "regex",
  "serde",
  "serde_json",
  "similar",

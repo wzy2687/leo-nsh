@@ -133,6 +133,7 @@ export function FindView() {
       <View class="flex-row flex-wrap items-center">
         <Option flag="ignoreCase" label="Ignore case" />
         <Option flag="wholeWord" label="Whole word" />
+        <Option flag="regexp" label="Regexp" />
         <Option flag="headlines" label="Headlines" />
         <Option flag="bodies" label="Bodies" />
         <Option flag="markFinds" label="Mark finds" />

@@ -1727,6 +1727,7 @@ print(json.dumps({"logs": logs, "mutations": mutations, "ops": ops, "error": err
                     query: arg.to_string(),
                     case_sensitive: false,
                     whole_word: false,
+                    regexp: false,
                     search_headline: true,
                     search_body: true,
                     scope: 0,
