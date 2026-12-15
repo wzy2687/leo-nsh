@@ -120,3 +120,16 @@ test("discovers and executes @command node from Minibuffer", async () => {
   await app.type("id:minibuffer-input", "say-hi\n");
   expect(app.texts()).toContain("hello-from-command");
 });
+
+test("script API supports p.insertAsLastChild and p.children()", async () => {
+  const app = await openDesktop();
+
+  await app.press("id:btn-insert");
+  await app.type("id:inline-headline-input", "tree-script\n");
+  await app.type("id:body-editor", 'ch = p.insertAsLastChild("GenChild")\nch.b = "generated body"\ng.es("kids:" + str(len(p.children())))');
+
+  await app.press("id:btn-run-script");
+  const texts = app.texts();
+  expect(texts).toContain("GenChild");
+  expect(texts).toContain("kids:1");
+});

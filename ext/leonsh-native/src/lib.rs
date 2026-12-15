@@ -312,4 +312,39 @@ impl LeoEngine {
             self.ws.recent_files = paths.into_iter().take(15).collect();
         }
     }
+
+    /// Reads body text of any node by position ID (for scripting API).
+    pub fn get_body_at(&self, pos_id: String) -> String {
+        self.ws.get_body_at(&pos_id)
+    }
+
+    /// Sets body text of any node by position ID (for scripting API).
+    pub fn set_body_at(&mut self, pos_id: String, body: String) {
+        self.ws.set_body_at(&pos_id, body);
+    }
+
+    /// Inserts a child node under `pos_id` and returns the new position ID (empty on failure).
+    pub fn insert_child_at(&mut self, pos_id: String, headline: String) -> String {
+        self.ws.insert_child_at(&pos_id, &headline).unwrap_or_default()
+    }
+
+    /// Inserts a sibling node after `pos_id` and returns the new position ID (empty on failure).
+    pub fn insert_after_at(&mut self, pos_id: String, headline: String) -> String {
+        self.ws.insert_after_at(&pos_id, &headline).unwrap_or_default()
+    }
+
+    /// Clones the node at `pos_id` and returns the new clone position ID (empty on failure).
+    pub fn clone_at(&mut self, pos_id: String) -> String {
+        self.ws.clone_at(&pos_id).unwrap_or_default()
+    }
+
+    /// Deletes the node at `pos_id` and returns whether it succeeded.
+    pub fn delete_at(&mut self, pos_id: String) -> bool {
+        self.ws.delete_at(&pos_id).is_ok()
+    }
+
+    /// Sets or clears the marked flag at `pos_id`.
+    pub fn set_marked_at(&mut self, pos_id: String, marked: bool) {
+        self.ws.set_marked_at(&pos_id, marked);
+    }
 }

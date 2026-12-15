@@ -536,35 +536,92 @@ export class LeoStore {
       error: (...args: unknown[]) => emit("error", args),
     };
 
-    const makePos = (id: string, node: TreeNodeDto) => ({
-      gnx: node.gnx,
+    const makePos = (id: string): Record<string, unknown> => ({
+      get gnx() {
+        return store.nodes()[id]?.gnx ?? "";
+      },
       pos: id,
       get h() {
-        return store.nodes()[id]?.label ?? node.label;
+        return store.nodes()[id]?.label ?? "";
       },
       set h(val: string) {
         store.engine.setHeadline(id, String(val));
         store.refresh();
       },
       get b() {
-        return id === store.selectedId() ? store.currentBodyText() : "";
+        return store.engine.getBodyAt(id);
       },
       set b(val: string) {
-        if (id !== store.selectedId()) store.engine.select(id);
-        store.engine.setBody(String(val));
+        store.engine.setBodyAt(id, String(val));
         store.refresh(true);
       },
-      isMarked: () => store.nodes()[id]?.is_marked ?? node.is_marked,
-      isCloned: () => store.nodes()[id]?.is_clone ?? node.is_clone,
+      isMarked: () => store.nodes()[id]?.is_marked ?? false,
+      setMarked: (val = true) => {
+        store.engine.setMarkedAt(id, Boolean(val));
+        store.refresh();
+      },
+      isCloned: () => store.nodes()[id]?.is_clone ?? false,
+      parent: () => {
+        const slash = id.lastIndexOf("/");
+        return slash > 0 ? makePos(id.slice(0, slash)) : null;
+      },
+      children: () => (store.nodes()[id]?.children ?? []).map((ch) => makePos(ch.id)),
+      subtree: () => {
+        const prefix = `${id}/`;
+        return Object.keys(store.nodes())
+          .filter((k) => k.startsWith(prefix))
+          .map((k) => makePos(k));
+      },
+      self_and_subtree: () => {
+        const prefix = `${id}/`;
+        return [makePos(id), ...Object.keys(store.nodes()).filter((k) => k.startsWith(prefix)).map((k) => makePos(k))];
+      },
+      insertAsLastChild: (headline = "New Child") => {
+        const newId = store.engine.insertChildAt(id, String(headline));
+        store.refresh();
+        return newId ? makePos(newId) : null;
+      },
+      insertAfter: (headline = "New Node") => {
+        const newId = store.engine.insertAfterAt(id, String(headline));
+        store.refresh();
+        return newId ? makePos(newId) : null;
+      },
+      clone: () => {
+        const newId = store.engine.cloneAt(id);
+        store.refresh();
+        return newId ? makePos(newId) : null;
+      },
+      doDelete: () => {
+        const ok = store.engine.deleteAt(id);
+        store.refresh();
+        return ok;
+      },
     });
 
     const selId = this.selectedId();
-    const selNode = this.selectedNode();
-    const p = selId && selNode ? makePos(selId, selNode) : null;
+    const p = selId ? makePos(selId) : null;
     const c = {
       p,
       fileName: () => this.fileName(),
-      all_positions: () => Object.entries(this.nodes()).map(([id, n]) => makePos(id, n)),
+      all_positions: () => Object.keys(this.nodes()).map((id) => makePos(id)),
+      all_unique_nodes: () => {
+        const seen = new Set<string>();
+        const out: Record<string, unknown>[] = [];
+        for (const [id, n] of Object.entries(this.nodes())) {
+          if (!seen.has(n.gnx)) {
+            seen.add(n.gnx);
+            out.push(makePos(id));
+          }
+        }
+        return out;
+      },
+      selectPosition: (pos: { pos?: string } | null) => {
+        if (pos?.pos) {
+          this.engine.revealAndSelect(pos.pos);
+          this.refresh();
+        }
+      },
+      save: () => void this.saveActive(),
       doCommandByName: (cmd: string) => this.run(cmd),
       redraw: () => this.refresh(true),
     };
