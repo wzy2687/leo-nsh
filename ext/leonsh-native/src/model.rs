@@ -71,6 +71,14 @@ impl VNode {
     }
 }
 
+/// Basic outline-local settings parsed from descendants of `@settings` nodes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OutlineSettings {
+    pub target_language: Option<String>,
+    pub body_pane_wraps: Option<bool>,
+    pub tab_width: Option<i32>,
+}
+
 /// Generates Leo-compatible global node indices: `<user>.<YYYYMMDDHHMMSS>.<seq>`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GnxGenerator {
@@ -781,8 +789,57 @@ impl Outline {
         }
     }
 
+    /// Parses basic Leo settings under any `@settings` node in the outline.
+    pub fn parse_settings(&self) -> OutlineSettings {
+        let mut settings = OutlineSettings::default();
+        let mut in_settings_gnxs = Vec::new();
+        for (_, gnx) in self.all_positions() {
+            if let Some(n) = self.nodes.get(&gnx) {
+                if n.headline.trim() == "@settings" {
+                    in_settings_gnxs.push(gnx);
+                }
+            }
+        }
+        let mut stack = in_settings_gnxs;
+        let mut seen = HashSet::new();
+        while let Some(g) = stack.pop() {
+            if !seen.insert(g.clone()) {
+                continue;
+            }
+            if let Some(node) = self.nodes.get(&g) {
+                let h = node.headline.trim();
+                if let Some((lhs, rhs)) = h.split_once('=') {
+                    let key = lhs.trim().to_lowercase();
+                    let val = rhs.trim();
+                    if key == "@string target_language" || key == "@string target-language" {
+                        if !val.is_empty() {
+                            settings.target_language = Some(normalize_editor_language(&val.to_lowercase()));
+                        }
+                    } else if key == "@bool body_pane_wraps" || key == "@bool body-pane-wraps" {
+                        match val.to_lowercase().as_str() {
+                            "true" | "1" => settings.body_pane_wraps = Some(true),
+                            "false" | "0" => settings.body_pane_wraps = Some(false),
+                            _ => {}
+                        }
+                    } else if key == "@int tab_width" || key == "@int tab-width" {
+                        if let Ok(n) = val.parse::<i32>() {
+                            if n != 0 {
+                                settings.tab_width = Some(n.clamp(-16, 16));
+                            }
+                        }
+                    }
+                }
+                for ch in &node.children {
+                    stack.push(ch.clone());
+                }
+            }
+        }
+        settings
+    }
+
     /// Detects the active programming language for `pos` by scanning `@language <lang>`
-    /// directives or `@file`/`@clean`/`@edit` extensions up the ancestor chain.
+    /// directives or `@file`/`@clean`/`@edit` extensions up the ancestor chain,
+    /// falling back to `@settings` -> `@string target_language`.
     pub fn detect_language(&self, pos: &[usize]) -> String {
         for depth in (1..=pos.len()).rev() {
             if let Some(node) = self.node_at(&pos[..depth]) {
@@ -806,7 +863,9 @@ impl Outline {
                 }
             }
         }
-        "plain".to_string()
+        self.parse_settings()
+            .target_language
+            .unwrap_or_else(|| "plain".to_string())
     }
 
     /// Iterates every position in outline pre-order (depth-first), with cycle guard.
@@ -949,10 +1008,10 @@ impl Outline {
                 }
             }
         }
-        -4
+        self.parse_settings().tab_width.unwrap_or(-4)
     }
 
-    /// Detects `@wrap` / `@nowrap` up the ancestor chain (default false).
+    /// Detects `@wrap` / `@nowrap` up the ancestor chain (falling back to `@settings` -> `@bool body_pane_wraps`).
     pub fn detect_wrap(&self, pos: &[usize]) -> bool {
         for depth in (1..=pos.len()).rev() {
             if let Some(node) = self.node_at(&pos[..depth]) {
@@ -965,7 +1024,7 @@ impl Outline {
                 }
             }
         }
-        false
+        self.parse_settings().body_pane_wraps.unwrap_or(false)
     }
 
     /// Returns all currently visible positions in pre-order (respecting `expanded_gnxs` & `hoist_stack`).
@@ -1505,5 +1564,18 @@ mod tests {
         assert_eq!(o.detect_language(&[1, 0, 1]), "rust");
         // [0] is "Welcome to Leo NSH" with @language markdown
         assert_eq!(o.detect_language(&[0]), "markdown");
+    }
+
+    #[test]
+    fn parses_outline_at_settings_defaults() {
+        let mut o = Outline::new_empty();
+        o.set_headline(&[0], "@settings".into()).unwrap();
+        o.insert_child(&[0], "@string target_language = python").unwrap();
+        o.insert_child(&[0], "@bool body_pane_wraps = True").unwrap();
+        o.insert_child(&[0], "@int tab_width = -2").unwrap();
+        let node = o.insert_node(&[0], "Plain Node").unwrap();
+        assert_eq!(o.detect_language(&node), "python");
+        assert!(o.detect_wrap(&node));
+        assert_eq!(o.detect_tabwidth(&node), -2);
     }
 }

@@ -305,4 +305,11 @@ impl LeoEngine {
     pub fn acknowledge_external_changes(&mut self) {
         self.ws.acknowledge_external_changes();
     }
+
+    /// Restores recent file paths from persisted client storage (JSON array of path strings).
+    pub fn set_recent_files_json(&mut self, json: String) {
+        if let Ok(paths) = serde_json::from_str::<Vec<String>>(&json) {
+            self.ws.recent_files = paths.into_iter().take(15).collect();
+        }
+    }
 }

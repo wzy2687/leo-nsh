@@ -1,4 +1,4 @@
-import { computed, signal, type Signal } from "nsh";
+import { computed, signal, type Signal, Storage } from "nsh";
 import { AlertDialog, type TreeItem } from "nsh/base";
 import { LeoEngine, NativeDialogs } from "leonsh-native";
 import type {
@@ -174,6 +174,48 @@ export class LeoStore {
     this.logLines = computed(() => this.state().logs);
 
     this.syncSession(initial, true);
+    void this.restoreSession();
+  }
+
+  private async restoreSession() {
+    try {
+      const raw = await Storage.getItem("leonsh:session");
+      if (!raw) return;
+      const saved = JSON.parse(raw) as { recentFiles?: string[]; openFiles?: string[]; activePath?: string | null };
+      if (Array.isArray(saved.recentFiles) && saved.recentFiles.length > 0) {
+        this.engine.setRecentFilesJson(JSON.stringify(saved.recentFiles));
+      }
+      if (Array.isArray(saved.openFiles) && saved.openFiles.length > 0) {
+        let openedAny = false;
+        for (const p of saved.openFiles) {
+          if (typeof p === "string" && p.includes("/")) {
+            const err = this.engine.openFile(p);
+            if (!err) openedAny = true;
+          }
+        }
+        if (openedAny && saved.activePath) {
+          const match = (JSON.parse(this.engine.stateJson()) as WorkspaceStateDto).files.find(
+            (f) => f.path === saved.activePath,
+          );
+          if (match) this.engine.switchFile(match.id);
+        }
+      }
+      this.refresh(true);
+    } catch {
+      // Ignore corrupt or unavailable storage
+    }
+  }
+
+  private persistSession() {
+    const s = this.state();
+    const openFiles = s.files.map((f) => f.path).filter((p) => p.includes("/"));
+    const active = s.files.find((f) => f.active);
+    const payload = JSON.stringify({
+      recentFiles: s.recentFiles,
+      openFiles,
+      activePath: active && active.path.includes("/") ? active.path : null,
+    });
+    void Storage.setItem("leonsh:session", payload).catch(() => {});
   }
 
   private syncSession(next: WorkspaceStateDto, forceReset: boolean) {
@@ -309,12 +351,14 @@ export class LeoStore {
   openFile(path: string) {
     this.engine.openFile(path);
     this.refresh(true);
+    this.persistSession();
   }
 
   switchFile(id: number) {
     this.editingId.set(null);
     this.engine.switchFile(id);
     this.refresh(true);
+    this.persistSession();
   }
 
   async openWithDialog() {
@@ -335,6 +379,7 @@ export class LeoStore {
     }
     const err = this.engine.saveFile(currentPath);
     this.refresh();
+    this.persistSession();
     return err === "";
   }
 
@@ -405,6 +450,7 @@ export class LeoStore {
     if (!path) return false;
     const err = this.engine.saveFile(path);
     this.refresh();
+    this.persistSession();
     return err === "";
   }
 
@@ -430,6 +476,7 @@ export class LeoStore {
     }
     this.engine.closeFile(file.id);
     this.refresh(true);
+    this.persistSession();
   }
 
   async closeActiveWithPrompt() {
