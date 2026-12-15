@@ -3,6 +3,7 @@
 pub mod atfile;
 pub mod dialogs;
 pub mod find;
+pub mod importer;
 pub mod model;
 pub mod undo;
 pub mod workspace;

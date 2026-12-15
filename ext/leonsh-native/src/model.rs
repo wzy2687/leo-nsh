@@ -56,10 +56,10 @@ impl VNode {
         }
     }
 
-    /// Returns the `@file`/`@clean`/`@edit` directive kind and relative path if present.
+    /// Returns the `@file`/`@clean`/`@edit`/`@auto`/`@auto-md` directive kind and relative path if present.
     pub fn at_file_directive(&self) -> Option<(&'static str, &str)> {
         let h = self.headline.trim();
-        for prefix in ["@clean ", "@file ", "@edit "] {
+        for prefix in ["@clean ", "@file ", "@edit ", "@auto-markdown ", "@auto-md ", "@auto "] {
             if let Some(rest) = h.strip_prefix(prefix) {
                 let path = rest.trim();
                 if !path.is_empty() {

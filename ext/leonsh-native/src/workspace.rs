@@ -1179,6 +1179,8 @@ print(json.dumps({"logs": logs, "mutations": mutations, "error": err}))
             LeoCommandDto { name: "open", does: "Usage: open <path> — open a .leo outline from disk" },
             LeoCommandDto { name: "save", does: "Save the active outline to disk" },
             LeoCommandDto { name: "save-as", does: "Usage: save-as <path> — save the active outline to a new path" },
+            LeoCommandDto { name: "import-file", does: "Usage: import-file <path> — import a file as @clean outline nodes" },
+            LeoCommandDto { name: "recursive-import", does: "Usage: recursive-import <dir> — recursively import a directory into @clean nodes" },
         ]
     }
 
@@ -1555,6 +1557,32 @@ print(json.dumps({"logs": logs, "mutations": mutations, "error": err}))
             "script-button" => {
                 let name = self.add_pinned_script_button()?;
                 Ok(format!("Pinned button '{name}'"))
+            }
+            "import-file" => {
+                if arg.is_empty() {
+                    return Err("Usage: import-file <path>".to_string());
+                }
+                let p = crate::atfile::expand_tilde(arg);
+                let doc = self.active_doc_mut().ok_or("No active outline")?;
+                let sel = doc.outline.selected.clone();
+                doc.undo.record(&doc.outline, "Import File", None);
+                crate::importer::import_file(&mut doc.outline, &sel, &p)?;
+                doc.record_visit();
+                self.log_out(format!("imported file: {}", p.display()));
+                Ok(format!("Imported {}", p.display()))
+            }
+            "recursive-import" => {
+                if arg.is_empty() {
+                    return Err("Usage: recursive-import <directory>".to_string());
+                }
+                let dir = crate::atfile::expand_tilde(arg);
+                let doc = self.active_doc_mut().ok_or("No active outline")?;
+                let sel = doc.outline.selected.clone();
+                doc.undo.record(&doc.outline, "Recursive Import", None);
+                let count = crate::importer::recursive_import(&mut doc.outline, &sel, &dir)?;
+                doc.record_visit();
+                self.log_out(format!("recursively imported {count} file(s) from {}", dir.display()));
+                Ok(format!("Imported {count} file(s)"))
             }
             other => Err(format!("Unknown command: {other}")),
         }

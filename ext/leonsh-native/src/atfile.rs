@@ -1203,6 +1203,14 @@ pub fn write_external_node(outline: &Outline, pos: &[usize]) -> Result<PathBuf, 
         "@edit" => node.body.clone(),
         "@file" => compose_at_file_text(outline, gnx, &lang),
         "@clean" => compose_clean_text(outline, gnx),
+        "@auto-md" | "@auto-markdown" => crate::importer::compose_auto_markdown(outline, gnx),
+        "@auto" => {
+            if rel_path.ends_with(".md") || rel_path.ends_with(".markdown") {
+                crate::importer::compose_auto_markdown(outline, gnx)
+            } else {
+                compose_clean_text(outline, gnx)
+            }
+        }
         _ => return Err(format!("Unsupported directive: {kind}")),
     };
 
@@ -1271,6 +1279,25 @@ pub fn read_external_node_ex(
                 outline.changed = true;
             }
             n
+        }
+        "@auto-md" | "@auto-markdown" => {
+            let n = crate::importer::import_markdown_into(outline, &gnx, &content);
+            if mark_dirty {
+                outline.changed = true;
+            }
+            n.max(1)
+        }
+        "@auto" => {
+            let ext = target
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_lowercase();
+            let n = crate::importer::import_code_into(outline, &gnx, &ext, &content);
+            if mark_dirty {
+                outline.changed = true;
+            }
+            n.max(1)
         }
         _ => return Err(format!("Unsupported directive: {kind}")),
     };
