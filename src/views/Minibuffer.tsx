@@ -20,7 +20,7 @@ export function Minibuffer() {
     if (!focused() || typed === "" || typed.includes(" ")) return [];
     const starts: LeoCommandDto[] = [];
     const contains: LeoCommandDto[] = [];
-    for (const cmd of store.leoCommands()) {
+    for (const cmd of store.allCommands()) {
       const at = cmd.name.indexOf(typed);
       if (at === 0) starts.push(cmd);
       else if (at > 0) contains.push(cmd);

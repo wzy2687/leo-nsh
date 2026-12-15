@@ -126,6 +126,8 @@ export class LeoStore {
   readonly hoistDepth;
   readonly hoistLabel;
   readonly scriptButtons;
+  readonly customCommands;
+  readonly allCommands;
   readonly logLines;
 
   constructor() {
@@ -161,6 +163,14 @@ export class LeoStore {
     this.hoistDepth = computed(() => this.state().hoistDepth);
     this.hoistLabel = computed(() => this.state().hoistLabel);
     this.scriptButtons = computed(() => this.state().scriptButtons);
+    this.customCommands = computed(() => this.state().customCommands);
+    this.allCommands = computed(() => {
+      const custom = this.state().customCommands.map((cc) => ({
+        name: cc.name,
+        does: "@command user script",
+      }));
+      return [...custom, ...this.leoCommands()];
+    });
     this.logLines = computed(() => this.state().logs);
 
     this.syncSession(initial, true);
@@ -255,6 +265,11 @@ export class LeoStore {
     const clean = trimmed.replace(/^[-!]/, "");
     if (clean === "execute-script") {
       this.runScript();
+      return;
+    }
+    const custom = this.customCommands().find((cc) => cc.name === clean.toLowerCase());
+    if (custom) {
+      this.runScript(custom.gnx);
       return;
     }
     this.engine.runCommand(clean);

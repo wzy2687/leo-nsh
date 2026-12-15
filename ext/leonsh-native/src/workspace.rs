@@ -4,7 +4,9 @@
 
 use crate::atfile;
 use crate::find::{self, NavEntryDto, SearchHit, SearchOptions};
-use crate::model::{decode_pos, encode_pos, Outline, ScriptButtonDto, SubtreeClip, TreeNodeDto};
+use crate::model::{
+    decode_pos, encode_pos, CustomCommandDto, Outline, ScriptButtonDto, SubtreeClip, TreeNodeDto,
+};
 use crate::undo::UndoManager;
 use crate::xml;
 use serde::Serialize;
@@ -104,6 +106,7 @@ pub struct WorkspaceStateDto {
     pub node_count: usize,
     pub clone_count: usize,
     pub script_buttons: Vec<ScriptButtonDto>,
+    pub custom_commands: Vec<CustomCommandDto>,
     pub logs: Vec<LogLineDto>,
 }
 
@@ -672,6 +675,7 @@ impl Workspace {
                 node_count: doc.outline.nodes.len(),
                 clone_count,
                 script_buttons: doc.build_script_buttons(),
+                custom_commands: doc.outline.scan_custom_commands(),
                 logs: self.logs.clone(),
             }
         } else {
@@ -702,6 +706,7 @@ impl Workspace {
                 node_count: 0,
                 clone_count: 0,
                 script_buttons: Vec::new(),
+                custom_commands: Vec::new(),
                 logs: self.logs.clone(),
             }
         }

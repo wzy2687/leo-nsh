@@ -109,3 +109,14 @@ test("runs Python script syntax automatically via python3 shim", async () => {
   expect(texts).toContain("py:1");
   expect(texts).toContain("py:2");
 });
+
+test("discovers and executes @command node from Minibuffer", async () => {
+  const app = await openDesktop();
+
+  await app.press("id:btn-insert");
+  await app.type("id:inline-headline-input", "@command say-hi\n");
+  await app.type("id:body-editor", 'g.es("hello-from-command")');
+
+  await app.type("id:minibuffer-input", "say-hi\n");
+  expect(app.texts()).toContain("hello-from-command");
+});

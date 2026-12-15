@@ -137,6 +137,13 @@ pub struct ButtonChoiceDto {
     pub children: Vec<ButtonChoiceDto>,
 }
 
+/// A `@command <name>` custom user command discovered in the outline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomCommandDto {
+    pub name: String,
+    pub gnx: String,
+}
+
 /// Deep-copied subtree for Cut / Copy / Paste / Paste-as-Clone operations.
 #[derive(Debug, Clone)]
 pub struct SubtreeClip {
@@ -1361,6 +1368,29 @@ impl Outline {
                             name: ch.headline.trim().to_string(),
                             gnx: ch_gnx.clone(),
                             children: self.collect_rclicks(ch_gnx),
+                        });
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Scans the outline for `@command <name>` custom user command nodes.
+    pub fn scan_custom_commands(&self) -> Vec<CustomCommandDto> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for (_, gnx) in self.all_positions() {
+            if !seen.insert(gnx.clone()) {
+                continue;
+            }
+            if let Some(node) = self.nodes.get(&gnx) {
+                if let Some(rest) = node.headline.trim().strip_prefix("@command ") {
+                    let name = rest.split("@key").next().unwrap_or(rest).trim();
+                    if !name.is_empty() {
+                        out.push(CustomCommandDto {
+                            name: name.to_lowercase(),
+                            gnx: gnx.clone(),
                         });
                     }
                 }

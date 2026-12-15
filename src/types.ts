@@ -37,6 +37,11 @@ export interface ScriptButtonDto {
   rclicks: ButtonChoiceDto[];
 }
 
+export interface CustomCommandDto {
+  name: string;
+  gnx: string;
+}
+
 export interface LeoCommandDto {
   name: string;
   does: string;
@@ -69,6 +74,7 @@ export interface WorkspaceStateDto {
   nodeCount: number;
   cloneCount: number;
   scriptButtons: ScriptButtonDto[];
+  customCommands: CustomCommandDto[];
   logs: LogLineDto[];
 }
 
