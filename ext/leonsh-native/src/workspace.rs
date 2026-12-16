@@ -1178,22 +1178,15 @@ impl Workspace {
             return self.run_python_script(gnx).map(|_| ());
         }
         const LABEL: &str = "Run Script";
-        let depth = self.active_doc().map(|d| d.undo.depth()).unwrap_or(0);
+        let before = self.active_doc().map(|d| (d.id, d.undo.checkpoint()));
         if let Some(doc) = self.active_doc_mut() {
             doc.undo.record(&doc.outline, LABEL, None);
         }
         let outcome = crate::script::run(self, &code);
-        let changed = match &outcome {
-            Ok(o) => o.mutated,
-            Err(_) => true, // It may have changed things before it failed.
-        };
-        if let Some(doc) = self.active_doc_mut() {
-            doc.outline.repair_positions();
-            if !changed {
-                doc.undo.forget_top(LABEL);
-            } else {
-                // It asked for a change that changed nothing (or failed before it changed anything).
-                doc.undo.drop_unchanged(depth, &doc.outline);
+        if let (Some((id, cp)), Some(doc)) = (before, self.active_doc_mut()) {
+            if doc.id == id {
+                doc.outline.repair_positions();
+                doc.undo.rollback_if_unchanged(cp, &doc.outline);
             }
         }
         match outcome {
@@ -1682,13 +1675,13 @@ print(json.dumps({"logs": logs, "mutations": mutations, "ops": ops, "error": err
 
     /// Executes a Leo command by name (with optional arguments, e.g. `open foo.leo`, `clone-find-all greet`).
     pub fn run_command(&mut self, raw: &str) -> Result<String, String> {
-        let before = self.active_doc().map(|d| (d.id, d.undo.depth()));
+        let before = self.active_doc().map(|d| (d.id, d.undo.checkpoint()));
         let result = self.run_command_inner(raw);
         // Commands record their undo step before they work; one that then failed or changed
-        // nothing leaves none.
-        if let (Some((id, depth)), Some(doc)) = (before, self.active_doc_mut()) {
+        // nothing leaves none and preserves the prior redo stack.
+        if let (Some((id, cp)), Some(doc)) = (before, self.active_doc_mut()) {
             if doc.id == id {
-                doc.undo.drop_unchanged(depth, &doc.outline);
+                doc.undo.rollback_if_unchanged(cp, &doc.outline);
             }
         }
         result

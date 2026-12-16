@@ -8,16 +8,26 @@ const COALESCE_WINDOW: Duration = Duration::from_millis(1200);
 
 #[derive(Debug, Clone)]
 struct UndoEntry {
+    seq: u64,
     label: String,
     snapshot: OutlineSnapshot,
     coalesce_key: Option<String>,
     timestamp: Instant,
 }
 
+/// Snapshot of undo/redo metadata taken before a command that may fail or change nothing.
+#[derive(Debug, Clone)]
+pub struct UndoCheckpoint {
+    next_seq: u64,
+    prev_oldest: Option<UndoEntry>,
+    prev_redo: Vec<UndoEntry>,
+}
+
 #[derive(Debug, Default)]
 pub struct UndoManager {
     undo_stack: Vec<UndoEntry>,
     redo_stack: Vec<UndoEntry>,
+    next_seq: u64,
 }
 
 impl UndoManager {
@@ -45,7 +55,10 @@ impl UndoManager {
             }
         }
 
+        let seq = self.next_seq;
+        self.next_seq += 1;
         self.undo_stack.push(UndoEntry {
+            seq,
             label: label.into(),
             snapshot: outline.snapshot(),
             coalesce_key,
@@ -65,21 +78,41 @@ impl UndoManager {
         }
     }
 
-    /// How many steps can be undone: to hand to `drop_unchanged` after work that may do nothing.
-    pub fn depth(&self) -> usize {
-        self.undo_stack.len()
+    /// Captures undo/redo state ahead of work that may fail or change nothing.
+    pub fn checkpoint(&self) -> UndoCheckpoint {
+        UndoCheckpoint {
+            next_seq: self.next_seq,
+            prev_oldest: self.undo_stack.first().cloned(),
+            prev_redo: self.redo_stack.clone(),
+        }
     }
 
-    /// Takes back the steps recorded since there were `depth` of them, if the outline is still
-    /// what it was when they were recorded: a command that failed, or that found nothing to do,
-    /// leaves no step that undoes nothing.
-    pub fn drop_unchanged(&mut self, depth: usize, outline: &Outline) {
-        while self.undo_stack.len() > depth {
-            let same = self.undo_stack.last().is_some_and(|e| e.snapshot == outline.snapshot());
-            if !same {
-                break;
-            }
+    /// Takes back any steps recorded since `cp` if the outline is still what it was when they were
+    /// recorded, restoring any evicted oldest entry and the prior redo stack when nothing changed.
+    pub fn rollback_if_unchanged(&mut self, cp: UndoCheckpoint, outline: &Outline) {
+        if self.next_seq == cp.next_seq {
+            return;
+        }
+        let now = outline.snapshot();
+        while self
+            .undo_stack
+            .last()
+            .is_some_and(|e| e.seq >= cp.next_seq && e.snapshot == now)
+        {
             self.undo_stack.pop();
+        }
+        let all_reverted = self
+            .undo_stack
+            .last()
+            .map(|e| e.seq < cp.next_seq)
+            .unwrap_or(true);
+        if all_reverted {
+            if let Some(oldest) = cp.prev_oldest {
+                if self.undo_stack.first().map(|e| e.seq) != Some(oldest.seq) {
+                    self.undo_stack.insert(0, oldest);
+                }
+            }
+            self.redo_stack = cp.prev_redo;
         }
     }
 
@@ -96,6 +129,7 @@ impl UndoManager {
         let current = outline.snapshot();
         outline.restore(entry.snapshot);
         self.redo_stack.push(UndoEntry {
+            seq: entry.seq,
             label: entry.label.clone(),
             snapshot: current,
             coalesce_key: None,
@@ -109,6 +143,7 @@ impl UndoManager {
         let current = outline.snapshot();
         outline.restore(entry.snapshot);
         self.undo_stack.push(UndoEntry {
+            seq: entry.seq,
             label: entry.label.clone(),
             snapshot: current,
             coalesce_key: None,
@@ -143,5 +178,41 @@ mod tests {
 
         assert_eq!(um.redo(&mut o).as_deref(), Some("Insert Node"));
         assert_eq!(o.root_children.len(), 2);
+    }
+
+    #[test]
+    fn rollback_preserves_redo_and_works_at_max_depth() {
+        let mut o = Outline::new_empty();
+        let mut um = UndoManager::new();
+
+        for i in 0..MAX_UNDO_DEPTH {
+            um.record(&o, format!("Edit {i}"), None);
+            o.set_body(&[0], format!("v{i}")).unwrap();
+        }
+        assert_eq!(um.undo_stack.len(), MAX_UNDO_DEPTH);
+        let oldest_seq = um.undo_stack[0].seq;
+
+        // Undo one step so redo_stack is non-empty, then simulate a full-stack no-op.
+        assert_eq!(um.undo(&mut o).as_deref(), Some("Edit 199"));
+        assert!(um.can_redo());
+
+        let cp = um.checkpoint();
+        um.record(&o, "No-op", None);
+        um.rollback_if_unchanged(cp, &o);
+        assert!(um.can_redo(), "failed/no-op command must not wipe redo stack");
+        assert_eq!(um.undo_stack.len(), MAX_UNDO_DEPTH - 1);
+
+        // Fill back to MAX_UNDO_DEPTH and verify rollback at capacity restores evicted oldest step.
+        um.record(&o, "Fill", None);
+        o.set_body(&[0], "filled".into()).unwrap();
+        assert_eq!(um.undo_stack.len(), MAX_UNDO_DEPTH);
+        assert_eq!(um.undo_stack[0].seq, oldest_seq);
+
+        let cp = um.checkpoint();
+        um.record(&o, "No-op at cap", None);
+        um.rollback_if_unchanged(cp, &o);
+        assert_eq!(um.undo_stack.len(), MAX_UNDO_DEPTH);
+        assert_eq!(um.undo_stack[0].seq, oldest_seq);
+        assert_eq!(um.undo_stack.last().unwrap().label, "Fill");
     }
 }
