@@ -1266,6 +1266,16 @@ impl Workspace {
         } else {
             gnx
         };
+        if let Some(node) = doc.outline.nodes.get(target) {
+            if let Some((kind, rel_path)) = node.at_file_directive() {
+                let lower = rel_path.to_lowercase();
+                let is_md = matches!(kind, "@auto-md" | "@auto-markdown")
+                    || (kind == "@auto" && (lower.ends_with(".md") || lower.ends_with(".markdown")));
+                if is_md {
+                    return crate::importer::compose_auto_markdown(&doc.outline, target);
+                }
+            }
+        }
         // A script is JavaScript or TypeScript unless it says it is Python, so that is how
         // its doc parts are written as comments.
         let pos = doc.outline.find_position_of_gnx(target).unwrap_or_default();
@@ -2925,5 +2935,22 @@ mod tests {
 
         ws.run_command("undo").unwrap();
         assert!(ws.active_doc().unwrap().outline.node_at(&[0]).unwrap().children.is_empty());
+    }
+
+    #[test]
+    fn compose_preview_renders_auto_markdown_hierarchy() {
+        let mut ws = Workspace::new();
+        ws.new_outline();
+        let root_gnx = {
+            let o = &mut ws.active_doc_mut().unwrap().outline;
+            o.set_headline(&[0], "@auto-md guide.md".into()).unwrap();
+            let g = o.gnx_at(&[0]).unwrap().to_string();
+            crate::importer::import_markdown_into(o, &g, "Intro\n\n## Setup\n\nStep 1\n\n#### Deep\n\nDetails\n");
+            g
+        };
+        let composed = ws.compose_by_gnx(&root_gnx);
+        assert!(composed.contains("## Setup"), "{composed}");
+        assert!(composed.contains("#### Deep"), "{composed}");
+        assert!(composed.contains("Details"), "{composed}");
     }
 }

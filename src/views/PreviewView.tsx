@@ -3,7 +3,7 @@ import { Button, Editor } from "nsh/base";
 import { store } from "../store";
 
 type RenderBlock =
-  | { id: string; kind: "h1" | "h2" | "h3"; text: string }
+  | { id: string; kind: "h1" | "h2" | "h3" | "h4"; text: string }
   | { id: string; kind: "code"; text: string }
   | { id: string; kind: "quote"; text: string }
   | { id: string; kind: "bullet"; text: string }
@@ -37,12 +37,11 @@ function parseMarkdownBlocks(source: string): RenderBlock[] {
     if (!trimmed) continue;
     if (trimmed === "---" || trimmed === "***" || trimmed === "___") {
       blocks.push({ id: `b${seq++}`, kind: "hr" });
-    } else if (trimmed.startsWith("### ")) {
-      blocks.push({ id: `b${seq++}`, kind: "h3", text: trimmed.slice(4).trim() });
-    } else if (trimmed.startsWith("## ")) {
-      blocks.push({ id: `b${seq++}`, kind: "h2", text: trimmed.slice(3).trim() });
-    } else if (trimmed.startsWith("# ")) {
-      blocks.push({ id: `b${seq++}`, kind: "h1", text: trimmed.slice(2).trim() });
+    } else if (/^#{1,6}\s+/.test(trimmed)) {
+      const m = trimmed.match(/^(#{1,6})\s+(.*)$/)!;
+      const level = m[1].length;
+      const kind = level === 1 ? "h1" : level === 2 ? "h2" : level === 3 ? "h3" : "h4";
+      blocks.push({ id: `b${seq++}`, kind, text: m[2].trim() });
     } else if (trimmed.startsWith("> ")) {
       blocks.push({ id: `b${seq++}`, kind: "quote", text: trimmed.slice(2).trim() });
     } else if (trimmed.startsWith("- ") || trimmed.startsWith("* ")) {
@@ -110,6 +109,9 @@ export function PreviewView() {
               }
               if (item.kind === "h3") {
                 return <Text class="text-xs font-semibold text-foreground">{item.text}</Text>;
+              }
+              if (item.kind === "h4") {
+                return <Text class="text-xs font-medium text-muted-foreground">{item.text}</Text>;
               }
               if (item.kind === "hr") {
                 return <View class="my-1 h-px bg-border" />;
