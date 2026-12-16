@@ -1152,21 +1152,33 @@ impl Workspace {
     }
 
     pub fn insert_child_at(&mut self, pos_id: &str, headline: &str) -> Result<String, String> {
+        self.insert_child_at_ex(pos_id, headline, true)
+    }
+
+    fn insert_child_at_ex(&mut self, pos_id: &str, headline: &str, record_undo: bool) -> Result<String, String> {
         let doc = self.active_doc_mut().ok_or("No active outline")?;
         let path = decode_pos(pos_id).ok_or("Invalid position")?;
-        doc.undo.record(&doc.outline, "Script Insert Child", None);
+        if record_undo {
+            doc.undo.record(&doc.outline, "Script Insert Child", None);
+        }
         let title = if headline.is_empty() { "New Child" } else { headline };
         let new_path = doc.outline.insert_child(&path, title)?;
         Ok(encode_pos(&new_path))
     }
 
     pub fn insert_after_at(&mut self, pos_id: &str, headline: &str) -> Result<String, String> {
+        self.insert_after_at_ex(pos_id, headline, true)
+    }
+
+    fn insert_after_at_ex(&mut self, pos_id: &str, headline: &str, record_undo: bool) -> Result<String, String> {
         let doc = self.active_doc_mut().ok_or("No active outline")?;
         let path = decode_pos(pos_id).ok_or("Invalid position")?;
         if path.is_empty() {
             return Err("Invalid position".to_string());
         }
-        doc.undo.record(&doc.outline, "Script Insert After", None);
+        if record_undo {
+            doc.undo.record(&doc.outline, "Script Insert After", None);
+        }
         let parent_path = &path[..path.len() - 1];
         let insert_idx = path[path.len() - 1] + 1;
         let title = if headline.is_empty() { "New Node" } else { headline };
@@ -1191,17 +1203,29 @@ impl Workspace {
     }
 
     pub fn clone_at(&mut self, pos_id: &str) -> Result<String, String> {
+        self.clone_at_ex(pos_id, true)
+    }
+
+    fn clone_at_ex(&mut self, pos_id: &str, record_undo: bool) -> Result<String, String> {
         let doc = self.active_doc_mut().ok_or("No active outline")?;
         let path = decode_pos(pos_id).ok_or("Invalid position")?;
-        doc.undo.record(&doc.outline, "Script Clone", None);
+        if record_undo {
+            doc.undo.record(&doc.outline, "Script Clone", None);
+        }
         let new_path = doc.outline.clone_node(&path)?;
         Ok(encode_pos(&new_path))
     }
 
     pub fn delete_at(&mut self, pos_id: &str) -> Result<(), String> {
+        self.delete_at_ex(pos_id, true)
+    }
+
+    fn delete_at_ex(&mut self, pos_id: &str, record_undo: bool) -> Result<(), String> {
         let doc = self.active_doc_mut().ok_or("No active outline")?;
         let path = decode_pos(pos_id).ok_or("Invalid position")?;
-        doc.undo.record(&doc.outline, "Script Delete", None);
+        if record_undo {
+            doc.undo.record(&doc.outline, "Script Delete", None);
+        }
         doc.outline.delete_node(&path)?;
         Ok(())
     }
@@ -1433,7 +1457,7 @@ class _Pos:
         new_pos = f"{self._pos}/{idx}"
         np = _Pos({"gnx": tmp_gnx, "pos": new_pos, "h": str(headline), "b": "", "marked": False})
         _positions.append(np)
-        ops.append({"op": "insert_child", "parentGnx": self.gnx, "headline": str(headline), "tmpGnx": tmp_gnx})
+        ops.append({"op": "insert_child", "pos": self._pos, "gnx": self.gnx, "parentGnx": self.gnx, "headline": str(headline), "tmpGnx": tmp_gnx})
         return np
     def insertAfter(self, headline="New Node"):
         _tmp_seq[0] += 1
@@ -1522,6 +1546,13 @@ print(json.dumps({"logs": logs, "mutations": mutations, "ops": ops, "error": err
         let parsed: serde_json::Value = serde_json::from_str(stdout.trim())
             .map_err(|e| format!("Invalid python3 bridge output: {e}"))?;
 
+        // Record one single undo step for all tree ops and mutations produced by the Python script.
+        let before_undo = self.active_doc().map(|d| (d.id, d.undo.checkpoint()));
+        if let Some(doc) = self.active_doc_mut() {
+            doc.undo.record(&doc.outline, "Run Python Script", None);
+        }
+        let mut mutated = false;
+
         // Apply tree mutation ops queued by the Python script first (mapping temp GNXs to real GNXs)
         let mut tmp_gnx_map: HashMap<String, String> = HashMap::new();
         let hoist = self.active_doc().map(|d| (d.id, d.outline.hoist_marks()));
@@ -1545,29 +1576,36 @@ print(json.dumps({"logs": logs, "mutations": mutations, "ops": ops, "error": err
                 // its gnx, any other by its trail. `None`: it is gone (an earlier operation
                 // deleted it or a node above it), and the operation is skipped.
                 let now_at: Option<String> = {
-                    let raw_gnx = op.get("gnx").and_then(|v| v.as_str()).unwrap_or("");
+                    let raw_gnx = op
+                        .get("gnx")
+                        .or_else(|| op.get("parentGnx"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
                     let raw_pos = op.get("pos").and_then(|v| v.as_str()).unwrap_or("");
-                    self.active_doc().and_then(|doc| match tmp_gnx_map.get(raw_gnx) {
-                        Some(real) => doc.outline.find_position_of_gnx(real),
-                        None => trails.get(raw_pos).and_then(|trail| doc.outline.follow_trail(trail)),
-                    })
-                    .map(|path| encode_pos(&path))
+                    self.active_doc()
+                        .and_then(|doc| match tmp_gnx_map.get(raw_gnx) {
+                            Some(real) => doc.outline.find_position_of_gnx(real),
+                            None => trails
+                                .get(raw_pos)
+                                .and_then(|trail| doc.outline.follow_trail(trail))
+                                .or_else(|| {
+                                    (kind == "insert_child")
+                                        .then(|| doc.outline.find_position_of_gnx(raw_gnx))
+                                        .flatten()
+                                }),
+                        })
+                        .map(|path| encode_pos(&path))
                 };
                 match kind {
                     "insert_child" => {
-                        let raw_parent = op.get("parentGnx").and_then(|v| v.as_str()).unwrap_or("");
-                        let parent_gnx = tmp_gnx_map
-                            .get(raw_parent)
-                            .map(|s| s.as_str())
-                            .unwrap_or(raw_parent);
+                        let Some(pos) = now_at.as_deref() else { continue };
                         let headline = op.get("headline").and_then(|v| v.as_str()).unwrap_or("New Child");
-                        if let Some(pos) = self.active_doc().and_then(|d| d.outline.find_position_of_gnx(parent_gnx)) {
-                            if let Ok(new_pos_id) = self.insert_child_at(&encode_pos(&pos), headline) {
-                                if let Some(tmp_g) = op.get("tmpGnx").and_then(|v| v.as_str()) {
-                                    if let Some(new_path) = decode_pos(&new_pos_id) {
-                                        if let Some(real_g) = self.active_doc().and_then(|d| d.outline.gnx_at(&new_path)).map(|s| s.to_string()) {
-                                            tmp_gnx_map.insert(tmp_g.to_string(), real_g);
-                                        }
+                        if let Ok(new_pos_id) = self.insert_child_at_ex(pos, headline, false) {
+                            mutated = true;
+                            if let Some(tmp_g) = op.get("tmpGnx").and_then(|v| v.as_str()) {
+                                if let Some(new_path) = decode_pos(&new_pos_id) {
+                                    if let Some(real_g) = self.active_doc().and_then(|d| d.outline.gnx_at(&new_path)).map(|s| s.to_string()) {
+                                        tmp_gnx_map.insert(tmp_g.to_string(), real_g);
                                     }
                                 }
                             }
@@ -1576,7 +1614,8 @@ print(json.dumps({"logs": logs, "mutations": mutations, "ops": ops, "error": err
                     "insert_after" => {
                         let Some(pos) = now_at.as_deref() else { continue };
                         let headline = op.get("headline").and_then(|v| v.as_str()).unwrap_or("New Node");
-                        if let Ok(new_pos_id) = self.insert_after_at(pos, headline) {
+                        if let Ok(new_pos_id) = self.insert_after_at_ex(pos, headline, false) {
+                            mutated = true;
                             if let Some(tmp_g) = op.get("tmpGnx").and_then(|v| v.as_str()) {
                                 if let Some(new_path) = decode_pos(&new_pos_id) {
                                     if let Some(real_g) = self.active_doc().and_then(|d| d.outline.gnx_at(&new_path)).map(|s| s.to_string()) {
@@ -1588,11 +1627,15 @@ print(json.dumps({"logs": logs, "mutations": mutations, "ops": ops, "error": err
                     }
                     "clone" => {
                         let Some(pos) = now_at.as_deref() else { continue };
-                        let _ = self.clone_at(pos);
+                        if self.clone_at_ex(pos, false).is_ok() {
+                            mutated = true;
+                        }
                     }
                     "delete" => {
                         let Some(pos) = now_at.as_deref() else { continue };
-                        let _ = self.delete_at(pos);
+                        if self.delete_at_ex(pos, false).is_ok() {
+                            mutated = true;
+                        }
                     }
                     "select" => {
                         let raw_g = op.get("gnx").and_then(|v| v.as_str()).unwrap_or("");
@@ -1617,7 +1660,6 @@ print(json.dumps({"logs": logs, "mutations": mutations, "ops": ops, "error": err
         if let Some(muts) = parsed.get("mutations").and_then(|v| v.as_object()) {
             if !muts.is_empty() {
                 if let Some(doc) = self.active_doc_mut() {
-                    doc.undo.record(&doc.outline, "Run Python Script", None);
                     for (raw_gnx, fields) in muts {
                         let target_gnx = tmp_gnx_map
                             .get(raw_gnx)
@@ -1625,21 +1667,42 @@ print(json.dumps({"logs": logs, "mutations": mutations, "ops": ops, "error": err
                             .unwrap_or(raw_gnx.as_str());
                         if let Some(node) = doc.outline.nodes.get_mut(target_gnx) {
                             if let Some(h) = fields.get("h").and_then(|v| v.as_str()) {
-                                node.headline = crate::model::one_line(h);
-                                node.dirty = true;
-                                doc.outline.changed = true;
+                                let clean = crate::model::one_line(h);
+                                if node.headline != clean {
+                                    node.headline = clean;
+                                    node.dirty = true;
+                                    doc.outline.changed = true;
+                                    mutated = true;
+                                }
                             }
                             if let Some(b) = fields.get("b").and_then(|v| v.as_str()) {
-                                node.body = b.to_string();
-                                node.dirty = true;
-                                doc.outline.changed = true;
+                                if node.body != b {
+                                    node.body = b.to_string();
+                                    node.dirty = true;
+                                    doc.outline.changed = true;
+                                    mutated = true;
+                                }
                             }
                             if let Some(m) = fields.get("marked").and_then(|v| v.as_bool()) {
-                                node.marked = m;
-                                doc.outline.changed = true;
+                                if node.marked != m {
+                                    node.marked = m;
+                                    doc.outline.changed = true;
+                                    mutated = true;
+                                }
                             }
                         }
                     }
+                }
+            }
+        }
+
+        if let (Some((id, cp)), Some(doc)) = (before_undo, self.active_doc_mut()) {
+            if doc.id == id {
+                doc.outline.repair_positions();
+                if !mutated {
+                    doc.undo.rollback(cp);
+                } else {
+                    doc.undo.rollback_if_unchanged(cp, &doc.outline);
                 }
             }
         }
@@ -2832,5 +2895,35 @@ mod tests {
         assert!(!again.logs.iter().any(|l| l.kind == "error"), "{:?}", again.logs.iter().map(|l| &l.text).collect::<Vec<_>>());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn python_script_changes_are_a_single_undo_step_and_noop_preserves_redo() {
+        if std::process::Command::new("python3").arg("--version").output().map(|o| !o.status.success()).unwrap_or(true) {
+            return;
+        }
+        let mut ws = Workspace::new();
+        ws.new_outline();
+        ws.select("0");
+        ws.run_command("insert-node B").unwrap();
+        ws.run_command("undo").unwrap();
+        assert!(ws.active_doc().unwrap().undo.can_redo());
+
+        // Read-only Python script keeps redo stack intact.
+        ws.active_doc_mut().unwrap().outline.set_body(&[0], "@language python\ng.es(p.h)\n".into()).unwrap();
+        ws.run_script("").unwrap();
+        assert!(ws.active_doc().unwrap().undo.can_redo());
+
+        // Multi-op Python script (inserts + body edits) undoes in ONE single Undo step.
+        ws.active_doc_mut().unwrap().outline.set_body(
+            &[0],
+            "@language python\nc1 = p.insertAsLastChild('c1')\nc1.b = 'one'\nc2 = c1.insertAfter('c2')\nc2.b = 'two'\n".into(),
+        ).unwrap();
+        ws.run_script("").unwrap();
+        assert_eq!(ws.active_doc().unwrap().outline.node_at(&[0]).unwrap().children.len(), 2);
+        assert_eq!(ws.active_doc().unwrap().outline.node_at(&[0, 1]).unwrap().body, "two");
+
+        ws.run_command("undo").unwrap();
+        assert!(ws.active_doc().unwrap().outline.node_at(&[0]).unwrap().children.is_empty());
     }
 }
