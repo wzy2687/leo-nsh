@@ -1278,12 +1278,20 @@ pub fn apply(outline: &mut Outline, root_gnx: &str, mut parsed: ParsedFile) -> (
 /// is on disk, returns the new file with sentinels. Sentinels are never moved or dropped;
 /// changed and added lines go between them where the old lines were.
 pub fn propagate(old: &Composed, new_public: &str, ctx: &FileContext) -> String {
-    // The sentinels before each public line (an @verbatim sentinel is not kept: it is put
+    // The lines of @first directives stand before @+leo and those of @last after @-leo, outside
+    // every node. Split `old.lines` into those three regions first so that opening and closing
+    // sentinels never share a bucket even when the node bodies have no plain lines yet.
+    let total = old.lines.len();
+    let first = old.lines.iter().take_while(|l| !l.sentinel).count();
+    let last = old.lines[first..].iter().rev().take_while(|l| !l.sentinel).count();
+    let mid_lines = &old.lines[first..total - last];
+
+    // The sentinels before each middle public line (an @verbatim sentinel is not kept: it is put
     // back wherever a line needs it).
     let mut sentinels: Vec<Vec<&str>> = Vec::new();
     let mut pending: Vec<&str> = Vec::new();
-    let mut a: Vec<&str> = Vec::new();
-    for l in &old.lines {
+    let mut a_mid: Vec<&str> = Vec::new();
+    for l in mid_lines {
         if l.verbatim {
             continue;
         }
@@ -1291,7 +1299,7 @@ pub fn propagate(old: &Composed, new_public: &str, ctx: &FileContext) -> String 
             pending.push(l.text.as_str());
         } else {
             sentinels.push(std::mem::take(&mut pending));
-            a.push(l.text.as_str());
+            a_mid.push(l.text.as_str());
         }
     }
     let trailing = pending;
@@ -1302,6 +1310,10 @@ pub fn propagate(old: &Composed, new_public: &str, ctx: &FileContext) -> String 
         .map(|l| if l.ends_with('\n') { l.to_string() } else { format!("{l}\n") })
         .collect();
     let b: Vec<&str> = b_owned.iter().map(|s| s.as_str()).collect();
+
+    let first_now = first.min(b.len());
+    let last_now = last.min(b.len() - first_now);
+    let b_mid = &b[first_now..b.len() - last_now];
 
     let python = ctx.language == "python";
     let start_at = format!("{}@", ctx.start);
@@ -1329,73 +1341,74 @@ pub fn propagate(old: &Composed, new_public: &str, ctx: &FileContext) -> String 
         }
     };
 
-    // The lines of @first directives stand before @+leo and those of @last after @-leo, outside
-    // every node. They are taken by place: the file's first lines are its @first lines and its
-    // last lines its @last lines, as many as the outline has directives. Whatever else was
-    // added at either end goes into the nodes, so no line of the file is left out.
-    let n = a.len();
-    let first = old.lines.iter().take_while(|l| !l.sentinel).count().min(n);
-    let last = old.lines.iter().rev().take_while(|l| !l.sentinel).count().min(n - first);
-    let first_now = first.min(b.len());
-    let last_now = last.min(b.len() - first_now);
-    let (a_mid, b_mid) = (&a[first..n - last], &b[first_now..b.len() - last_now]);
-
-    for i in 0..first {
-        put_sentinels(&mut out, i);
-        if let Some(line) = b.get(i).filter(|_| i < first_now) {
-            out.push_str(line);
-        }
+    // 1. @first lines (before @+leo).
+    for line in &b[..first_now] {
+        out.push_str(line);
     }
-    // The leading sentinels come first, so that lines added at the top land in the root.
-    put_sentinels(&mut out, first);
-    let sentinels_at = |out: &mut String, i: usize| {
-        if i != first {
-            put_sentinels(out, i);
-        }
-    };
 
-    let diff = TextDiff::from_slices(a_mid, b_mid);
-    for op in diff.ops() {
-        match *op {
-            DiffOp::Equal { old_index, len, .. } => {
-                for i in old_index..old_index + len {
-                    sentinels_at(&mut out, first + i);
-                    put_plain(&mut out, a_mid[i]);
-                }
+    // 2. Sentinels and body lines between @+leo and @-leo.
+    if a_mid.is_empty() {
+        // Every sentinel from @+leo through @-leo is in `trailing`; keep new lines before @-leo.
+        let split = trailing.len().saturating_sub(1);
+        for s in &trailing[..split] {
+            out.push_str(s);
+        }
+        for line in b_mid {
+            put_plain(&mut out, line);
+        }
+        for s in &trailing[split..] {
+            out.push_str(s);
+        }
+    } else {
+        // The leading sentinels come first, so that lines added at the top land in the root.
+        put_sentinels(&mut out, 0);
+        let sentinels_at = |out: &mut String, i: usize| {
+            if i != 0 {
+                put_sentinels(out, i);
             }
-            DiffOp::Delete { old_index, old_len, .. } => {
-                for i in old_index..old_index + old_len {
-                    sentinels_at(&mut out, first + i);
+        };
+
+        let diff = TextDiff::from_slices(&a_mid, b_mid);
+        for op in diff.ops() {
+            match *op {
+                DiffOp::Equal { old_index, len, .. } => {
+                    for i in old_index..old_index + len {
+                        sentinels_at(&mut out, i);
+                        put_plain(&mut out, a_mid[i]);
+                    }
                 }
-            }
-            DiffOp::Insert { new_index, new_len, .. } => {
-                for line in &b_mid[new_index..new_index + new_len] {
-                    put_plain(&mut out, line);
+                DiffOp::Delete { old_index, old_len, .. } => {
+                    for i in old_index..old_index + old_len {
+                        sentinels_at(&mut out, i);
+                    }
                 }
-            }
-            DiffOp::Replace { old_index, old_len, new_index, new_len } => {
-                let mut new_lines = b_mid[new_index..new_index + new_len].iter();
-                for i in old_index..old_index + old_len {
-                    sentinels_at(&mut out, first + i);
-                    if let Some(line) = new_lines.next() {
+                DiffOp::Insert { new_index, new_len, .. } => {
+                    for line in &b_mid[new_index..new_index + new_len] {
                         put_plain(&mut out, line);
                     }
                 }
-                for line in new_lines {
-                    put_plain(&mut out, line);
+                DiffOp::Replace { old_index, old_len, new_index, new_len } => {
+                    let mut new_lines = b_mid[new_index..new_index + new_len].iter();
+                    for i in old_index..old_index + old_len {
+                        sentinels_at(&mut out, i);
+                        if let Some(line) = new_lines.next() {
+                            put_plain(&mut out, line);
+                        }
+                    }
+                    for line in new_lines {
+                        put_plain(&mut out, line);
+                    }
                 }
             }
         }
-    }
-    // The sentinels that close the file (up to @-leo), then the @last lines.
-    for i in (n - last)..n {
-        sentinels_at(&mut out, i);
-        if let Some(line) = b.get(b.len() - last_now + (i - (n - last))).filter(|_| i - (n - last) < last_now) {
-            out.push_str(line);
+        for s in trailing {
+            out.push_str(s);
         }
     }
-    for s in trailing {
-        out.push_str(s);
+
+    // 3. @last lines (after @-leo).
+    for line in &b[b.len() - last_now..] {
+        out.push_str(line);
     }
     out
 }
@@ -1617,5 +1630,36 @@ class K:
         // Nearly everything deleted.
         update("#!/usr/bin/env python3\n# EOF\n");
         update("#!/usr/bin/env python3\n");
+    }
+
+    #[test]
+    fn propagate_handles_empty_body_with_first_and_last_only() {
+        let ctx = python();
+        let cases = [
+            (
+                "@first #!/usr/bin/env python3\n@language python\n",
+                "#!/usr/bin/env python3\nprint(1)\n",
+                "@first #!/usr/bin/env python3\n@language python\nprint(1)\n",
+            ),
+            (
+                "@language python\n@last # EOF\n",
+                "print(1)\n# EOF\n",
+                "@language python\nprint(1)\n@last # EOF\n",
+            ),
+            (
+                "@first #!/usr/bin/env python3\n@language python\n@last # EOF\n",
+                "#!/usr/bin/env python3\nprint(1)\n# EOF\n",
+                "@first #!/usr/bin/env python3\n@language python\nprint(1)\n@last # EOF\n",
+            ),
+        ];
+        for (initial_body, edited, expected_body) in cases {
+            let o = outline_with(&[("r.1", "@clean run.py", initial_body, &[])], &["r.1"]);
+            let old = compose(&o, "r.1", &ctx, true);
+            let private = propagate(&old, edited, &ctx);
+            let mut o2 = o.clone();
+            apply(&mut o2, "r.1", parse(&private, "r.1").unwrap());
+            assert_eq!(o2.nodes["r.1"].body, expected_body, "{initial_body:?}");
+            assert_eq!(compose(&o2, "r.1", &ctx, true).public_text(), edited, "{initial_body:?}");
+        }
     }
 }
