@@ -86,18 +86,27 @@ fn insert_leojs_vnode(vn: LeoJsVNode, nodes: &mut HashMap<String, VNode>) -> Str
     gnx
 }
 
-/// Serializes an [`Outline`] to standard Leo `.leojs` JSON.
+/// Serializes an [`Outline`] to standard Leo `.leojs` JSON, every node included.
 pub fn write_leojs(outline: &Outline) -> Result<String, String> {
+    write_leojs_thin(outline, &HashSet::new())
+}
+
+/// Serializes an [`Outline`] to standard Leo `.leojs` JSON, omitting the body and descendants
+/// of synced `@file` / `@thin` / `@edit` roots in `thin_roots` (matching `write_leo_xml_thin`).
+pub fn write_leojs_thin(outline: &Outline, thin_roots: &HashSet<String>) -> Result<String, String> {
     let mut written: HashSet<String> = HashSet::new();
     let mut vnodes = Vec::with_capacity(outline.root_children.len());
     for gnx in &outline.root_children {
-        if let Some(vn) = build_leojs_vnode(outline, gnx, &mut written) {
+        if let Some(vn) = build_leojs_vnode(outline, gnx, thin_roots, &mut written) {
             vnodes.push(vn);
         }
     }
 
     let mut tnodes = BTreeMap::new();
     for gnx in &written {
+        if thin_roots.contains(gnx) {
+            continue;
+        }
         if let Some(n) = outline.nodes.get(gnx) {
             if !n.body.is_empty() {
                 tnodes.insert(gnx.clone(), n.body.clone());
@@ -170,6 +179,7 @@ pub fn write_leojs(outline: &Outline) -> Result<String, String> {
 fn build_leojs_vnode(
     outline: &Outline,
     gnx: &str,
+    thin_roots: &HashSet<String>,
     written: &mut HashSet<String>,
 ) -> Option<LeoJsVNode> {
     let node = outline.nodes.get(gnx)?;
@@ -181,9 +191,16 @@ fn build_leojs_vnode(
             children: None,
         });
     }
+    if thin_roots.contains(gnx) {
+        return Some(LeoJsVNode {
+            gnx: gnx.to_string(),
+            vh: Some(node.headline.clone()),
+            children: None,
+        });
+    }
     let mut children = Vec::new();
     for ch in &node.children {
-        if let Some(cv) = build_leojs_vnode(outline, ch, written) {
+        if let Some(cv) = build_leojs_vnode(outline, ch, thin_roots, written) {
             children.push(cv);
         }
     }

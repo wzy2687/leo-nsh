@@ -183,7 +183,7 @@ impl OpenDoc {
             self.file_stamps.remove(path);
             let headline = self.outline.node_at(pos).map(|n| n.headline.clone()).unwrap_or_default();
             notes.push(format!(
-                "kept the outline's own tree of {headline}: the .leo file holds it (it was not written to {} when the outline was saved), and the file says something else.                  Select the node and run refresh-from-disk to take the file, or write-selected-at-file to replace it.",
+                "kept the outline's own tree of {headline}: the .leo file holds it (it was not written to {} when the outline was saved), and the file says something else. Select the node and run refresh-from-disk to take the file, or write-selected-at-file to replace it.",
                 path.display()
             ));
         }
@@ -658,10 +658,11 @@ impl Workspace {
             }
         }
 
+        let thin = doc.thin_roots();
         let serialized = if leojs::is_leojs_path(&target) {
-            leojs::write_leojs(&doc.outline)?
+            leojs::write_leojs_thin(&doc.outline, &thin)?
         } else {
-            xml::write_leo_xml_thin(&doc.outline, &doc.thin_roots())?
+            xml::write_leo_xml_thin(&doc.outline, &thin)?
         };
         if let Some(parent) = std::path::Path::new(&target).parent() {
             if !parent.as_os_str().is_empty() {
@@ -2798,6 +2799,38 @@ mod tests {
         ws.active_doc_mut().unwrap().outline.set_body(&first, body).unwrap();
         ws.save_active(None).unwrap();
         assert_eq!(std::fs::read_to_string(dir.join("src/c.py")).unwrap(), code.replace("return 1", "return 100"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leojs_writes_thin_at_file_and_reads_external_changes_on_reopen() {
+        let dir = std::env::temp_dir().join(format!("leo_nsh_leojs_thin_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut ws = Workspace::new();
+        ws.new_outline();
+        {
+            let o = &mut ws.active_doc_mut().unwrap().outline;
+            o.set_headline(&[0], "@file m.py".into()).unwrap();
+            o.set_body(&[0], "@language python\n@others\n".into()).unwrap();
+            let c = o.insert_child(&[0], "m1").unwrap();
+            o.set_body(&c, "v = 1\n".into()).unwrap();
+        }
+        let leojs_path = dir.join("proj.leojs");
+        ws.save_active(Some(leojs_path.to_str().unwrap())).unwrap();
+
+        // Synced @file tree is omitted from .leojs (thin format, matching .leo).
+        let raw_leojs = std::fs::read_to_string(&leojs_path).unwrap();
+        assert!(!raw_leojs.contains("\"m1\""), "{raw_leojs}");
+
+        // External edits to m.py are loaded cleanly when reopening .leojs.
+        let disk = std::fs::read_to_string(dir.join("m.py")).unwrap();
+        std::fs::write(dir.join("m.py"), disk.replace("v = 1", "v = 99  # edited outside")).unwrap();
+        let mut again = Workspace::new();
+        again.open_file(leojs_path.to_str().unwrap()).unwrap();
+        assert_eq!(again.active_doc().unwrap().outline.node_at(&[0, 0]).unwrap().body, "v = 99  # edited outside\n");
+        assert!(!again.logs.iter().any(|l| l.kind == "error"), "{:?}", again.logs.iter().map(|l| &l.text).collect::<Vec<_>>());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
