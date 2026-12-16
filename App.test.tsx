@@ -418,6 +418,13 @@ test("settings: an emptied field stays empty, and what was typed is taken when t
   await app.type("id:set-editor_font_family", "Menlo");
   await app.window("settings").pressClose();
   await app.waitUntil(() => storedSettings(app).values?.editor_font_family === "Menlo");
+
+  // Same for per-token theme color rows on the Appearance page.
+  await app.press("id:btn-settings");
+  await app.press("id:settings-page-appearance");
+  await app.type("id:color-background", "#fafafa");
+  await app.window("settings").pressClose();
+  await app.waitUntil(() => storedSettings(app).themeOverrides?.light?.background === "#fafafa");
 });
 
 test("settings: JSON that is not settings is refused, and keys the system keeps are named", async () => {

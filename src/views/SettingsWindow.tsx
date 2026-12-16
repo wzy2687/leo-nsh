@@ -427,6 +427,7 @@ function ColorRow(props: { name: string; does: string; first: boolean }) {
     const value = /^[0-9a-f]{3,8}$/i.test(t) ? `#${t}` : t;
     problem.set(settings.setThemeColor(shownScheme(), props.name, value === "" ? null : value));
   };
+  commitOnLeave(commit);
   return (
     <View class="min-h-10 flex-row items-center gap-3 px-3 py-1.5" classList={{ "border-t border-border": !props.first }}>
       <View testID={`swatch-${props.name}`} class="size-5 rounded border border-border" style={{ backgroundColor: shown() }} />
