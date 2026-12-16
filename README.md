@@ -6,15 +6,83 @@ A native Rust + [NSH (Native Shell)](https://github.com/longbridge/nsh) rewrite 
 
 - **Rust Core Engine (`ext/leonsh-native/`)**: Zero Python/PyQt dependencies, exposed to TSX via `#[native_module("leonsh-native")]`:
   - `src/model.rs`: DAG outline (`VNode`, index-path `Position`, live **Clones** with DAG cycle protection, Hoist/De-hoist, node marks, dirty tracking, `@language` inheritance)
-  - `src/xml.rs`: Lossless `.leo` XML (`file_format="2"`) parser & serializer (verified round-trip against `LeoPyRef.leo`)
-  - `src/undo.rs`: Unified Undo/Redo manager covering outline mutations and coalesced text edits
+  - `src/xml.rs`: `.leo` XML (`file_format="2"`) reader and writer. The writer's output is byte-for-byte what Leo writes: the tree of an `@file` node is kept in its external file, not in the `.leo` file
+  - `src/undo.rs`: Unified Undo/Redo manager covering outline mutations and coalesced text edits. Undo steps share the nodes that did not change, so a step costs what changed, however large the outline
   - `src/find.rs`: Global headline/body search, clone-safe Replace All, and **Clone-Find** (`Found:` live-clone organizer)
-  - `src/atfile.rs`: Literate programming expansion (`@others`, `<< section >>`) and external file sync (`@edit`, `@file` with Leo v5 sentinels, `@clean` sentinel-free diff sync)
+  - `src/sentinels.rs`: Leo's external file format, ported from `leoAtFile.py`: the writer (`@others`, `<< section >>`, `@all`, doc parts, `@first`/`@last`, `@verbatim`, clones), the reader, and the `@clean` update algorithm (changed lines of a file without sentinels go back to the nodes they came from)
+  - `src/atfile.rs`: External files of an outline (`@file`, `@clean`, `@nosent`, `@edit`, `@auto`): paths, reading, composing and writing
+  - `src/langs.rs`: Leo's tables of languages, comment delimiters and file extensions
+  - `src/script.rs`: The script engine (below)
 - **Native UI (`App.tsx`, `src/types.ts`)**:
   - Three-pane resizable IDE (`ResizablePanelGroup`): virtualized Outline `Tree`, native `Editor` with syntax highlighting/line numbers/folding, and Log / Find & Clone-Find / Composed Preview bottom pane
   - Native Command Palette / Minibuffer (`Command` + `Dialog`, `Cmd/Ctrl+Shift+P`)
   - Native desktop application menu (`Menu.setApplicationMenu`) and keymap bindings
-  - Built-in JS script execution (`Cmd/Ctrl+B`) powered by QuickJS
+  - Scripts in JavaScript or TypeScript (`Cmd/Ctrl+B`), run by an engine inside the Rust core
+  - Settings (`src/settings.ts`), themes (`src/themes.ts`) and the settings window (`src/views/SettingsWindow.tsx`); shortcuts the user can change (`src/shortcuts.ts`)
+
+## Compatibility with Leo
+
+Outlines and external files go both ways between Leo NSH and Leo (Python):
+
+- What Leo wrote is read as Leo reads it, and written back unchanged, byte for byte: checked on Leo's own source (`LeoPyRef.leo` and its 360 external files).
+- What Leo NSH writes, Leo reads with the same nodes, headlines, bodies and gnxs.
+- A file that cannot be written whole (an orphan node, an undefined section) is not written, as in Leo; the log says why, and the `.leo` file keeps the tree.
+- A save never replaces an external file that was changed outside since it was read: the log names it, and `refresh-from-disk` or `write-selected-at-file` settles which side wins.
+
+Not carried over from Leo: Python scripts and plugins (below), `@shadow`, `@asis`, and Leo's settings files beyond the `@settings` tree of the outline itself. `@auto` uses simpler importers than Leo's.
+
+## Scripts
+
+A node's script is JavaScript or TypeScript (types are dropped, not checked). It runs in an engine that is part of the program; no Python, Node or anything else has to be installed. `@others` and `<< sections >>` are expanded first, as in Leo. A script sees Leo's three names:
+
+```ts
+// g: the log, files, paths, the shell
+g.es("hello", p.h);
+const text: string = g.readFile("notes.txt"); // relative to the outline's directory
+g.writeFile("out/notes.txt", text.toUpperCase());
+
+// c: the outline
+for (const q of c.all_unique_nodes()) {
+  if (q.h.startsWith("TODO")) q.setMarked();
+}
+
+// p: the selected node. A position keeps naming its node while others come and go
+const child = p.insertAsLastChild("generated");
+child.b = "line 1\nline 2\n";
+const after = p.insertAfter("next");
+c.selectPosition(after);
+return p.children().length; // a returned value goes to the log
+```
+
+- `p`: `h`, `b`, `gnx`, `children()`, `parent()`, `next()`, `back()`, `subtree()`, `self_and_subtree()`, `level()`, `insertAsLastChild(h)`, `insertAsFirstChild(h)`, `insertAfter(h)`, `insertBefore(h)`, `clone()`, `doDelete()`, `moveOutlineUp()`…, `isMarked()`, `setMarked()`, `isCloned()`, `expand()`, `contract()`, `script`
+- `c`: `p`, `all_positions()`, `all_unique_nodes()`, `rootPosition()`, `selectPosition(p)`, `fileName()`, `save()`, `doCommandByName(name)`, `isChanged()`, `config.getString(name)`, `config.getBool(name)`, `config.getInt(name)`, `config.get(name, fallback)`
+- `g`: `es()`, `note()`, `warning()`, `error()`, `readFile()`, `writeFile()`, `listDir()`, `os_path_exists()`, `os_path_join()`, `os_path_basename()`, `os_path_dirname()`, `shell(cmd)`, `execute_shell_commands()`, `findNodeAnywhere(c, h)`, `splitLines()`
+- also `print()`, `log()` and `console.log()`
+
+Everything a script changes is one undo step. `@button` and `@command` nodes run the same way. A node that says `@language python` is handed to `python3` (or the program the `python_path` setting names) with a small `g`/`c`/`p` stand-in, if the machine has one; nothing else uses Python.
+
+## Settings and themes
+
+Settings open with ⌘, (the gear in the toolbar, the app menu, or `show-settings` in the minibuffer). Changes apply at once and are kept between launches.
+
+- **Appearance**: follow the system, light or dark; eleven themes, each with a light and a dark side (Neutral, Leo, Solarized, Nord, GitHub, Gruvbox, Dracula, One, Catppuccin, Tokyo Night, High Contrast); an accent color; and each color of the theme one by one. A theme pasted from shadcn/ui or tweakcn (the `cssVars` JSON, or CSS with `:root` and `.dark`) is added to the list.
+- **Editor**: font, size, line height, line numbers, wrapping, tab width, default language, highlighting, guides, folding, whitespace, rulers, bracket closing, indentation.
+- **Outline**: headline size, row height, indentation, icon boxes.
+- **Files and scripts**: reopening the last session, asking about files changed outside, the Leo ID of new nodes, the Python program for `@language python`.
+- **Shortcuts**: press + on a command and then the keys; × removes one; every command goes back to its default.
+- **As JSON**: everything that was changed, to edit by hand or carry to another machine.
+
+A setting's value comes from, in this order:
+
+1. the open outline's `@settings` tree, as in Leo: a node `@int editor_font_size = 15`, `@bool body_pane_wraps = True`, `@string theme = solarized` or `@color accent_color = #268bd2` under a node `@settings`. It holds while that outline is the one shown. `@ignore` hides a tree of them.
+2. what the user chose in the settings window;
+3. the default.
+
+Names compare as Leo's do (`tab_width`, `tab-width` and `TabWidth` are one setting), and Leo's own names are kept where Leo has the setting: `tab_width`, `body_pane_wraps`, `target_language`. Four settings are the user's alone and an outline cannot set them: `restore_session`, `check_external_changes`, `leo_id` and `python_path`. Scripts read settings with `c.config`.
+
+The names: `color_scheme` (system, light, dark), `theme`, `accent_color`, `editor_font_family`, `editor_font_size`, `editor_line_height`, `editor_line_numbers`, `body_pane_wraps`, `tab_width`, `target_language`, `editor_syntax_highlighting`, `editor_active_line`, `editor_indent_guides`, `editor_folding`, `editor_show_whitespace`, `editor_rulers`, `editor_auto_close`, `editor_auto_indent`, `editor_scroll_beyond_last_line`, `outline_font_size`, `outline_row_height`, `outline_indent`, `outline_show_icons`.
+
+Not there: Leo's own `myLeoSettings.leo` is not read, and the colors of syntax highlighting are the editor's own (they follow light and dark, not the theme).
 
 ## Usage
 
@@ -42,5 +110,5 @@ nsh check
 | Move Node (Up/Down/Left/Right) | `Alt + Arrow Keys` |
 | Toggle Mark | `Cmd/Ctrl + Shift + M` |
 | Find & Clone-Find | `Cmd/Ctrl + F` |
-| Execute Script (JS) | `Cmd/Ctrl + B` |
+| Execute Script (JS/TS) | `Cmd/Ctrl + B` |
 | Open / Save `.leo` | `Cmd/Ctrl + O` / `Cmd/Ctrl + S` |

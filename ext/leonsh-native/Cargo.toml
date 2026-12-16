@@ -7,9 +7,12 @@ publish = false
 [workspace]
 
 [dependencies]
+oxc = { version = "0.163", features = ["transformer", "codegen", "semantic"] }
 nsh-core = "0.9.0"
 nsh-base = { version = "0.9.0", default-features = false }
+boa_engine = "0.22"
 chrono = "0.4"
+imbl = "7"
 quick-xml = "0.37"
 regex = "1"
 serde = { version = "1", features = ["derive"] }

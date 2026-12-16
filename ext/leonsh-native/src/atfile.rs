@@ -1,99 +1,18 @@
-//! Leo Literate Programming & External File Sync Engine (P0 complete):
-//! - Ancestor `@path` inheritance (headline & body) + `~` home expansion
-//! - `@ignore` subtree exclusion
-//! - Directives: `@others`, `<< section >>`, `@all`, `@`/`@doc`..`@c`, `@first`, `@last`
-//! - `@edit <path>`: 1-to-1 single-node external file sync
-//! - `@file <path>`: Leo v5 sentinel-based write & full multi-level tree reconstruction on read
-//! - `@clean <path>`: Sentinel-free write & Mulder diff-based bidirectional sync
+//! External files of an outline: which nodes own a file, where the file is, and how the two are
+//! kept the same.
+//!
+//! - `@file` / `@thin <path>`: the file holds Leo's sentinels and so the whole tree ([`crate::sentinels`]).
+//! - `@clean <path>`: the file holds no sentinels; changes made to it outside are brought back
+//!   into the nodes they belong to with Leo's update algorithm.
+//! - `@nosent <path>`: written like `@clean`, never read back.
+//! - `@edit <path>`: one node, one file.
+//! - `@auto-md` / `@auto <path>`: the file is imported into nodes when read.
+//! - `@path` in ancestors, `~`, and `@ignore` are honoured.
 
-use crate::model::{Outline, PosPath, VNode};
-use similar::{ChangeTag, TextDiff};
-use std::collections::{HashMap, HashSet};
+use crate::model::{Outline, OutlineSettings, PosPath, VNode};
+use crate::sentinels::{self, FileContext};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-
-/// One expanded output line paired with its source provenance in the outline.
-#[derive(Debug, Clone)]
-pub struct ExpandedLine {
-    pub text: String,
-    pub gnx: String,
-    pub source_line_idx: usize,
-    pub base_indent: String,
-}
-
-fn is_section_headline(h: &str) -> bool {
-    let t = h.trim();
-    t.starts_with("<<") && t.ends_with(">>") && t.len() >= 4
-}
-
-fn extract_section_ref(line: &str) -> Option<(&str, &str)> {
-    let trimmed = line.trim();
-    if is_section_headline(trimmed) {
-        let indent_len = line.len() - line.trim_start().len();
-        Some((&line[..indent_len], trimmed))
-    } else {
-        None
-    }
-}
-
-fn is_leo_directive_line(line: &str) -> bool {
-    let t = line.trim();
-    t.starts_with("@language ")
-        || t.starts_with("@tabwidth ")
-        || t.starts_with("@pagewidth ")
-        || t.starts_with("@lineending ")
-        || t.starts_with("@path ")
-        || t == "@nosearch"
-        || t == "@nowrap"
-        || t == "@wrap"
-        || t == "@killcolor"
-        || t == "@nocolor"
-        || t == "@color"
-        || t == "@ignore"
-        || t == "@raw"
-        || t == "@end_raw"
-}
-
-fn is_doc_start(trimmed: &str) -> Option<&str> {
-    if trimmed == "@" {
-        Some("")
-    } else if let Some(rest) = trimmed.strip_prefix("@ ") {
-        Some(rest)
-    } else if trimmed == "@doc" {
-        Some("")
-    } else if let Some(rest) = trimmed.strip_prefix("@doc ") {
-        Some(rest)
-    } else {
-        None
-    }
-}
-
-fn is_doc_end(trimmed: &str) -> bool {
-    trimmed == "@c" || trimmed == "@code" || trimmed.starts_with("@c ") || trimmed.starts_with("@code ")
-}
-
-fn comment_prefix_for_lang(lang: &str) -> &'static str {
-    match lang {
-        "rust" | "typescript" | "tsx" | "javascript" | "jsx" | "c" | "cpp" | "go" | "css" => "// ",
-        "sql" => "-- ",
-        "xml" | "html" => "<!-- ",
-        _ => "# ",
-    }
-}
-
-fn comment_suffix_for_lang(lang: &str) -> &'static str {
-    match lang {
-        "xml" | "html" => " -->",
-        _ => "",
-    }
-}
-
-fn format_doc_comment(indent: &str, text: &str, pre: &str, suf: &str) -> String {
-    if text.is_empty() {
-        format!("{indent}{}{suf}", pre.trim_end())
-    } else {
-        format!("{indent}{pre}{text}{suf}")
-    }
-}
 
 /// Returns true if `pos` or any of its ancestors carries `@ignore` (in headline or body).
 pub fn is_ignored(outline: &Outline, pos: &[usize]) -> bool {
@@ -187,980 +106,92 @@ pub fn resolve_external_path(outline: &Outline, rel: &str) -> PathBuf {
     resolve_external_path_for_pos(outline, &[], rel)
 }
 
-/// Extracts `@first` and `@last` directive lines from a root node's body.
-fn extract_first_last(body: &str) -> (Vec<String>, Vec<String>) {
-    let mut firsts = Vec::new();
-    let mut lasts = Vec::new();
-    for line in body.lines() {
-        if let Some(rest) = line.strip_prefix("@first ") {
-            firsts.push(rest.to_string());
-        } else if line == "@first" {
-            firsts.push(String::new());
-        } else if let Some(rest) = line.strip_prefix("@last ") {
-            lasts.push(rest.to_string());
-        } else if line == "@last" {
-            lasts.push(String::new());
-        }
+/// Language, comment delimiters and tab width for the file node at `pos`. Pass the outline's
+/// settings when composing many files, so that they are read once.
+pub fn context_for(outline: &Outline, pos: &[usize], settings: Option<&OutlineSettings>) -> FileContext {
+    match settings {
+        Some(s) => sentinels::file_context_with(outline, pos, s),
+        None => sentinels::file_context(outline, pos),
     }
-    (firsts, lasts)
 }
 
-/// Finds a descendant VNode matching `section_name` (e.g. `<< imports >>`) under `root_gnx`.
-fn find_section_node<'a>(
-    outline: &'a Outline,
-    root_gnx: &str,
-    section_name: &str,
-    visited: &mut HashSet<String>,
-) -> Option<&'a VNode> {
-    if !visited.insert(root_gnx.to_string()) {
-        return None;
-    }
-    let root = outline.nodes.get(root_gnx)?;
-    for ch_gnx in &root.children {
-        if let Some(ch) = outline.nodes.get(ch_gnx) {
-            if ch.headline.trim() == section_name {
-                return Some(ch);
-            }
-            if let Some(found) = find_section_node(outline, ch_gnx, section_name, visited) {
-                return Some(found);
-            }
-        }
-    }
-    None
-}
-
-/// Composes a subtree cleanly (expanding `@others`, `@all`, `<< section >>`, `@`/`@doc`..`@c`, `@first`, `@last`).
-pub fn expand_clean_lines(outline: &Outline, root_gnx: &str) -> Vec<ExpandedLine> {
-    let lang = outline
-        .find_position_of_gnx(root_gnx)
-        .map(|p| outline.detect_language(&p))
-        .unwrap_or_else(|| "plain".to_string());
-    let pre = comment_prefix_for_lang(&lang);
-    let suf = comment_suffix_for_lang(&lang);
-
-    let (firsts, lasts) = outline
-        .nodes
-        .get(root_gnx)
-        .map(|n| extract_first_last(&n.body))
-        .unwrap_or_default();
-
-    let mut out = Vec::new();
-    for (idx, line) in firsts.into_iter().enumerate() {
-        out.push(ExpandedLine {
-            text: line,
-            gnx: root_gnx.to_string(),
-            source_line_idx: idx,
-            base_indent: String::new(),
-        });
-    }
-
-    let mut stack = HashSet::new();
-    expand_node_clean(outline, root_gnx, "", pre, suf, &mut stack, &mut out);
-
-    let root_lines_len = outline
-        .nodes
-        .get(root_gnx)
-        .map(|n| n.body.lines().count())
-        .unwrap_or(0);
-    for line in lasts {
-        out.push(ExpandedLine {
-            text: line,
-            gnx: root_gnx.to_string(),
-            source_line_idx: root_lines_len.saturating_sub(1),
-            base_indent: String::new(),
-        });
-    }
-    out
-}
-
+/// The text of the subtree of `root_gnx` as a file without sentinels: `@others`, sections and
+/// doc parts expanded, directives left out. This is also how a script is put together.
 pub fn compose_clean_text(outline: &Outline, root_gnx: &str) -> String {
-    let lines = expand_clean_lines(outline, root_gnx);
-    if lines.is_empty() {
-        return String::new();
-    }
-    let mut s = lines
-        .into_iter()
-        .map(|l| l.text)
-        .collect::<Vec<_>>()
-        .join("\n");
-    s.push('\n');
-    s
+    let pos = outline.find_position_of_gnx(root_gnx).unwrap_or_default();
+    let ctx = sentinels::file_context(outline, &pos);
+    sentinels::compose(outline, root_gnx, &ctx, false).public_text()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn expand_node_clean(
-    outline: &Outline,
-    gnx: &str,
-    indent: &str,
-    pre: &str,
-    suf: &str,
-    active: &mut HashSet<String>,
-    out: &mut Vec<ExpandedLine>,
-) {
-    if !active.insert(gnx.to_string()) {
-        return;
-    }
-    let Some(node) = outline.nodes.get(gnx) else {
-        active.remove(gnx);
-        return;
-    };
-
-    let body_lines: Vec<&str> = if node.body.is_empty() {
-        Vec::new()
-    } else {
-        node.body.split('\n').collect()
-    };
-    let effective_len = if body_lines.last() == Some(&"") {
-        body_lines.len().saturating_sub(1)
-    } else {
-        body_lines.len()
-    };
-
-    let mut in_doc = false;
-
-    for (idx, &raw_line) in body_lines[..effective_len].iter().enumerate() {
-        let trimmed = raw_line.trim();
-
-        // @first / @last are already hoisted to top/bottom of root
-        if raw_line.starts_with("@first ")
-            || raw_line == "@first"
-            || raw_line.starts_with("@last ")
-            || raw_line == "@last"
-        {
-            continue;
-        }
-
-        if in_doc {
-            if is_doc_end(trimmed) {
-                in_doc = false;
-                continue;
-            }
-            out.push(ExpandedLine {
-                text: format_doc_comment(indent, raw_line, pre, suf),
-                gnx: gnx.to_string(),
-                source_line_idx: idx,
-                base_indent: indent.to_string(),
-            });
-            continue;
-        }
-
-        if let Some(first_doc_text) = is_doc_start(trimmed) {
-            in_doc = true;
-            if !first_doc_text.is_empty() {
-                out.push(ExpandedLine {
-                    text: format_doc_comment(indent, first_doc_text, pre, suf),
-                    gnx: gnx.to_string(),
-                    source_line_idx: idx,
-                    base_indent: indent.to_string(),
-                });
-            }
-            continue;
-        }
-
-        if is_doc_end(trimmed) || is_leo_directive_line(raw_line) {
-            continue;
-        }
-
-        if trimmed == "@others" {
-            let local_indent_len = raw_line.len() - raw_line.trim_start().len();
-            let combined_indent = format!("{}{}", indent, &raw_line[..local_indent_len]);
-            for ch_gnx in &node.children {
-                if let Some(ch) = outline.nodes.get(ch_gnx) {
-                    if !is_section_headline(&ch.headline) {
-                        expand_subtree_clean(outline, ch_gnx, &combined_indent, pre, suf, false, active, out);
-                    }
-                }
-            }
-            continue;
-        }
-
-        if trimmed == "@all" {
-            let local_indent_len = raw_line.len() - raw_line.trim_start().len();
-            let combined_indent = format!("{}{}", indent, &raw_line[..local_indent_len]);
-            for ch_gnx in &node.children {
-                expand_subtree_clean(outline, ch_gnx, &combined_indent, pre, suf, true, active, out);
-            }
-            continue;
-        }
-
-        if let Some((local_indent, section_name)) = extract_section_ref(raw_line) {
-            let mut search_vis = HashSet::new();
-            if let Some(sec_node) = find_section_node(outline, gnx, section_name, &mut search_vis) {
-                let sec_gnx = sec_node.gnx.clone();
-                let combined_indent = format!("{}{}", indent, local_indent);
-                expand_node_clean(outline, &sec_gnx, &combined_indent, pre, suf, active, out);
-                continue;
-            }
-        }
-
-        let text = if raw_line.is_empty() {
-            String::new()
-        } else {
-            format!("{}{}", indent, raw_line)
-        };
-        out.push(ExpandedLine {
-            text,
-            gnx: gnx.to_string(),
-            source_line_idx: idx,
-            base_indent: indent.to_string(),
-        });
-    }
-
-    active.remove(gnx);
-}
-
-#[allow(clippy::too_many_arguments)]
-fn expand_subtree_clean(
-    outline: &Outline,
-    gnx: &str,
-    indent: &str,
-    pre: &str,
-    suf: &str,
-    include_sections: bool,
-    active: &mut HashSet<String>,
-    out: &mut Vec<ExpandedLine>,
-) {
-    let has_own_expander = outline
-        .nodes
-        .get(gnx)
-        .map(|n| {
-            n.body
-                .lines()
-                .any(|l| matches!(l.trim(), "@others" | "@all"))
-        })
-        .unwrap_or(false);
-
-    expand_node_clean(outline, gnx, indent, pre, suf, active, out);
-
-    if !has_own_expander {
-        if let Some(node) = outline.nodes.get(gnx) {
-            let children = node.children.clone();
-            for ch_gnx in children {
-                if let Some(ch) = outline.nodes.get(&ch_gnx) {
-                    if include_sections || !is_section_headline(&ch.headline) {
-                        expand_subtree_clean(
-                            outline,
-                            &ch_gnx,
-                            indent,
-                            pre,
-                            suf,
-                            include_sections,
-                            active,
-                            out,
-                        );
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Generates Leo v5 sentinel-marked output for `@file <path>`.
+/// The text of the subtree of `root_gnx` as a file with Leo's sentinels. `lang` is used only
+/// when the node is not in the outline's tree.
 pub fn compose_at_file_text(outline: &Outline, root_gnx: &str, lang: &str) -> String {
-    let pre = comment_prefix_for_lang(lang);
-    let suf = comment_suffix_for_lang(lang);
-    let (firsts, lasts) = outline
-        .nodes
-        .get(root_gnx)
-        .map(|n| extract_first_last(&n.body))
-        .unwrap_or_default();
-
-    let mut lines = Vec::new();
-    for f in &firsts {
-        lines.push(f.clone());
-    }
-    lines.push(format!("{pre}@+leo-ver=5-thin{suf}"));
-    let mut active = HashSet::new();
-    emit_at_file_node(outline, root_gnx, 1, "", pre, suf, &mut active, &mut lines);
-    lines.push(format!("{pre}@-leo{suf}"));
-    for l in &lasts {
-        lines.push(l.clone());
-    }
-    let mut out = lines.join("\n");
-    out.push('\n');
-    out
-}
-
-fn level_stars(level: usize) -> String {
-    match level {
-        1 => "*".to_string(),
-        2 => "**".to_string(),
-        n => format!("*{n}*"),
-    }
-}
-
-fn parse_star_level(s: &str) -> usize {
-    let trimmed = s.trim();
-    if trimmed == "*" {
-        return 1;
-    }
-    if trimmed == "**" {
-        return 2;
-    }
-    if let Some(inner) = trimmed.strip_prefix('*').and_then(|x| x.strip_suffix('*')) {
-        if let Ok(n) = inner.parse::<usize>() {
-            return n.max(1);
-        }
-    }
-    // Count leading asterisks fallback
-    trimmed.chars().take_while(|&c| c == '*').count().max(1)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_at_file_node(
-    outline: &Outline,
-    gnx: &str,
-    level: usize,
-    indent: &str,
-    pre: &str,
-    suf: &str,
-    active: &mut HashSet<String>,
-    out: &mut Vec<String>,
-) {
-    if !active.insert(gnx.to_string()) {
-        return;
-    }
-    let Some(node) = outline.nodes.get(gnx) else {
-        active.remove(gnx);
-        return;
+    let ctx = match outline.find_position_of_gnx(root_gnx) {
+        Some(pos) => sentinels::file_context(outline, &pos),
+        None => FileContext::for_language(lang),
     };
-    let stars = level_stars(level);
-    out.push(format!(
-        "{indent}{pre}@+node:{}:{stars} {}{suf}",
-        node.gnx, node.headline
-    ));
-
-    let body_lines: Vec<&str> = if node.body.is_empty() {
-        Vec::new()
-    } else {
-        node.body.split('\n').collect()
-    };
-    let effective_len = if body_lines.last() == Some(&"") {
-        body_lines.len().saturating_sub(1)
-    } else {
-        body_lines.len()
-    };
-
-    let mut in_doc = false;
-
-    for &raw_line in &body_lines[..effective_len] {
-        let trimmed = raw_line.trim();
-        if raw_line.starts_with("@first ")
-            || raw_line == "@first"
-            || raw_line.starts_with("@last ")
-            || raw_line == "@last"
-        {
-            out.push(format!("{indent}{pre}@{raw_line}{suf}"));
-            continue;
-        }
-
-        if in_doc {
-            if is_doc_end(trimmed) {
-                out.push(format!("{indent}{pre}@@c{suf}"));
-                in_doc = false;
-                continue;
-            }
-            out.push(format_doc_comment(indent, raw_line, pre, suf));
-            continue;
-        }
-
-        if let Some(first_doc_text) = is_doc_start(trimmed) {
-            in_doc = true;
-            if first_doc_text.is_empty() {
-                out.push(format!("{indent}{pre}@+at{suf}"));
-            } else {
-                out.push(format!("{indent}{pre}@+at {first_doc_text}{suf}"));
-            }
-            continue;
-        }
-
-        if trimmed == "@others" {
-            let local_indent = &raw_line[..(raw_line.len() - raw_line.trim_start().len())];
-            let combined = format!("{indent}{local_indent}");
-            out.push(format!("{combined}{pre}@+others{suf}"));
-            for ch_gnx in &node.children {
-                if let Some(ch) = outline.nodes.get(ch_gnx) {
-                    if !is_section_headline(&ch.headline) {
-                        emit_at_file_subtree(outline, ch_gnx, level + 1, &combined, pre, suf, false, active, out);
-                    }
-                }
-            }
-            out.push(format!("{combined}{pre}@-others{suf}"));
-            continue;
-        }
-
-        if trimmed == "@all" {
-            let local_indent = &raw_line[..(raw_line.len() - raw_line.trim_start().len())];
-            let combined = format!("{indent}{local_indent}");
-            out.push(format!("{combined}{pre}@+all{suf}"));
-            for ch_gnx in &node.children {
-                emit_at_file_subtree(outline, ch_gnx, level + 1, &combined, pre, suf, true, active, out);
-            }
-            out.push(format!("{combined}{pre}@-all{suf}"));
-            continue;
-        }
-
-        if let Some((local_indent, section_name)) = extract_section_ref(raw_line) {
-            let mut search_vis = HashSet::new();
-            if let Some(sec_node) = find_section_node(outline, gnx, section_name, &mut search_vis) {
-                let sec_gnx = sec_node.gnx.clone();
-                let combined = format!("{indent}{local_indent}");
-                out.push(format!("{combined}{pre}@+{section_name}{suf}"));
-                emit_at_file_node(outline, &sec_gnx, level + 1, &combined, pre, suf, active, out);
-                out.push(format!("{combined}{pre}@-{section_name}{suf}"));
-                continue;
-            }
-        }
-
-        if is_leo_directive_line(raw_line) {
-            out.push(format!("{indent}{pre}@{raw_line}{suf}"));
-            continue;
-        }
-
-        if raw_line.is_empty() {
-            out.push(String::new());
-        } else {
-            out.push(format!("{indent}{raw_line}"));
-        }
-    }
-
-    active.remove(gnx);
+    sentinels::compose(outline, root_gnx, &ctx, false).private_text()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn emit_at_file_subtree(
-    outline: &Outline,
-    gnx: &str,
-    level: usize,
-    indent: &str,
-    pre: &str,
-    suf: &str,
-    include_sections: bool,
-    active: &mut HashSet<String>,
-    out: &mut Vec<String>,
-) {
-    let has_own_expander = outline
-        .nodes
-        .get(gnx)
-        .map(|n| n.body.lines().any(|l| matches!(l.trim(), "@others" | "@all")))
-        .unwrap_or(false);
-
-    emit_at_file_node(outline, gnx, level, indent, pre, suf, active, out);
-
-    if !has_own_expander {
-        if let Some(node) = outline.nodes.get(gnx) {
-            let children = node.children.clone();
-            for ch_gnx in children {
-                if let Some(ch) = outline.nodes.get(&ch_gnx) {
-                    if include_sections || !is_section_headline(&ch.headline) {
-                        emit_at_file_subtree(
-                            outline,
-                            &ch_gnx,
-                            level + 1,
-                            indent,
-                            pre,
-                            suf,
-                            include_sections,
-                            active,
-                            out,
-                        );
-                    }
-                }
-            }
-        }
-    }
+/// Drops the nodes a read left behind and puts the selection somewhere that exists.
+fn tidy(outline: &mut Outline) {
+    outline.garbage_collect();
+    outline.repair_positions();
 }
 
-/// Parses a Leo v5 sentinel-marked `@file` text and **reconstructs the full multi-level node tree**
-/// under `root_gnx` (creating missing child VNodes, updating existing VNodes & clones by `gnx`,
-/// and restoring `@others`, `@all`, `<< section >>`, `@@language`, `@+at`/`@@c` directives).
-pub fn sync_at_file_from_text(
-    outline: &mut Outline,
-    root_gnx: &str,
-    content: &str,
-) -> Result<usize, String> {
-    struct ParsedNode {
-        gnx: String,
-        level: usize,
-        headline: String,
-        base_indent: String,
-        body_lines: Vec<String>,
-        children: Vec<String>,
-    }
-
-    let mut parsed_order: Vec<String> = Vec::new();
-    let mut parsed_map: HashMap<String, ParsedNode> = HashMap::new();
-    // Hierarchy stack of (gnx, level, base_indent) for parent-child linking by star level
-    let mut tree_stack: Vec<(String, usize, String)> = Vec::new();
-    // Active body-capture stack (pushes when entering @+others/@+all/@+<<, pops on @-others/@-all/@-<<)
-    let mut container_stack: Vec<String> = Vec::new();
-    let mut in_doc = false;
-    let mut seen_leo_header = false;
-    let mut first_lines_before_header: Vec<String> = Vec::new();
-    let mut after_end_leo = false;
-    let mut last_lines_after_end: Vec<String> = Vec::new();
-
-    for line in content.lines() {
-        let trimmed = line.trim();
-        let indent_len = line.len() - line.trim_start().len();
-        let line_indent = &line[..indent_len];
-
-        if !seen_leo_header {
-            if strip_sentinel(trimmed, "@+leo").is_some() {
-                seen_leo_header = true;
-            } else {
-                first_lines_before_header.push(line.to_string());
-            }
-            continue;
-        }
-
-        if after_end_leo {
-            last_lines_after_end.push(line.to_string());
-            continue;
-        }
-
-        if strip_sentinel(trimmed, "@-leo").is_some() {
-            after_end_leo = true;
-            continue;
-        }
-
-        if let Some(rest) = strip_sentinel(trimmed, "@+node:") {
-            in_doc = false;
-            if let Some((raw_gnx, after_gnx)) = rest.split_once(':') {
-                let gnx = raw_gnx.trim().to_string();
-                let after = after_gnx.trim_start();
-                let (stars_str, headline) = match after.split_once(' ') {
-                    Some((st, h)) => (st, h.trim_end().to_string()),
-                    None => (after, String::new()),
-                };
-                let level = parse_star_level(stars_str);
-
-                // Pop tree_stack to find parent with level < current level
-                while let Some((_, top_lvl, _)) = tree_stack.last() {
-                    if *top_lvl >= level {
-                        tree_stack.pop();
-                    } else {
-                        break;
-                    }
-                }
-
-                // Map level-1 root sentinel onto `root_gnx` if headline matches or it's the very first node
-                let effective_gnx = if parsed_order.is_empty() && level == 1 {
-                    root_gnx.to_string()
-                } else {
-                    gnx
-                };
-
-                if let Some((parent_gnx, _, _)) = tree_stack.last() {
-                    if let Some(parent) = parsed_map.get_mut(parent_gnx) {
-                        if !parent.children.contains(&effective_gnx) {
-                            parent.children.push(effective_gnx.clone());
-                        }
-                    }
-                }
-
-                if !parsed_map.contains_key(&effective_gnx) {
-                    parsed_order.push(effective_gnx.clone());
-                    parsed_map.insert(
-                        effective_gnx.clone(),
-                        ParsedNode {
-                            gnx: effective_gnx.clone(),
-                            level,
-                            headline,
-                            base_indent: line_indent.to_string(),
-                            body_lines: Vec::new(),
-                            children: Vec::new(),
-                        },
-                    );
-                }
-
-                tree_stack.push((effective_gnx, level, line_indent.to_string()));
-            }
-            continue;
-        }
-
-        // Determine which node owns current body line
-        let current_gnx_and_indent = || -> Option<(String, String)> {
-            if let Some((g, _, ind)) = tree_stack.last() {
-                return Some((g.clone(), ind.clone()));
-            }
-            None
-        };
-
-        if strip_sentinel(trimmed, "@+others").is_some() {
-            if let Some((cur_gnx, cur_ind)) = current_gnx_and_indent() {
-                let rel = line_indent.strip_prefix(cur_ind.as_str()).unwrap_or("");
-                if let Some(p) = parsed_map.get_mut(&cur_gnx) {
-                    p.body_lines.push(format!("{rel}@others"));
-                }
-                container_stack.push(cur_gnx);
-            }
-            continue;
-        }
-        if strip_sentinel(trimmed, "@-others").is_some() {
-            if let Some(owner) = container_stack.pop() {
-                while let Some((top_g, _, _)) = tree_stack.last() {
-                    if top_g == &owner {
-                        break;
-                    }
-                    tree_stack.pop();
-                }
-            }
-            continue;
-        }
-        if strip_sentinel(trimmed, "@+all").is_some() {
-            if let Some((cur_gnx, cur_ind)) = current_gnx_and_indent() {
-                let rel = line_indent.strip_prefix(cur_ind.as_str()).unwrap_or("");
-                if let Some(p) = parsed_map.get_mut(&cur_gnx) {
-                    p.body_lines.push(format!("{rel}@all"));
-                }
-                container_stack.push(cur_gnx);
-            }
-            continue;
-        }
-        if strip_sentinel(trimmed, "@-all").is_some() {
-            if let Some(owner) = container_stack.pop() {
-                while let Some((top_g, _, _)) = tree_stack.last() {
-                    if top_g == &owner {
-                        break;
-                    }
-                    tree_stack.pop();
-                }
-            }
-            continue;
-        }
-        if let Some(sec) = strip_sentinel(trimmed, "@+<<") {
-            let sec_name = format!("<<{}", sec.trim_end());
-            if let Some((cur_gnx, cur_ind)) = current_gnx_and_indent() {
-                let rel = line_indent.strip_prefix(cur_ind.as_str()).unwrap_or("");
-                if let Some(p) = parsed_map.get_mut(&cur_gnx) {
-                    p.body_lines.push(format!("{rel}{sec_name}"));
-                }
-                container_stack.push(cur_gnx);
-            }
-            continue;
-        }
-        if strip_sentinel(trimmed, "@-<<").is_some() {
-            if let Some(owner) = container_stack.pop() {
-                while let Some((top_g, _, _)) = tree_stack.last() {
-                    if top_g == &owner {
-                        break;
-                    }
-                    tree_stack.pop();
-                }
-            }
-            continue;
-        }
-        if let Some(doc_rest) = strip_sentinel(trimmed, "@+at") {
-            in_doc = true;
-            if let Some((cur_gnx, _)) = current_gnx_and_indent() {
-                if let Some(p) = parsed_map.get_mut(&cur_gnx) {
-                    let dr = doc_rest.trim_end();
-                    if dr.is_empty() {
-                        p.body_lines.push("@".to_string());
-                    } else {
-                        p.body_lines.push(format!("@{dr}"));
-                    }
-                }
-            }
-            continue;
-        }
-        if strip_sentinel(trimmed, "@@c").is_some() {
-            in_doc = false;
-            if let Some((cur_gnx, _)) = current_gnx_and_indent() {
-                if let Some(p) = parsed_map.get_mut(&cur_gnx) {
-                    p.body_lines.push("@c".to_string());
-                }
-            }
-            continue;
-        }
-        if let Some(dir_rest) = strip_sentinel(trimmed, "@@") {
-            if let Some((cur_gnx, _)) = current_gnx_and_indent() {
-                if let Some(p) = parsed_map.get_mut(&cur_gnx) {
-                    p.body_lines.push(format!("@{}", dir_rest.trim_end()));
-                }
-            }
-            continue;
-        }
-
-        if let Some((cur_gnx, cur_ind)) = current_gnx_and_indent() {
-            let unindented = line.strip_prefix(cur_ind.as_str()).unwrap_or(line);
-            let final_line = if in_doc {
-                strip_line_comment(unindented)
-            } else {
-                unindented.to_string()
-            };
-            if let Some(p) = parsed_map.get_mut(&cur_gnx) {
-                p.body_lines.push(final_line);
-            }
-        }
-    }
-
-    if !seen_leo_header || parsed_order.is_empty() {
-        return Err("Not a valid Leo v5 @file sentinel file".to_string());
-    }
-
-    // Preserve any raw @first/@last lines if they weren't already encoded as @@first/@@last
-    if let Some(root_p) = parsed_map.get_mut(root_gnx) {
-        if !first_lines_before_header.is_empty()
-            && !root_p.body_lines.iter().any(|l| l.starts_with("@first"))
-        {
-            let mut prefix: Vec<String> = first_lines_before_header
-                .into_iter()
-                .map(|l| if l.is_empty() { "@first".to_string() } else { format!("@first {l}") })
-                .collect();
-            prefix.append(&mut root_p.body_lines);
-            root_p.body_lines = prefix;
-        }
-        if !last_lines_after_end.is_empty()
-            && !root_p.body_lines.iter().any(|l| l.starts_with("@last"))
-        {
-            for l in last_lines_after_end {
-                root_p.body_lines.push(if l.is_empty() {
-                    "@last".to_string()
-                } else {
-                    format!("@last {l}")
-                });
-            }
-        }
-    }
-
-    let mut updated = 0usize;
-    for gnx in parsed_order {
-        let Some(p) = parsed_map.remove(&gnx) else {
-            continue;
-        };
-        let mut new_body = p.body_lines.join("\n");
-        if !new_body.is_empty() {
-            new_body.push('\n');
-        }
-        let _ = p.level;
-        let _ = p.base_indent;
-
-        if let Some(existing) = outline.nodes.get_mut(&p.gnx) {
-            let mut changed = false;
-            if existing.body != new_body {
-                existing.body = new_body;
-                changed = true;
-            }
-            if !p.headline.is_empty() && p.gnx != root_gnx && existing.headline != p.headline {
-                existing.headline = p.headline;
-                changed = true;
-            }
-            if existing.children != p.children {
-                existing.children = p.children;
-                changed = true;
-            }
-            if changed {
-                updated += 1;
-            }
-        } else {
-            let mut v = VNode::new(p.gnx.clone(), p.headline, new_body);
-            v.children = p.children;
-            outline.nodes.insert(p.gnx, v);
-            updated += 1;
-        }
-    }
-
+/// Reads the text of a file with sentinels into the tree of the file node `root_gnx`.
+/// Returns the number of nodes that changed.
+pub fn sync_at_file_from_text(outline: &mut Outline, root_gnx: &str, content: &str) -> Result<usize, String> {
+    let updated = sync_file_raw(outline, root_gnx, content)?;
+    tidy(outline);
     Ok(updated)
 }
 
-fn strip_line_comment(line: &str) -> String {
-    let t = line.trim_start();
-    for pre in ["# ", "// ", "-- ", "<!-- "] {
-        if let Some(rest) = t.strip_prefix(pre) {
-            return rest.strip_suffix(" -->").unwrap_or(rest).to_string();
-        }
-    }
-    for bare in ["#", "//", "--"] {
-        if t == bare {
-            return String::new();
-        }
-    }
-    line.to_string()
+fn sync_file_raw(outline: &mut Outline, root_gnx: &str, content: &str) -> Result<usize, String> {
+    let parsed = sentinels::parse(content, root_gnx)?;
+    let (_, updated) = sentinels::apply(outline, root_gnx, parsed);
+    Ok(updated)
 }
 
-fn strip_sentinel<'a>(trimmed: &'a str, marker: &str) -> Option<&'a str> {
-    let idx = trimmed.find(marker)?;
-    let prefix = trimmed[..idx].trim();
-    if prefix == "#" || prefix == "//" || prefix == "--" || prefix == "<!--" {
-        let mut rest = &trimmed[idx + marker.len()..];
-        if let Some(stripped) = rest.strip_suffix("-->") {
-            rest = stripped.trim_end();
-        }
-        Some(rest)
-    } else {
-        None
-    }
+/// Brings the text of an `@clean` file, as it now is on disk, into the tree of `root_gnx`:
+/// changed and added lines go to the nodes that hold the lines around them.
+/// Returns the number of nodes that changed.
+pub fn sync_at_clean_from_text(outline: &mut Outline, root_gnx: &str, disk_content: &str) -> Result<usize, String> {
+    let pos = outline.find_position_of_gnx(root_gnx).unwrap_or_default();
+    let ctx = sentinels::file_context(outline, &pos);
+    let updated = sync_clean_raw(outline, root_gnx, disk_content, &ctx)?;
+    tidy(outline);
+    Ok(updated)
 }
 
-/// Sentinel-free `@clean` bidirectional sync (Mulder diff algorithm):
-/// Compares the current expanded outline lines against `disk_content` and maps modified
-/// hunks back into the owning `VNode`s while keeping `@others` and `<< section >>` intact.
-pub fn sync_at_clean_from_text(
-    outline: &mut Outline,
-    root_gnx: &str,
-    disk_content: &str,
-) -> Result<usize, String> {
-    let old_expanded = expand_clean_lines(outline, root_gnx);
-    let old_lines: Vec<String> = old_expanded.iter().map(|l| l.text.clone()).collect();
-    let new_lines: Vec<String> = disk_content.lines().map(|l| l.to_string()).collect();
-
-    if old_lines == new_lines {
+fn sync_clean_raw(outline: &mut Outline, root_gnx: &str, disk_content: &str, ctx: &FileContext) -> Result<usize, String> {
+    let old = sentinels::compose(outline, root_gnx, ctx, true);
+    let disk = disk_content.replace('\r', "");
+    let disk = if disk.is_empty() || disk.ends_with('\n') { disk } else { format!("{disk}\n") };
+    if old.public_text() == disk {
         return Ok(0);
     }
-
-    if old_expanded.is_empty() {
-        if let Some(root) = outline.nodes.get_mut(root_gnx) {
-            root.body = disk_content.to_string();
-            return Ok(1);
+    if old.public_text().is_empty() {
+        // A node that writes nothing yet (a new @clean node for a file that exists): as in Leo,
+        // the file becomes its body. Directives already there stay, above the text.
+        let node = outline.nodes.get_mut(root_gnx).ok_or("Missing node")?;
+        let mut body = node.body.clone();
+        if !body.is_empty() && !body.ends_with('\n') {
+            body.push('\n');
         }
-        return Ok(0);
+        body.push_str(&disk);
+        node.body = body;
+        return Ok(1);
     }
-
-    let mut node_lines: HashMap<String, Vec<Option<String>>> = HashMap::new();
-    let mut node_inserts_before: HashMap<(String, usize), Vec<String>> = HashMap::new();
-    let mut node_inserts_end: HashMap<String, Vec<String>> = HashMap::new();
-
-    for exp in &old_expanded {
-        node_lines.entry(exp.gnx.clone()).or_insert_with(|| {
-            let body = outline
-                .nodes
-                .get(&exp.gnx)
-                .map(|n| n.body.as_str())
-                .unwrap_or("");
-            let mut raw: Vec<&str> = if body.is_empty() {
-                Vec::new()
-            } else {
-                body.split('\n').collect()
-            };
-            if raw.last() == Some(&"") {
-                raw.pop();
-            }
-            raw.into_iter().map(|s| Some(s.to_string())).collect()
-        });
+    if !old.errors.is_empty() {
+        // The tree does not write all of itself (an orphan node, an undefined section), so
+        // reading the file back would lose what is not in it.
+        return Err(format!("not updated from the file: {}", old.errors.join("; ")));
     }
-
-    let old_refs: Vec<&str> = old_lines.iter().map(|s| s.as_str()).collect();
-    let new_refs: Vec<&str> = new_lines.iter().map(|s| s.as_str()).collect();
-    let diff = TextDiff::from_slices(&old_refs, &new_refs);
-
-    let mut old_idx = 0usize;
-    let mut pending_deletes: Vec<usize> = Vec::new();
-    let mut pending_inserts: Vec<String> = Vec::new();
-
-    let flush_hunk = |old_idx: usize,
-                      deletes: &mut Vec<usize>,
-                      inserts: &mut Vec<String>,
-                      old_expanded: &[ExpandedLine],
-                      node_lines: &mut HashMap<String, Vec<Option<String>>>,
-                      node_inserts_before: &mut HashMap<(String, usize), Vec<String>>,
-                      node_inserts_end: &mut HashMap<String, Vec<String>>| {
-        if deletes.is_empty() && inserts.is_empty() {
-            return;
-        }
-        if !deletes.is_empty() {
-            let anchor = &old_expanded[deletes[0]];
-            let unindented: Vec<String> = inserts
-                .iter()
-                .map(|s| s.strip_prefix(anchor.base_indent.as_str()).unwrap_or(s).to_string())
-                .collect();
-            for &d_idx in deletes.iter() {
-                let exp = &old_expanded[d_idx];
-                if let Some(buf) = node_lines.get_mut(&exp.gnx) {
-                    if exp.source_line_idx < buf.len() {
-                        buf[exp.source_line_idx] = None;
-                    }
-                }
-            }
-            if !unindented.is_empty() {
-                node_inserts_before
-                    .entry((anchor.gnx.clone(), anchor.source_line_idx))
-                    .or_default()
-                    .extend(unindented);
-            }
-        } else if let Some(anchor) = old_expanded.get(old_idx) {
-            let unindented: Vec<String> = inserts
-                .iter()
-                .map(|s| s.strip_prefix(anchor.base_indent.as_str()).unwrap_or(s).to_string())
-                .collect();
-            node_inserts_before
-                .entry((anchor.gnx.clone(), anchor.source_line_idx))
-                .or_default()
-                .extend(unindented);
-        } else if let Some(last) = old_expanded.last() {
-            let unindented: Vec<String> = inserts
-                .iter()
-                .map(|s| s.strip_prefix(last.base_indent.as_str()).unwrap_or(s).to_string())
-                .collect();
-            node_inserts_end
-                .entry(last.gnx.clone())
-                .or_default()
-                .extend(unindented);
-        }
-        deletes.clear();
-        inserts.clear();
-    };
-
-    for change in diff.iter_all_changes() {
-        match change.tag() {
-            ChangeTag::Equal => {
-                flush_hunk(
-                    old_idx,
-                    &mut pending_deletes,
-                    &mut pending_inserts,
-                    &old_expanded,
-                    &mut node_lines,
-                    &mut node_inserts_before,
-                    &mut node_inserts_end,
-                );
-                old_idx += 1;
-            }
-            ChangeTag::Delete => {
-                pending_deletes.push(old_idx);
-                old_idx += 1;
-            }
-            ChangeTag::Insert => {
-                pending_inserts.push((*change.value()).to_string());
-            }
-        }
-    }
-    flush_hunk(
-        old_idx,
-        &mut pending_deletes,
-        &mut pending_inserts,
-        &old_expanded,
-        &mut node_lines,
-        &mut node_inserts_before,
-        &mut node_inserts_end,
-    );
-
-    let mut updated_nodes = 0usize;
-    for (gnx, slots) in node_lines {
-        let mut rebuilt = Vec::new();
-        for (i, slot) in slots.into_iter().enumerate() {
-            if let Some(ins) = node_inserts_before.remove(&(gnx.clone(), i)) {
-                rebuilt.extend(ins);
-            }
-            if let Some(line) = slot {
-                rebuilt.push(line);
-            }
-        }
-        if let Some(end_ins) = node_inserts_end.remove(&gnx) {
-            rebuilt.extend(end_ins);
-        }
-        let mut new_body = rebuilt.join("\n");
-        if !new_body.is_empty() {
-            new_body.push('\n');
-        }
-        if let Some(node) = outline.nodes.get_mut(&gnx) {
-            if node.body != new_body {
-                node.body = new_body;
-                updated_nodes += 1;
-            }
-        }
-    }
-    Ok(updated_nodes)
+    let private = sentinels::propagate(&old, &disk, ctx);
+    let parsed = sentinels::parse(&private, root_gnx)?;
+    let (_, updated) = sentinels::apply(outline, root_gnx, parsed);
+    Ok(updated)
 }
 
 /// Returns true if the node at `pos` or any of its descendants is marked `dirty`.
@@ -1186,8 +217,19 @@ pub fn is_subtree_dirty(outline: &Outline, pos: &[usize]) -> bool {
     false
 }
 
-/// Writes an `@edit`, `@file`, or `@clean` node at `pos` to disk (respecting `@path` & `@ignore`).
-pub fn write_external_node(outline: &Outline, pos: &[usize]) -> Result<PathBuf, String> {
+/// What a file node would write: where, what, and what stands in the way.
+#[derive(Debug, Clone)]
+pub struct ExternalText {
+    pub kind: &'static str,
+    pub path: PathBuf,
+    pub content: String,
+    /// Problems for which the file must not be written (as in Leo): orphan nodes, undefined
+    /// sections and the like. The outline itself still holds everything.
+    pub errors: Vec<String>,
+}
+
+/// Composes the file of the node at `pos` without touching the disk.
+pub fn compose_external(outline: &Outline, pos: &[usize], settings: Option<&OutlineSettings>) -> Result<ExternalText, String> {
     if is_ignored(outline, pos) {
         return Err("Node is under @ignore".to_string());
     }
@@ -1195,33 +237,71 @@ pub fn write_external_node(outline: &Outline, pos: &[usize]) -> Result<PathBuf, 
     let node = outline.nodes.get(gnx).ok_or("Missing node")?;
     let (kind, rel_path) = node
         .at_file_directive()
-        .ok_or("Selected node is not an @edit, @file, or @clean node")?;
-    let target = resolve_external_path_for_pos(outline, pos, rel_path);
-    let lang = outline.detect_language(pos);
-
-    let content = match kind {
-        "@edit" => node.body.clone(),
-        "@file" => compose_at_file_text(outline, gnx, &lang),
-        "@clean" => compose_clean_text(outline, gnx),
-        "@auto-md" | "@auto-markdown" => crate::importer::compose_auto_markdown(outline, gnx),
-        "@auto" => {
-            if rel_path.ends_with(".md") || rel_path.ends_with(".markdown") {
-                crate::importer::compose_auto_markdown(outline, gnx)
+        .ok_or("Selected node does not own an external file")?;
+    let path = resolve_external_path_for_pos(outline, pos, rel_path);
+    let is_markdown = matches!(kind, "@auto-md" | "@auto-markdown")
+        || (kind == "@auto" && (rel_path.ends_with(".md") || rel_path.ends_with(".markdown")));
+    let (content, errors) = match kind {
+        "@edit" => {
+            // As in Leo: the directives of an @edit node (the @language line put there when the
+            // file was read, say) are not part of the file.
+            let text: String = node
+                .body
+                .split_inclusive('\n')
+                .filter(|l| !sentinels::is_directive_line(l))
+                .collect();
+            let errors = if node.children.is_empty() {
+                Vec::new()
             } else {
-                compose_clean_text(outline, gnx)
-            }
+                vec!["@edit nodes must not have children (use @clean or @file)".to_string()]
+            };
+            (text, errors)
+        }
+        _ if is_markdown => (crate::importer::compose_auto_markdown(outline, gnx), Vec::new()),
+        "@file" | "@thin" => {
+            let c = sentinels::compose(outline, gnx, &context_for(outline, pos, settings), true);
+            (c.private_text(), c.errors)
+        }
+        "@clean" | "@nosent" => {
+            let c = sentinels::compose(outline, gnx, &context_for(outline, pos, settings), true);
+            (c.public_text(), c.errors)
+        }
+        "@auto" => {
+            let c = sentinels::compose(outline, gnx, &context_for(outline, pos, settings), false);
+            (c.public_text(), Vec::new())
         }
         _ => return Err(format!("Unsupported directive: {kind}")),
     };
+    Ok(ExternalText { kind, path, content, errors })
+}
 
-    if let Some(parent) = target.parent() {
+/// Writes already composed text. Returns false, and leaves the file alone, when the file
+/// already holds exactly this text.
+pub fn write_composed(ext: &ExternalText) -> Result<bool, String> {
+    if !ext.errors.is_empty() {
+        return Err(format!("not written: {}: {}", ext.path.display(), ext.errors.join("; ")));
+    }
+    if let Ok(existing) = std::fs::read(&ext.path) {
+        if existing == ext.content.as_bytes() {
+            return Ok(false);
+        }
+    }
+    if let Some(parent) = ext.path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
         }
     }
-    std::fs::write(&target, content)
-        .map_err(|e| format!("Failed writing {}: {e}", target.display()))?;
-    Ok(target)
+    std::fs::write(&ext.path, &ext.content)
+        .map_err(|e| format!("Failed writing {}: {e}", ext.path.display()))?;
+    Ok(true)
+}
+
+/// Writes the file of the node at `pos` (respecting `@path` and `@ignore`). The file is left
+/// alone when it already holds the same text, and not written at all when the tree has errors.
+pub fn write_external_node(outline: &Outline, pos: &[usize]) -> Result<PathBuf, String> {
+    let ext = compose_external(outline, pos, None)?;
+    write_composed(&ext)?;
+    Ok(ext.path)
 }
 
 /// Reads an `@edit`, `@file`, or `@clean` node at `pos` back from disk and syncs into the outline.
@@ -1230,6 +310,20 @@ pub fn read_external_node_ex(
     outline: &mut Outline,
     pos: &[usize],
     mark_dirty: bool,
+) -> Result<(PathBuf, usize), String> {
+    let done = read_external_node_deferred(outline, pos, mark_dirty, None);
+    tidy(outline);
+    done
+}
+
+/// As [`read_external_node_ex`], for reading many files: the nodes the files no longer have
+/// are left in place, so call `Outline::garbage_collect` and `Outline::repair_positions` when
+/// all are read. Pass the outline's settings so that they are read once.
+pub fn read_external_node_deferred(
+    outline: &mut Outline,
+    pos: &[usize],
+    mark_dirty: bool,
+    settings: Option<&OutlineSettings>,
 ) -> Result<(PathBuf, usize), String> {
     if is_ignored(outline, pos) {
         return Err("Node is under @ignore".to_string());
@@ -1243,35 +337,47 @@ pub fn read_external_node_ex(
         (k.to_string(), p.to_string())
     };
     let target = resolve_external_path_for_pos(outline, pos, &rel_path);
+    if kind == "@nosent" {
+        return Ok((target, 0)); // Written, never read.
+    }
     let content = std::fs::read_to_string(&target)
         .map_err(|e| format!("Failed reading {}: {e}", target.display()))?;
 
     let updated = match kind.as_str() {
         "@edit" => {
-            if let Some(node) = outline.nodes.get_mut(&gnx) {
-                if node.body != content {
-                    node.body = content;
+            // As in Leo: the body is the file, under a line saying how to colour it.
+            let ext = target.extension().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
+            let head = match ext.as_str() {
+                "html" | "htm" => "@language html\n".to_string(),
+                "txt" | "text" => "@nocolor\n".to_string(),
+                _ => match crate::langs::language_for_extension(&ext) {
+                    Some(lang) if lang != "unknown_language" => format!("@language {lang}\n"),
+                    _ => "@nocolor\n".to_string(),
+                },
+            };
+            let new_body = format!("{head}{}", content.replace('\r', ""));
+            match outline.nodes.get_mut(&gnx) {
+                Some(node) if node.body != new_body => {
+                    node.body = new_body;
                     if mark_dirty {
                         node.dirty = true;
                         outline.changed = true;
                     }
                     1
-                } else {
-                    0
                 }
-            } else {
-                0
+                _ => 0,
             }
         }
-        "@file" => {
-            let n = sync_at_file_from_text(outline, &gnx, &content)?;
+        "@file" | "@thin" => {
+            let n = sync_file_raw(outline, &gnx, &content)?;
             if mark_dirty && n > 0 {
                 outline.changed = true;
             }
             n
         }
         "@clean" => {
-            let n = sync_at_clean_from_text(outline, &gnx, &content)?;
+            let ctx = context_for(outline, pos, settings);
+            let n = sync_clean_raw(outline, &gnx, &content, &ctx)?;
             if mark_dirty && n > 0 {
                 if let Some(node) = outline.nodes.get_mut(&gnx) {
                     node.dirty = true;
@@ -1339,6 +445,20 @@ pub fn external_file_targets(outline: &Outline) -> Vec<(PosPath, PathBuf)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_clean_node_takes_an_existing_file_as_its_body() {
+        let mut o = Outline::new_empty();
+        o.set_headline(&[0], "@clean x.py".into()).unwrap();
+        o.set_body(&[0], "@language python".into()).unwrap();
+        let root = o.gnx_at(&[0]).unwrap().to_string();
+        let n = sync_at_clean_from_text(&mut o, &root, "import os\nprint(os.name)").unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(o.node_at(&[0]).unwrap().body, "@language python\nimport os\nprint(os.name)\n");
+        // And it writes the file back as it was.
+        assert_eq!(compose_clean_text(&o, &root), "import os\nprint(os.name)\n");
+        assert_eq!(sync_at_clean_from_text(&mut o, &root, "import os\nprint(os.name)\n").unwrap(), 0);
+    }
 
     #[test]
     fn expands_sections_and_others_cleanly() {
@@ -1422,6 +542,9 @@ mod tests {
 
         let updated = sync_at_file_from_text(&mut thin, &thin_root, &sentineled).unwrap();
         assert!(updated >= 3);
+        // As in Leo, the file node takes the gnx its file gives it.
+        let thin_root = thin.gnx_at(&[0]).unwrap().to_string();
+        assert_eq!(thin_root, orig_file_gnx);
         let root_node = thin.nodes.get(&thin_root).unwrap();
         assert_eq!(root_node.children.len(), 2);
         let child0 = thin.nodes.get(&root_node.children[0]).unwrap();

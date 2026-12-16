@@ -48,7 +48,7 @@ pub fn parse_leojs(json_str: &str) -> Result<Outline, String> {
     }
 
     let mut outline = Outline::new_empty();
-    outline.nodes = nodes;
+    outline.nodes = nodes.into_iter().collect();
     outline.root_children = root_children;
     outline.expanded_gnxs.clear();
     outline.selected = vec![0];

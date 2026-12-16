@@ -1,10 +1,13 @@
 import { computed, mount } from "nsh";
 import { Window } from "nsh/desktop";
 import { installAppMenu } from "./src/appMenu";
+import { installSettings } from "./src/settings";
 import { displayName, store } from "./src/store";
 import { Workbench } from "./src/views/Workbench";
 
 export function App() {
+  installSettings();
+  store.followSettings();
   installAppMenu();
   const title = computed(() => {
     const path = store.fileName();

@@ -4,8 +4,11 @@ pub mod atfile;
 pub mod dialogs;
 pub mod find;
 pub mod importer;
+pub mod langs;
 pub mod leojs;
 pub mod model;
+pub mod script;
+pub mod sentinels;
 pub mod undo;
 pub mod workspace;
 pub mod xml;
@@ -66,6 +69,26 @@ impl LeoEngine {
     /// Creates a new untitled outline tab and makes it active.
     pub fn new_outline(&mut self) -> u32 {
         self.ws.new_outline()
+    }
+
+    /// Takes the user's settings, a JSON object of names to values (text, numbers or booleans),
+    /// in place of those it had: the core uses `tab_width`, `body_pane_wraps`, `target_language`,
+    /// `leo_id` and `python_path`, and scripts read any of them (`c.config`).
+    pub fn set_user_settings_json(&mut self, json: String) {
+        let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&json) else {
+            return;
+        };
+        let mut settings = std::collections::BTreeMap::new();
+        for (name, value) in map {
+            let text = match value {
+                serde_json::Value::String(s) => s,
+                serde_json::Value::Bool(b) => b.to_string(),
+                serde_json::Value::Number(n) => n.to_string(),
+                _ => continue,
+            };
+            settings.insert(name, text);
+        }
+        self.ws.set_user_settings(&settings);
     }
 
     /// Opens a `.leo` XML string into a new tab; returns empty string on success or error message.
@@ -137,15 +160,8 @@ impl LeoEngine {
             return;
         };
         if let Ok(ids) = serde_json::from_str::<Vec<String>>(&ids_json) {
-            let mut next = HashSet::new();
-            for id in ids {
-                if let Some(path) = decode_pos(&id) {
-                    if let Some(gnx) = doc.outline.gnx_at(&path) {
-                        next.insert(gnx.to_string());
-                    }
-                }
-            }
-            doc.outline.expanded_gnxs = next;
+            let open: HashSet<String> = ids.into_iter().collect();
+            doc.outline.set_expanded_rows(&open);
         }
     }
 
@@ -265,6 +281,19 @@ impl LeoEngine {
     /// Returns the detected language for `gnx` (or selected node if empty).
     pub fn script_language(&self, gnx: String) -> String {
         self.ws.language_for_gnx(&gnx)
+    }
+
+    /// Runs a node's script (JavaScript or TypeScript) in the built-in engine; what it prints
+    /// and any error go to the log. Empty `gnx` runs the selected node. Returns the error, or
+    /// an empty string.
+    pub fn run_script(&mut self, gnx: String) -> String {
+        match self.ws.run_script(&gnx) {
+            Ok(()) => String::new(),
+            Err(e) => {
+                self.ws.log_err(&e);
+                e
+            }
+        }
     }
 
     /// Runs a node's composed script via local `python3` with Leo's `(g, c, p)` shim. Returns empty string on success or error.

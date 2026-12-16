@@ -1,10 +1,27 @@
 //! Leo's fundamental DAG data model: VNode, Position (path), Clones, Hoist, and Outline operations.
 
-use chrono::Utc;
+use chrono::Local;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub const HIDDEN_ROOT_GNX: &str = "hidden-root-vnode-gnx";
+
+/// The nodes of an outline, by gnx. A copy of the map shares its nodes with the original until
+/// one of them is changed, which is what lets every undo step keep a whole outline: a step
+/// costs the nodes that changed, not the outline.
+pub type NodeMap = imbl::HashMap<String, VNode>;
+
+/// Changes the nodes that `wanted` picks. The others are not touched, so they stay shared with
+/// the undo steps.
+pub fn update_nodes(nodes: &mut NodeMap, wanted: impl Fn(&VNode) -> bool, mut change: impl FnMut(&mut VNode)) -> usize {
+    let keys: Vec<String> = nodes.iter().filter(|(_, n)| wanted(n)).map(|(k, _)| k.clone()).collect();
+    for k in &keys {
+        if let Some(n) = nodes.get_mut(k) {
+            change(n);
+        }
+    }
+    keys.len()
+}
 
 /// A unique path from the hidden root to a specific occurrence of a VNode in the outline.
 /// Each element is a 0-based child index in its parent's `children` list.
@@ -38,9 +55,12 @@ pub struct VNode {
     pub children: Vec<String>,
     pub marked: bool,
     pub dirty: bool,
-    /// Unknown XML attributes preserved for lossless .leo round-trips.
+    /// Unknown attributes of the node's `<v>` element, preserved for lossless .leo round-trips.
     #[serde(default)]
     pub ua: BTreeMap<String, String>,
+    /// Attributes of the node's `<t>` element: Leo keeps a node's uAs (`v.u`) there.
+    #[serde(default)]
+    pub tua: BTreeMap<String, String>,
 }
 
 impl VNode {
@@ -53,13 +73,14 @@ impl VNode {
             marked: false,
             dirty: false,
             ua: BTreeMap::new(),
+            tua: BTreeMap::new(),
         }
     }
 
     /// Returns the `@file`/`@clean`/`@edit`/`@auto`/`@auto-md` directive kind and relative path if present.
     pub fn at_file_directive(&self) -> Option<(&'static str, &str)> {
         let h = self.headline.trim();
-        for prefix in ["@clean ", "@file ", "@edit ", "@auto-markdown ", "@auto-md ", "@auto "] {
+        for prefix in ["@clean ", "@file ", "@thin ", "@nosent ", "@edit ", "@auto-markdown ", "@auto-md ", "@auto "] {
             if let Some(rest) = h.strip_prefix(prefix) {
                 let path = rest.trim();
                 if !path.is_empty() {
@@ -71,12 +92,111 @@ impl VNode {
     }
 }
 
-/// Basic outline-local settings parsed from descendants of `@settings` nodes.
+/// One `@<kind> name = value` node under `@settings`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingValue {
+    /// `bool`, `int`, `float`, `string`, `color`, ... as the headline wrote it (without `@`).
+    pub kind: String,
+    /// The name as written.
+    pub name: String,
+    pub value: String,
+}
+
+/// Leo's way of comparing setting names: case, `-`, `_` and blanks do not count
+/// (`tab_width`, `tab-width` and `TabWidth` are one setting).
+pub fn canonical_setting_name(name: &str) -> String {
+    name.chars().filter(|c| !matches!(c, '-' | '_') && !c.is_whitespace()).flat_map(|c| c.to_lowercase()).collect()
+}
+
+/// Settings in effect for an outline: those of its `@settings` trees, over the user's own
+/// (which the app hands to the core) for the ones the core itself uses.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OutlineSettings {
     pub target_language: Option<String>,
     pub body_pane_wraps: Option<bool>,
     pub tab_width: Option<i32>,
+    /// Every setting the outline's `@settings` trees define, by canonical name.
+    pub values: BTreeMap<String, SettingValue>,
+}
+
+impl OutlineSettings {
+    /// Takes one setting, if it is one the core uses and its value reads.
+    pub fn take(&mut self, name: &str, value: &str) {
+        let val = value.trim();
+        match canonical_setting_name(name).as_str() {
+            "targetlanguage" => {
+                if !val.is_empty() {
+                    self.target_language = Some(normalize_editor_language(&val.to_lowercase()));
+                }
+            }
+            "bodypanewraps" => match val.to_lowercase().as_str() {
+                "true" | "1" | "yes" | "on" => self.body_pane_wraps = Some(true),
+                "false" | "0" | "no" | "off" => self.body_pane_wraps = Some(false),
+                _ => {}
+            },
+            "tabwidth" => {
+                if let Ok(n) = val.parse::<i32>() {
+                    if n != 0 {
+                        self.tab_width = Some(n.clamp(-16, 16));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Reads a setting's headline: `@bool name = value`, `@int name = 3`, `@string name = text`,
+/// `@color name = #rrggbb`, also Leo's `@strings[a,b] name = a` and `@ints[1,2] name = 1`.
+/// Gives the kind (without `@` and choices), the name and the value.
+pub fn parse_setting_headline(headline: &str) -> Option<(String, String, String)> {
+    let h = headline.trim();
+    let rest = h.strip_prefix('@')?;
+    let (lhs, value) = rest.split_once('=')?;
+    let lhs = lhs.trim();
+    let (kind_part, name) = match lhs.find(']') {
+        // @strings[a, b] name
+        Some(close) if lhs[..close].contains('[') => (&lhs[..=close], lhs[close + 1..].trim()),
+        _ => lhs.split_once(char::is_whitespace).map(|(k, n)| (k, n.trim()))?,
+    };
+    let mut kind = kind_part.split('[').next().unwrap_or("").to_lowercase();
+    if kind == "strings" {
+        kind = "string".into();
+    } else if kind == "ints" {
+        kind = "int".into();
+    }
+    if !matches!(kind.as_str(), "bool" | "int" | "float" | "string" | "color" | "ratio" | "path" | "font") || name.is_empty() {
+        return None;
+    }
+    Some((kind, name.to_string(), value.trim().to_string()))
+}
+
+/// The id Leo itself would put in new gnxs on this machine: the contents of `~/.leo/.leoID.txt`
+/// if Leo has been set up here, otherwise the login name. Leo allows no blanks, dots, commas or
+/// quotes in it and wants at least three characters.
+pub fn default_user_id() -> String {
+    let clean = |raw: &str| -> String {
+        raw.trim().chars().filter(|c| !c.is_whitespace() && !matches!(c, '.' | ',' | '"' | '\'')).collect()
+    };
+    let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_default();
+    if !home.is_empty() {
+        let id_file = std::path::Path::new(&home).join(".leo").join(".leoID.txt");
+        if let Ok(text) = std::fs::read_to_string(id_file) {
+            let id = clean(&text);
+            if id.chars().count() >= 3 {
+                return id;
+            }
+        }
+    }
+    for var in ["LEOID", "USER", "USERNAME", "LOGNAME"] {
+        if let Ok(name) = std::env::var(var) {
+            let id = clean(&name);
+            if id.chars().count() >= 3 {
+                return id;
+            }
+        }
+    }
+    "leo".to_string()
 }
 
 /// Generates Leo-compatible global node indices: `<user>.<YYYYMMDDHHMMSS>.<seq>`.
@@ -96,8 +216,8 @@ impl GnxGenerator {
         }
     }
 
-    pub fn next(&mut self, existing: &HashMap<String, VNode>) -> String {
-        let now = Utc::now().format("%Y%m%d%H%M%S").to_string();
+    pub fn next(&mut self, existing: &NodeMap) -> String {
+        let now = Local::now().format("%Y%m%d%H%M%S").to_string();
         if now != self.last_timestamp {
             self.last_timestamp = now;
             self.last_index = 1;
@@ -169,7 +289,7 @@ pub struct SubtreeClip {
 /// Snapshot of outline state stored in the undo/redo stack.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutlineSnapshot {
-    pub nodes: HashMap<String, VNode>,
+    pub nodes: NodeMap,
     pub root_children: Vec<String>,
     pub selected: PosPath,
     pub expanded_gnxs: HashSet<String>,
@@ -179,7 +299,7 @@ pub struct OutlineSnapshot {
 /// The complete Leo outline document state.
 #[derive(Debug, Clone)]
 pub struct Outline {
-    pub nodes: HashMap<String, VNode>,
+    pub nodes: NodeMap,
     pub root_children: Vec<String>,
     pub selected: PosPath,
     pub expanded_gnxs: HashSet<String>,
@@ -188,6 +308,8 @@ pub struct Outline {
     pub file_path: Option<String>,
     pub changed: bool,
     pub logs: Vec<String>,
+    /// The user's own settings, used where the outline's `@settings` say nothing.
+    pub defaults: OutlineSettings,
 }
 
 impl Default for Outline {
@@ -199,8 +321,8 @@ impl Default for Outline {
 impl Outline {
     /// Creates an empty outline with a single root node (enforcing Leo's non-empty invariant).
     pub fn new_empty() -> Self {
-        let mut gnx_gen = GnxGenerator::new("leo");
-        let mut nodes = HashMap::new();
+        let mut gnx_gen = GnxGenerator::new(default_user_id());
+        let mut nodes = NodeMap::new();
         let gnx = gnx_gen.next(&nodes);
         nodes.insert(gnx.clone(), VNode::new(gnx.clone(), "New Outline", ""));
         Self {
@@ -213,6 +335,7 @@ impl Outline {
             file_path: None,
             changed: false,
             logs: vec!["Created new outline.".to_string()],
+            defaults: OutlineSettings::default(),
         }
     }
 
@@ -363,8 +486,64 @@ impl Outline {
         counts
     }
 
+    /// As [`Outline::ref_counts`], without copying the gnxs.
+    pub fn ref_counts_ref(&self) -> HashMap<&str, usize> {
+        let mut counts: HashMap<&str, usize> = HashMap::with_capacity(self.nodes.len());
+        for gnx in &self.root_children {
+            *counts.entry(gnx.as_str()).or_insert(0) += 1;
+        }
+        for node in self.nodes.values() {
+            for child in &node.children {
+                *counts.entry(child.as_str()).or_insert(0) += 1;
+            }
+        }
+        counts
+    }
+
     pub fn is_clone(&self, gnx: &str) -> bool {
-        self.ref_counts().get(gnx).copied().unwrap_or(0) > 1
+        let mut count = self.root_children.iter().filter(|g| g.as_str() == gnx).count();
+        for node in self.nodes.values() {
+            count += node.children.iter().filter(|g| g.as_str() == gnx).count();
+            if count > 1 {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Visits every node once, in outline order, at the first place it appears (a clone's
+    /// other places are skipped). `visit` returns false to stop.
+    pub fn walk_unique<'a>(&'a self, mut visit: impl FnMut(&[usize], &'a str, &'a VNode) -> bool) {
+        fn go<'a>(
+            o: &'a Outline,
+            gnx: &'a str,
+            path: &mut PosPath,
+            seen: &mut HashSet<&'a str>,
+            visit: &mut dyn FnMut(&[usize], &'a str, &'a VNode) -> bool,
+        ) -> bool {
+            if !seen.insert(gnx) {
+                return true;
+            }
+            let Some(node) = o.nodes.get(gnx) else { return true };
+            if !visit(path, gnx, node) {
+                return false;
+            }
+            for (i, ch) in node.children.iter().enumerate() {
+                path.push(i);
+                let on = go(o, ch, path, seen, visit);
+                path.pop();
+                if !on {
+                    return false;
+                }
+            }
+            true
+        }
+        let mut seen: HashSet<&str> = HashSet::new();
+        for (i, gnx) in self.root_children.iter().enumerate() {
+            if !go(self, gnx, &mut vec![i], &mut seen, &mut visit) {
+                return;
+            }
+        }
     }
 
     /// Returns true if `ancestor_gnx` equals `target_gnx` or is an ancestor of `target_gnx`
@@ -420,6 +599,46 @@ impl Outline {
         }
         self.nodes.retain(|gnx, _| reachable.contains(gnx));
         self.expanded_gnxs.retain(|gnx| reachable.contains(gnx));
+    }
+
+    /// Gives the node `old` the gnx `new` everywhere in the outline. Refused when `new` is taken.
+    pub fn rename_gnx(&mut self, old: &str, new: &str) -> bool {
+        if old == new || new.is_empty() || self.nodes.contains_key(new) {
+            return false;
+        }
+        let Some(mut node) = self.nodes.remove(old) else {
+            return false;
+        };
+        node.gnx = new.to_string();
+        self.nodes.insert(new.to_string(), node);
+        for g in self.root_children.iter_mut() {
+            if g == old {
+                *g = new.to_string();
+            }
+        }
+        update_nodes(
+            &mut self.nodes,
+            |n| n.children.iter().any(|g| g == old),
+            |n| {
+                for g in n.children.iter_mut() {
+                    if g == old {
+                        *g = new.to_string();
+                    }
+                }
+            },
+        );
+        if self.expanded_gnxs.remove(old) {
+            self.expanded_gnxs.insert(new.to_string());
+        }
+        true
+    }
+
+    /// After the tree changed under them: keeps the selection and the hoists on existing nodes.
+    pub fn repair_positions(&mut self) {
+        while self.selected.len() > 1 && self.gnx_at(&self.selected).is_none() {
+            self.selected.pop();
+        }
+        self.ensure_non_empty();
     }
 
     fn children_list_mut(&mut self, parent_path: &[usize]) -> Option<&mut Vec<String>> {
@@ -561,40 +780,100 @@ impl Outline {
         Ok(self.selected.clone())
     }
 
-    pub fn move_up(&mut self, pos: &[usize]) -> Result<PosPath, String> {
-        if self.gnx_at(pos).is_none() {
-            return Err("Invalid position".to_string());
+    /// Takes the node at `pos` out of its parent and puts it at `index` among the children of
+    /// `new_parent` (an empty path: the top level). Returns where it now is.
+    fn relocate(&mut self, pos: &[usize], new_parent: &[usize], index: usize) -> Result<PosPath, String> {
+        let gnx = self.gnx_at(pos).ok_or("Invalid position")?.to_string();
+        let old_parent = pos[..pos.len() - 1].to_vec();
+        let old_idx = pos[pos.len() - 1];
+        if new_parent.starts_with(pos) {
+            return Err("Cannot move a node into itself".to_string());
         }
-        let idx = pos[pos.len() - 1];
-        if idx == 0 {
-            return Err("Already at top of siblings".to_string());
+        let same_parent = old_parent == new_parent;
+        if !same_parent && self.would_create_cycle(new_parent, &gnx) {
+            return Err("Cannot move: would create cycle".to_string());
         }
-        let parent_path = &pos[..pos.len() - 1];
-        let list = self.children_list_mut(parent_path).ok_or("Invalid parent")?;
-        list.swap(idx - 1, idx);
-        let mut next = parent_path.to_vec();
-        next.push(idx - 1);
+        self.children_list_mut(&old_parent).ok_or("Invalid parent")?.remove(old_idx);
+        // Taking the node out shifts what came after it in the same list.
+        let mut parent = new_parent.to_vec();
+        let mut index = index;
+        if same_parent {
+            if index > old_idx {
+                index -= 1;
+            }
+        } else if parent.len() > old_parent.len()
+            && parent.starts_with(&old_parent)
+            && parent[old_parent.len()] > old_idx
+        {
+            parent[old_parent.len()] -= 1;
+        }
+        let list = self.children_list_mut(&parent).ok_or("Invalid new parent")?;
+        let index = index.min(list.len());
+        list.insert(index, gnx);
+        let mut next = parent;
+        next.push(index);
         self.selected = next.clone();
         self.changed = true;
         Ok(next)
     }
 
+    fn is_open_parent(&self, pos: &[usize]) -> bool {
+        match self.gnx_at(pos) {
+            Some(g) => self.expanded_gnxs.contains(g) && self.nodes.get(g).map(|n| !n.children.is_empty()).unwrap_or(false),
+            None => false,
+        }
+    }
+
+    /// Leo's `move-outline-up`: the node goes one line up in the outline as shown, changing
+    /// level when the line above belongs to another parent.
+    pub fn move_up(&mut self, pos: &[usize]) -> Result<PosPath, String> {
+        if self.gnx_at(pos).is_none() {
+            return Err("Invalid position".to_string());
+        }
+        self.reveal_position(pos); // The move is by lines shown, so the node's line must show.
+        let vis: Vec<PosPath> = self.visible_positions().into_iter().map(|(p, _)| p).collect();
+        let i = vis.iter().position(|p| p.as_slice() == pos).ok_or("Node is not visible")?;
+        let hoisted = !self.hoist_stack.is_empty();
+        if i == 0 || (hoisted && i == 1) {
+            return Err("Already at the top".to_string());
+        }
+        if i == 1 {
+            return self.relocate(pos, &[], 0); // Above the first node: it becomes the first node.
+        }
+        let back2 = vis[i - 2].clone();
+        if self.is_open_parent(&back2) {
+            self.relocate(pos, &back2, 0)
+        } else {
+            let idx = back2[back2.len() - 1];
+            let parent = back2[..back2.len() - 1].to_vec();
+            self.relocate(pos, &parent, idx + 1)
+        }
+    }
+
+    /// Leo's `move-outline-down`: the node goes below the next line that is not its own,
+    /// becoming the first child of that node when it is open.
     pub fn move_down(&mut self, pos: &[usize]) -> Result<PosPath, String> {
         if self.gnx_at(pos).is_none() {
             return Err("Invalid position".to_string());
         }
-        let idx = pos[pos.len() - 1];
-        let parent_path = &pos[..pos.len() - 1];
-        let list = self.children_list_mut(parent_path).ok_or("Invalid parent")?;
-        if idx + 1 >= list.len() {
-            return Err("Already at bottom of siblings".to_string());
+        self.reveal_position(pos); // The move is by lines shown, so the node's line must show.
+        let vis: Vec<PosPath> = self.visible_positions().into_iter().map(|(p, _)| p).collect();
+        let i = vis.iter().position(|p| p.as_slice() == pos).ok_or("Node is not visible")?;
+        let Some(next) = vis[i + 1..].iter().find(|p| !p.starts_with(pos)).cloned() else {
+            return Err("Already at the bottom".to_string());
+        };
+        if let Some(hoist) = self.hoist_stack.last() {
+            if !next.starts_with(hoist) || next.len() == hoist.len() {
+                return Err("Already at the bottom".to_string());
+            }
         }
-        list.swap(idx, idx + 1);
-        let mut next = parent_path.to_vec();
-        next.push(idx + 1);
-        self.selected = next.clone();
-        self.changed = true;
-        Ok(next)
+        if self.is_open_parent(&next) {
+            self.relocate(pos, &next, 0)
+        } else {
+            let idx = next[next.len() - 1];
+            let parent = next[..next.len() - 1].to_vec();
+            self.relocate(pos, &parent, idx + 1)
+        }
     }
 
     /// Moves `pos` out one level to become the next sibling of its parent.
@@ -796,49 +1075,64 @@ impl Outline {
         }
     }
 
-    /// Parses basic Leo settings under any `@settings` node in the outline.
+    /// The settings in effect: the outline's own (`@settings` trees), then the user's.
     pub fn parse_settings(&self) -> OutlineSettings {
+        let mut settings = self.own_settings();
+        if settings.target_language.is_none() {
+            settings.target_language = self.defaults.target_language.clone();
+        }
+        if settings.body_pane_wraps.is_none() {
+            settings.body_pane_wraps = self.defaults.body_pane_wraps;
+        }
+        if settings.tab_width.is_none() {
+            settings.tab_width = self.defaults.tab_width;
+        }
+        settings
+    }
+
+    /// The settings the outline itself defines: every `@<kind> name = value` node under an
+    /// `@settings` node. Where a name is defined twice, the first in outline order counts.
+    pub fn own_settings(&self) -> OutlineSettings {
         let mut settings = OutlineSettings::default();
-        let mut in_settings_gnxs = Vec::new();
-        for (_, gnx) in self.all_positions() {
-            if let Some(n) = self.nodes.get(&gnx) {
-                if n.headline.trim() == "@settings" {
-                    in_settings_gnxs.push(gnx);
+        // The @settings nodes of the outline, in outline order.
+        let mut roots: Vec<String> = Vec::new();
+        {
+            let mut walk: Vec<&str> = self.root_children.iter().rev().map(|g| g.as_str()).collect();
+            let mut visited: HashSet<&str> = HashSet::new();
+            while let Some(g) = walk.pop() {
+                if !visited.insert(g) {
+                    continue;
+                }
+                if let Some(n) = self.nodes.get(g) {
+                    if n.headline.trim() == "@settings" {
+                        roots.push(g.to_string());
+                    } else {
+                        walk.extend(n.children.iter().rev().map(|c| c.as_str()));
+                    }
                 }
             }
         }
-        let mut stack = in_settings_gnxs;
+        let mut stack: Vec<String> = roots.into_iter().rev().collect();
         let mut seen = HashSet::new();
         while let Some(g) = stack.pop() {
             if !seen.insert(g.clone()) {
                 continue;
             }
-            if let Some(node) = self.nodes.get(&g) {
-                let h = node.headline.trim();
-                if let Some((lhs, rhs)) = h.split_once('=') {
-                    let key = lhs.trim().to_lowercase();
-                    let val = rhs.trim();
-                    if key == "@string target_language" || key == "@string target-language" {
-                        if !val.is_empty() {
-                            settings.target_language = Some(normalize_editor_language(&val.to_lowercase()));
-                        }
-                    } else if key == "@bool body_pane_wraps" || key == "@bool body-pane-wraps" {
-                        match val.to_lowercase().as_str() {
-                            "true" | "1" => settings.body_pane_wraps = Some(true),
-                            "false" | "0" => settings.body_pane_wraps = Some(false),
-                            _ => {}
-                        }
-                    } else if key == "@int tab_width" || key == "@int tab-width" {
-                        if let Ok(n) = val.parse::<i32>() {
-                            if n != 0 {
-                                settings.tab_width = Some(n.clamp(-16, 16));
-                            }
-                        }
-                    }
+            let Some(node) = self.nodes.get(&g) else { continue };
+            let h = node.headline.trim();
+            // Leo leaves out what is under @ignore.
+            if h == "@ignore" || h.starts_with("@ignore ") {
+                continue;
+            }
+            if let Some((kind, name, value)) = parse_setting_headline(h) {
+                let key = canonical_setting_name(&name);
+                if !key.is_empty() && !settings.values.contains_key(&key) {
+                    settings.take(&name, &value);
+                    settings.values.insert(key, SettingValue { kind, name, value });
                 }
-                for ch in &node.children {
-                    stack.push(ch.clone());
-                }
+            }
+            for ch in node.children.iter().rev() {
+                stack.push(ch.clone());
             }
         }
         settings
@@ -909,35 +1203,27 @@ impl Outline {
 
     /// Builds the nested tree DTO for NSH `<Tree>` (respecting active Hoist if any),
     /// plus the list of expanded position IDs.
+    /// The outline as the tree view needs it: the rows that show (every ancestor open), each
+    /// with its children, so that a closed node can be opened. What lies deeper inside closed
+    /// nodes is left out, which keeps this small however large the outline is. The nodes on
+    /// the way to the selected node are always there.
     pub fn build_tree_view(&self) -> (Vec<TreeNodeDto>, Vec<String>) {
-        let counts = self.ref_counts();
+        let counts = self.ref_counts_ref();
         let mut expanded_ids = Vec::new();
         let mut roots = Vec::new();
+        let mut ancestors: HashSet<&str> = HashSet::new();
 
         if let Some(hoist_path) = self.hoist_stack.last() {
             if let Some(gnx) = self.gnx_at(hoist_path) {
-                let mut ancestors = HashSet::new();
-                if let Some(dto) = self.build_dto(
-                    gnx,
-                    hoist_path,
-                    &counts,
-                    &mut ancestors,
-                    &mut expanded_ids,
-                ) {
+                let mut path = hoist_path.clone();
+                if let Some(dto) = self.build_dto(gnx, &mut path, &counts, &mut ancestors, &mut expanded_ids, true) {
                     roots.push(dto);
                 }
             }
         } else {
             for (i, gnx) in self.root_children.iter().enumerate() {
-                let path = vec![i];
-                let mut ancestors = HashSet::new();
-                if let Some(dto) = self.build_dto(
-                    gnx,
-                    &path,
-                    &counts,
-                    &mut ancestors,
-                    &mut expanded_ids,
-                ) {
+                let mut path = vec![i];
+                if let Some(dto) = self.build_dto(gnx, &mut path, &counts, &mut ancestors, &mut expanded_ids, true) {
                     roots.push(dto);
                 }
             }
@@ -946,28 +1232,35 @@ impl Outline {
         (roots, expanded_ids)
     }
 
-    fn build_dto(
-        &self,
-        gnx: &str,
-        path: &[usize],
-        counts: &HashMap<String, usize>,
-        ancestors: &mut HashSet<String>,
+    /// `shown`: the node's row shows, or the node is on the way to the selected node.
+    fn build_dto<'a>(
+        &'a self,
+        gnx: &'a str,
+        path: &mut PosPath,
+        counts: &HashMap<&str, usize>,
+        ancestors: &mut HashSet<&'a str>,
         expanded_ids: &mut Vec<String>,
+        shown: bool,
     ) -> Option<TreeNodeDto> {
-        if !ancestors.insert(gnx.to_string()) {
+        if !ancestors.insert(gnx) {
             return None;
         }
         let node = self.nodes.get(gnx)?;
         let id = encode_pos(path);
-        if self.expanded_gnxs.contains(gnx) && !node.children.is_empty() {
+        let open = self.expanded_gnxs.contains(gnx) && !node.children.is_empty();
+        if open && shown {
             expanded_ids.push(id.clone());
         }
-        let mut children = Vec::with_capacity(node.children.len());
-        for (i, ch_gnx) in node.children.iter().enumerate() {
-            let mut ch_path = path.to_vec();
-            ch_path.push(i);
-            if let Some(ch_dto) = self.build_dto(ch_gnx, &ch_path, counts, ancestors, expanded_ids) {
-                children.push(ch_dto);
+        let mut children = Vec::new();
+        if shown {
+            children.reserve(node.children.len());
+            for (i, ch_gnx) in node.children.iter().enumerate() {
+                path.push(i);
+                let child_shown = open || self.selected.starts_with(path);
+                if let Some(ch_dto) = self.build_dto(ch_gnx, path, counts, ancestors, expanded_ids, child_shown) {
+                    children.push(ch_dto);
+                }
+                path.pop();
             }
         }
         ancestors.remove(gnx);
@@ -983,6 +1276,18 @@ impl Outline {
             has_children: !node.children.is_empty(),
             children,
         })
+    }
+
+    /// Takes the tree view's list of open rows: the rows that show are opened or closed to
+    /// match it. Nodes inside closed nodes are not in the view, and keep their state.
+    pub fn set_expanded_rows(&mut self, open_ids: &HashSet<String>) {
+        for (path, gnx) in self.visible_positions() {
+            if open_ids.contains(&encode_pos(&path)) {
+                self.expanded_gnxs.insert(gnx);
+            } else {
+                self.expanded_gnxs.remove(&gnx);
+            }
+        }
     }
 
     /// Returns the breadcrumb path for `pos`, e.g. `/Project Demo/@clean demo_app.rs/fn greet`.
@@ -1290,13 +1595,7 @@ impl Outline {
     }
 
     pub fn mark_changed_items(&mut self) -> usize {
-        let mut count = 0;
-        for n in self.nodes.values_mut() {
-            if n.dirty && !n.marked {
-                n.marked = true;
-                count += 1;
-            }
-        }
+        let count = update_nodes(&mut self.nodes, |n| n.dirty && !n.marked, |n| n.marked = true);
         if count > 0 {
             self.changed = true;
         }
@@ -1304,13 +1603,7 @@ impl Outline {
     }
 
     pub fn unmark_all(&mut self) -> usize {
-        let mut count = 0;
-        for n in self.nodes.values_mut() {
-            if n.marked {
-                n.marked = false;
-                count += 1;
-            }
-        }
+        let count = update_nodes(&mut self.nodes, |n| n.marked, |n| n.marked = false);
         if count > 0 {
             self.changed = true;
         }
@@ -1399,28 +1692,21 @@ impl Outline {
 
     /// Scans the outline for `@button <name>` nodes and their `@rclick` submenus.
     pub fn scan_script_buttons(&self) -> Vec<ScriptButtonDto> {
-        let mut seen = HashSet::new();
         let mut out = Vec::new();
-        for (_, gnx) in self.all_positions() {
-            if !seen.insert(gnx.clone()) {
-                continue;
-            }
-            if let Some(node) = self.nodes.get(&gnx) {
-                let h = node.headline.trim();
-                if let Some(rest) = h.strip_prefix("@button ") {
-                    let name = rest.trim();
-                    if !name.is_empty() {
-                        let rclicks = self.collect_rclicks(&gnx);
-                        out.push(ScriptButtonDto {
-                            index: out.len(),
-                            name: name.to_string(),
-                            gnx: gnx.clone(),
-                            rclicks,
-                        });
-                    }
+        self.walk_unique(|_, gnx, node| {
+            if let Some(rest) = node.headline.trim().strip_prefix("@button ") {
+                let name = rest.trim();
+                if !name.is_empty() {
+                    out.push(ScriptButtonDto {
+                        index: out.len(),
+                        name: name.to_string(),
+                        gnx: gnx.to_string(),
+                        rclicks: self.collect_rclicks(gnx),
+                    });
                 }
             }
-        }
+            true
+        });
         out
     }
 
@@ -1444,51 +1730,45 @@ impl Outline {
 
     /// Scans the outline for `@command <name>` custom user command nodes.
     pub fn scan_custom_commands(&self) -> Vec<CustomCommandDto> {
-        let mut seen = HashSet::new();
         let mut out = Vec::new();
-        for (_, gnx) in self.all_positions() {
-            if !seen.insert(gnx.clone()) {
-                continue;
-            }
-            if let Some(node) = self.nodes.get(&gnx) {
-                if let Some(rest) = node.headline.trim().strip_prefix("@command ") {
-                    let name = rest.split("@key").next().unwrap_or(rest).trim();
-                    if !name.is_empty() {
-                        out.push(CustomCommandDto {
-                            name: name.to_lowercase(),
-                            gnx: gnx.clone(),
-                        });
-                    }
+        self.walk_unique(|_, gnx, node| {
+            if let Some(rest) = node.headline.trim().strip_prefix("@command ") {
+                let name = rest.split("@key").next().unwrap_or(rest).trim();
+                if !name.is_empty() {
+                    out.push(CustomCommandDto {
+                        name: name.to_lowercase(),
+                        gnx: gnx.to_string(),
+                    });
                 }
             }
-        }
+            true
+        });
         out
     }
 
     /// Scans `@chapters` nodes for `@chapter <name>` children.
     pub fn scan_chapters(&self) -> Vec<ChapterDto> {
         let mut out = Vec::new();
-        for (path, gnx) in self.all_positions() {
-            if let Some(n) = self.nodes.get(&gnx) {
-                if n.headline.trim() == "@chapters" {
-                    for (idx, ch_gnx) in n.children.iter().enumerate() {
-                        if let Some(ch) = self.nodes.get(ch_gnx) {
-                            if let Some(rest) = ch.headline.trim().strip_prefix("@chapter ") {
-                                let name = rest.trim();
-                                if !name.is_empty() {
-                                    let mut ch_path = path.clone();
-                                    ch_path.push(idx);
-                                    out.push(ChapterDto {
-                                        name: name.to_string(),
-                                        pos_id: encode_pos(&ch_path),
-                                    });
-                                }
+        self.walk_unique(|path, _, n| {
+            if n.headline.trim() == "@chapters" {
+                for (idx, ch_gnx) in n.children.iter().enumerate() {
+                    if let Some(ch) = self.nodes.get(ch_gnx) {
+                        if let Some(rest) = ch.headline.trim().strip_prefix("@chapter ") {
+                            let name = rest.trim();
+                            if !name.is_empty() {
+                                let mut ch_path = path.to_vec();
+                                ch_path.push(idx);
+                                out.push(ChapterDto {
+                                    name: name.to_string(),
+                                    pos_id: encode_pos(&ch_path),
+                                });
                             }
                         }
                     }
                 }
             }
-        }
+            true
+        });
         out
     }
 
@@ -1513,10 +1793,15 @@ impl Outline {
 
     /// Finds the first position of a given `gnx` in the outline.
     pub fn find_position_of_gnx(&self, target_gnx: &str) -> Option<PosPath> {
-        self.all_positions()
-            .into_iter()
-            .find(|(_, g)| g == target_gnx)
-            .map(|(p, _)| p)
+        let mut found = None;
+        self.walk_unique(|path, gnx, _| {
+            if gnx == target_gnx {
+                found = Some(path.to_vec());
+                return false;
+            }
+            true
+        });
+        found
     }
 }
 
@@ -1611,12 +1896,132 @@ mod tests {
     }
 
     #[test]
+    fn tree_view_sends_the_rows_that_show_and_keeps_hidden_state() {
+        // a [b [c [d]]]
+        let mut o = Outline::new_empty();
+        o.set_headline(&[0], "a".into()).unwrap();
+        let b = o.insert_child(&[0], "b").unwrap();
+        let c = o.insert_child(&b, "c").unwrap();
+        o.insert_child(&c, "d").unwrap();
+        let gnx = |o: &Outline, p: &[usize]| o.gnx_at(p).unwrap().to_string();
+        let (ga, gb, gc) = (gnx(&o, &[0]), gnx(&o, &[0, 0]), gnx(&o, &[0, 0, 0]));
+        o.selected = vec![0];
+
+        // Everything open: everything is sent.
+        let (tree, open) = o.build_tree_view();
+        assert_eq!(open, ["0", "0/0", "0/0/0"]);
+        assert_eq!(tree[0].children[0].children[0].children[0].label, "d");
+
+        // The view closes b: its list of open rows no longer has b. c, inside b, stays open.
+        o.set_expanded_rows(&["0".to_string(), "0/0/0".to_string()].into_iter().collect());
+        assert!(o.expanded_gnxs.contains(&ga) && !o.expanded_gnxs.contains(&gb) && o.expanded_gnxs.contains(&gc));
+        let (tree, open) = o.build_tree_view();
+        assert_eq!(open, ["0"]);
+        let b_row = &tree[0].children[0];
+        // b shows, closed: its child is sent so that b can be opened, but nothing deeper.
+        assert_eq!(b_row.children.len(), 1);
+        assert!(b_row.children[0].has_children && b_row.children[0].children.is_empty());
+
+        // Opening b again (the view knows only the rows it was sent) shows c open, as it was left.
+        o.set_expanded_rows(&["0".to_string(), "0/0".to_string()].into_iter().collect());
+        let (_, open) = o.build_tree_view();
+        assert_eq!(open, ["0", "0/0", "0/0/0"]);
+
+        // The selected node is always sent, even inside closed nodes.
+        o.expanded_gnxs.clear();
+        o.selected = vec![0, 0, 0, 0];
+        let (tree, open) = o.build_tree_view();
+        assert!(open.is_empty());
+        assert_eq!(tree[0].children[0].children[0].children[0].label, "d");
+    }
+
+    #[test]
+    fn move_up_and_down_cross_levels_as_in_leo() {
+        // a [a1, a2]   b   c
+        let mut o = Outline::new_empty();
+        o.set_headline(&[0], "a".into()).unwrap();
+        let b = o.insert_node(&[0], "b").unwrap();
+        o.insert_node(&b, "c").unwrap();
+        let a1 = o.insert_child(&[0], "a1").unwrap();
+        o.insert_node(&a1, "a2").unwrap();
+        let ga = o.gnx_at(&[0]).unwrap().to_string();
+        o.expanded_gnxs.insert(ga.clone());
+        let heads = |o: &Outline| -> Vec<String> {
+            o.visible_positions()
+                .into_iter()
+                .map(|(p, g)| format!("{}{}", "-".repeat(p.len() - 1), o.nodes[&g].headline))
+                .collect()
+        };
+        assert_eq!(heads(&o), ["a", "-a1", "-a2", "b", "c"]);
+        // b goes up: it becomes the last child of the open node above.
+        let p = o.move_up(&[1]).unwrap();
+        assert_eq!(heads(&o), ["a", "-a1", "-b", "-a2", "c"]);
+        let p = o.move_up(&p).unwrap();
+        assert_eq!(heads(&o), ["a", "-b", "-a1", "-a2", "c"]);
+        let p = o.move_up(&p).unwrap();
+        assert_eq!(heads(&o), ["b", "a", "-a1", "-a2", "c"]);
+        assert!(o.move_up(&p).is_err());
+        // And down again: into the open node, through it, and out below it.
+        let p = o.move_down(&p).unwrap();
+        assert_eq!(heads(&o), ["a", "-b", "-a1", "-a2", "c"]);
+        let p = o.move_down(&p).unwrap();
+        let p = o.move_down(&p).unwrap();
+        assert_eq!(heads(&o), ["a", "-a1", "-a2", "-b", "c"]);
+        let p = o.move_down(&p).unwrap();
+        assert_eq!(heads(&o), ["a", "-a1", "-a2", "c", "b"]);
+        assert!(o.move_down(&p).is_err());
+        // A closed node is stepped over, not entered.
+        o.expanded_gnxs.remove(&ga);
+        let p = o.move_up(&p).unwrap();
+        let _ = o.move_up(&p).unwrap();
+        assert_eq!(heads(&o), ["b", "a", "c"]);
+    }
+
+    #[test]
     fn language_detection_inherits_from_ancestors() {
         let o = Outline::new_starter();
         // [1, 0, 1] is "fn greet" under "@clean demo_app.rs"
         assert_eq!(o.detect_language(&[1, 0, 1]), "rust");
         // [0] is "Welcome to Leo NSH" with @language markdown
         assert_eq!(o.detect_language(&[0]), "markdown");
+    }
+
+    #[test]
+    fn keeps_every_setting_of_the_outline_and_falls_back_to_the_users() {
+        let mut o = Outline::new_empty();
+        o.set_headline(&[0], "@settings".into()).unwrap();
+        o.insert_child(&[0], "@ignore").unwrap();
+        o.insert_child(&[0, 0], "@int tab_width = 8").unwrap();
+        o.insert_child(&[0], "@strings[light, dark] Color-Scheme = dark").unwrap();
+        o.insert_child(&[0], "@color accent = #ff8800").unwrap();
+        o.insert_child(&[0], "@int editor_font_size = 15").unwrap();
+        o.insert_child(&[0], "@int editor-font-size = 99").unwrap();
+        o.insert_child(&[0], "not a setting = 1").unwrap();
+        let node = o.insert_node(&[0], "Plain Node").unwrap();
+
+        let own = o.own_settings();
+        // Names compare as Leo compares them, the first definition counts, @ignore hides its tree.
+        assert_eq!(own.values["editorfontsize"].value, "15");
+        assert_eq!(own.values["editorfontsize"].kind, "int");
+        assert_eq!(own.values["colorscheme"].value, "dark");
+        assert_eq!(own.values["colorscheme"].kind, "string");
+        assert_eq!(own.values["accent"].value, "#ff8800");
+        assert!(!own.values.contains_key("tabwidth"));
+        assert_eq!(own.values.len(), 3);
+
+        // Nothing in the outline says how wide a tab is: the user's setting does, then Leo's -4.
+        assert_eq!(o.detect_tabwidth(&node), -4);
+        o.defaults.take("tab_width", "2");
+        o.defaults.take("body-pane-wraps", "true");
+        o.defaults.take("target_language", "rust");
+        assert_eq!(o.detect_tabwidth(&node), 2);
+        assert!(o.detect_wrap(&node));
+        assert_eq!(o.detect_language(&node), "rust");
+
+        // The outline's own setting wins over the user's.
+        o.insert_child(&[0], "@int tab_width = -3").unwrap();
+        let node = o.find_position_of_gnx(&o.gnx_at(&node).map(str::to_string).unwrap_or_default()).unwrap_or(node);
+        assert_eq!(o.detect_tabwidth(&node), -3);
     }
 
     #[test]

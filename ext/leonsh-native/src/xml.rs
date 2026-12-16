@@ -1,10 +1,9 @@
 //! Lossless `.leo` XML (file_format="2", Leo v5) parser and serializer.
 
 use crate::model::{Outline, VNode};
-use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event};
-use quick_xml::{Reader, Writer};
+use quick_xml::events::{BytesStart, Event};
+use quick_xml::Reader;
 use std::collections::{HashMap, HashSet};
-use std::io::Cursor;
 
 /// Parses a `.leo` XML string into an [`Outline`].
 pub fn parse_leo_xml(xml: &str) -> Result<Outline, String> {
@@ -15,6 +14,7 @@ pub fn parse_leo_xml(xml: &str) -> Result<Outline, String> {
     let mut root_children: Vec<String> = Vec::new();
     let mut expanded_gnxs: HashSet<String> = HashSet::new();
     let mut tnodes: HashMap<String, String> = HashMap::new();
+    let mut t_attrs: HashMap<String, Vec<(String, String)>> = HashMap::new();
 
     // Stack of open `<v>` elements: (gnx, is_first_definition)
     let mut v_stack: Vec<(String, bool)> = Vec::new();
@@ -44,13 +44,7 @@ pub fn parse_leo_xml(xml: &str) -> Result<Outline, String> {
                         current_vh.clear();
                     }
                     b"t" if in_tnodes => {
-                        let mut tx = None;
-                        for attr in e.attributes().flatten() {
-                            if attr.key.as_ref() == b"tx" {
-                                tx = Some(attr.unescape_value().map_err(|err| err.to_string())?.into_owned());
-                            }
-                        }
-                        current_t_gnx = tx;
+                        current_t_gnx = read_t_attributes(&e, &mut t_attrs)?;
                         current_t_body.clear();
                     }
                     _ => {}
@@ -69,14 +63,8 @@ pub fn parse_leo_xml(xml: &str) -> Result<Outline, String> {
                         )?;
                     }
                     b"t" if in_tnodes => {
-                        for attr in e.attributes().flatten() {
-                            if attr.key.as_ref() == b"tx" {
-                                let tx = attr
-                                    .unescape_value()
-                                    .map_err(|err| err.to_string())?
-                                    .into_owned();
-                                tnodes.entry(tx).or_default();
-                            }
+                        if let Some(tx) = read_t_attributes(&e, &mut t_attrs)? {
+                            tnodes.entry(tx).or_default();
                         }
                     }
                     _ => {}
@@ -135,9 +123,14 @@ pub fn parse_leo_xml(xml: &str) -> Result<Outline, String> {
             node.body = body;
         }
     }
+    for (tx, attrs) in t_attrs {
+        if let Some(node) = nodes.get_mut(&tx) {
+            node.tua.extend(attrs);
+        }
+    }
 
     let mut outline = Outline::new_empty();
-    outline.nodes = nodes;
+    outline.nodes = nodes.into_iter().collect();
     outline.root_children = root_children;
     outline.expanded_gnxs = expanded_gnxs;
     outline.selected = vec![0];
@@ -210,168 +203,184 @@ fn handle_v_open(
     Ok((gnx, is_first))
 }
 
-/// Serializes an [`Outline`] to standard Leo v5 `.leo` XML (`file_format="2"`).
-pub fn write_leo_xml(outline: &Outline) -> Result<String, String> {
-    let mut writer = Writer::new(Cursor::new(Vec::new()));
-
-    writer
-        .write_event(Event::Decl(BytesDecl::new("1.0", Some("utf-8"), None)))
-        .map_err(|e| e.to_string())?;
-    write_newline(&mut writer)?;
-
-    let mut leo_file = BytesStart::new("leo_file");
-    leo_file.push_attribute((
-        "xmlns:leo",
-        "https://leo-editor.github.io/leo-editor/namespaces/leo-python-editor/1.1",
-    ));
-    writer.write_event(Event::Start(leo_file)).map_err(|e| e.to_string())?;
-    write_newline(&mut writer)?;
-
-    let mut header = BytesStart::new("leo_header");
-    header.push_attribute(("file_format", "2"));
-    writer.write_event(Event::Empty(header)).map_err(|e| e.to_string())?;
-    write_newline(&mut writer)?;
-
-    for empty_tag in ["globals", "preferences", "find_panel_settings"] {
-        writer
-            .write_event(Event::Empty(BytesStart::new(empty_tag)))
-            .map_err(|e| e.to_string())?;
-        write_newline(&mut writer)?;
-    }
-
-    // <vnodes>
-    writer
-        .write_event(Event::Start(BytesStart::new("vnodes")))
-        .map_err(|e| e.to_string())?;
-    write_newline(&mut writer)?;
-
-    let mut written_gnxs: HashSet<String> = HashSet::new();
-    let mut tnode_order: Vec<String> = Vec::new();
-
-    for root_gnx in &outline.root_children {
-        write_vnode(
-            &mut writer,
-            outline,
-            root_gnx,
-            &mut written_gnxs,
-            &mut tnode_order,
-        )?;
-    }
-
-    writer
-        .write_event(Event::End(BytesEnd::new("vnodes")))
-        .map_err(|e| e.to_string())?;
-    write_newline(&mut writer)?;
-
-    // <tnodes>
-    writer
-        .write_event(Event::Start(BytesStart::new("tnodes")))
-        .map_err(|e| e.to_string())?;
-    write_newline(&mut writer)?;
-
-    for gnx in &tnode_order {
-        if let Some(node) = outline.nodes.get(gnx) {
-            let mut t_elem = BytesStart::new("t");
-            t_elem.push_attribute(("tx", node.gnx.as_str()));
-            writer.write_event(Event::Start(t_elem)).map_err(|e| e.to_string())?;
-            if !node.body.is_empty() {
-                writer
-                    .write_event(Event::Text(BytesText::new(&node.body)))
-                    .map_err(|e| e.to_string())?;
-            }
-            writer
-                .write_event(Event::End(BytesEnd::new("t")))
-                .map_err(|e| e.to_string())?;
-            write_newline(&mut writer)?;
+/// Reads the attributes of a `<t>` element: its gnx, and any others (a node's uAs).
+fn read_t_attributes(
+    e: &BytesStart<'_>,
+    t_attrs: &mut HashMap<String, Vec<(String, String)>>,
+) -> Result<Option<String>, String> {
+    let mut tx = None;
+    let mut others = Vec::new();
+    for attr in e.attributes().flatten() {
+        let key = std::str::from_utf8(attr.key.as_ref()).unwrap_or("").to_string();
+        let val = attr.unescape_value().map_err(|err| err.to_string())?.into_owned();
+        if key == "tx" {
+            tx = Some(val);
+        } else {
+            others.push((key, val));
         }
     }
-
-    writer
-        .write_event(Event::End(BytesEnd::new("tnodes")))
-        .map_err(|e| e.to_string())?;
-    write_newline(&mut writer)?;
-
-    writer
-        .write_event(Event::End(BytesEnd::new("leo_file")))
-        .map_err(|e| e.to_string())?;
-    write_newline(&mut writer)?;
-
-    let bytes = writer.into_inner().into_inner();
-    String::from_utf8(bytes).map_err(|e| e.to_string())
+    if let (Some(gnx), false) = (&tx, others.is_empty()) {
+        t_attrs.entry(gnx.clone()).or_default().extend(others);
+    }
+    Ok(tx)
 }
 
-fn write_newline(writer: &mut Writer<Cursor<Vec<u8>>>) -> Result<(), String> {
-    writer
-        .write_event(Event::Text(BytesText::from_escaped("\n")))
-        .map_err(|e| e.to_string())
+/// Text as Leo writes it (`xml.sax.saxutils.escape`): `&`, `<`, `>` escaped, control characters
+/// that XML does not allow dropped.
+fn escape_text(s: &str, out: &mut String) {
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            c if (c as u32) < 32 && !matches!(c, '\t' | '\n' | '\r') => {}
+            c => out.push(c),
+        }
+    }
 }
 
-fn write_vnode(
-    writer: &mut Writer<Cursor<Vec<u8>>>,
-    outline: &Outline,
-    gnx: &str,
-    written_gnxs: &mut HashSet<String>,
-    tnode_order: &mut Vec<String>,
-) -> Result<(), String> {
-    let Some(node) = outline.nodes.get(gnx) else {
-        return Ok(());
-    };
+fn escape_attr(s: &str, out: &mut String) {
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\n' => out.push_str("&#10;"),
+            c if (c as u32) < 32 && c != '\t' => {}
+            c => out.push(c),
+        }
+    }
+}
 
-    let mut v_elem = BytesStart::new("v");
-    v_elem.push_attribute(("t", node.gnx.as_str()));
+/// The value of an `@string stylesheet = ...` setting, which Leo writes as an
+/// `<?xml-stylesheet ... ?>` line.
+fn stylesheet_setting(outline: &Outline) -> Option<String> {
+    for gnx in &outline.root_children {
+        let mut stack = vec![gnx.as_str()];
+        let mut seen = HashSet::new();
+        while let Some(g) = stack.pop() {
+            if !seen.insert(g) {
+                continue;
+            }
+            let Some(n) = outline.nodes.get(g) else { continue };
+            if let Some(rest) = n.headline.trim().strip_prefix("@string stylesheet") {
+                if let Some(value) = rest.trim_start().strip_prefix('=') {
+                    let value = value.trim();
+                    if !value.is_empty() {
+                        return Some(value.to_string());
+                    }
+                }
+            }
+            stack.extend(n.children.iter().map(|s| s.as_str()));
+        }
+    }
+    None
+}
 
-    let mut a_flags = String::new();
+/// Serializes an [`Outline`] to Leo's `.leo` XML (`file_format="2"`), every node included.
+pub fn write_leo_xml(outline: &Outline) -> Result<String, String> {
+    write_leo_xml_thin(outline, &HashSet::new())
+}
+
+/// Serializes an [`Outline`] the way Leo does, byte for byte. The nodes in `thin_roots` are
+/// file nodes whose external file holds their tree: as in Leo, only their headline is stored
+/// (unless a node below them is also cloned elsewhere, where it is stored as usual).
+pub fn write_leo_xml_thin(outline: &Outline, thin_roots: &HashSet<String>) -> Result<String, String> {
+    let mut out = String::new();
+    out.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n");
+    out.push_str("<!-- Created by Leo: https://leo-editor.github.io/leo-editor/leo_toc.html -->\n");
+    if let Some(sheet) = stylesheet_setting(outline) {
+        out.push_str(&format!("<?xml-stylesheet {sheet} ?>\n"));
+    }
+    out.push_str("<leo_file xmlns:leo=\"https://leo-editor.github.io/leo-editor/namespaces/leo-python-editor/1.1\" >\n");
+    out.push_str("<leo_header file_format=\"2\"/>\n<globals/>\n<preferences/>\n<find_panel_settings/>\n");
+
+    out.push_str("<vnodes>\n");
+    let mut written: HashSet<String> = HashSet::new();
+    let mut with_body: Vec<&str> = Vec::new();
+    for gnx in &outline.root_children {
+        write_vnode(&mut out, outline, gnx, thin_roots, &mut written, &mut with_body, 0);
+    }
+    out.push_str("</vnodes>\n");
+
+    out.push_str("<tnodes>\n");
+    with_body.sort_unstable();
+    with_body.dedup();
+    for gnx in with_body {
+        let Some(node) = outline.nodes.get(gnx) else { continue };
+        out.push_str("<t tx=\"");
+        escape_attr(gnx, &mut out);
+        out.push('"');
+        for (k, v) in &node.tua {
+            out.push(' ');
+            out.push_str(k);
+            out.push_str("=\"");
+            escape_attr(v, &mut out);
+            out.push('"');
+        }
+        out.push('>');
+        escape_text(&node.body, &mut out);
+        out.push_str("</t>\n");
+    }
+    out.push_str("</tnodes>\n</leo_file>\n");
+    Ok(out)
+}
+
+fn write_vnode<'a>(
+    out: &mut String,
+    outline: &'a Outline,
+    gnx: &'a str,
+    thin_roots: &HashSet<String>,
+    written: &mut HashSet<String>,
+    with_body: &mut Vec<&'a str>,
+    depth: usize,
+) {
+    let Some(node) = outline.nodes.get(gnx) else { return };
+    if depth > 500 {
+        return;
+    }
+    out.push_str("<v t=\"");
+    escape_attr(gnx, out);
+    out.push('"');
+    let mut flags = String::new();
     if outline.expanded_gnxs.contains(gnx) && !node.children.is_empty() {
-        a_flags.push('E');
+        flags.push('E');
     }
     if node.marked {
-        a_flags.push('M');
+        flags.push('M');
     }
-    if !a_flags.is_empty() {
-        v_elem.push_attribute(("a", a_flags.as_str()));
+    if !flags.is_empty() {
+        out.push_str(&format!(" a=\"{flags}\""));
     }
     for (k, v) in &node.ua {
-        v_elem.push_attribute((k.as_str(), v.as_str()));
+        out.push(' ');
+        out.push_str(k);
+        out.push_str("=\"");
+        escape_attr(v, out);
+        out.push('"');
     }
-
-    let first_time = written_gnxs.insert(gnx.to_string());
-    if !first_time {
-        // Clone occurrence: emit compact <v t="..."></v> without repeating <vh> or children
-        writer.write_event(Event::Start(v_elem)).map_err(|e| e.to_string())?;
-        writer
-            .write_event(Event::End(BytesEnd::new("v")))
-            .map_err(|e| e.to_string())?;
-        write_newline(writer)?;
-        return Ok(());
+    out.push('>');
+    if !written.insert(gnx.to_string()) {
+        out.push_str("</v>\n"); // A clone met again.
+        return;
     }
-
-    tnode_order.push(gnx.to_string());
-
-    writer.write_event(Event::Start(v_elem)).map_err(|e| e.to_string())?;
-
-    // <vh>headline</vh>
-    writer
-        .write_event(Event::Start(BytesStart::new("vh")))
-        .map_err(|e| e.to_string())?;
-    writer
-        .write_event(Event::Text(BytesText::new(&node.headline)))
-        .map_err(|e| e.to_string())?;
-    writer
-        .write_event(Event::End(BytesEnd::new("vh")))
-        .map_err(|e| e.to_string())?;
-
-    if !node.children.is_empty() {
-        write_newline(writer)?;
-        for child_gnx in &node.children {
-            write_vnode(writer, outline, child_gnx, written_gnxs, tnode_order)?;
-        }
+    out.push_str("<vh>");
+    escape_text(&node.headline, out);
+    out.push_str("</vh>");
+    let thin = thin_roots.contains(gnx);
+    if !thin {
+        with_body.push(gnx);
     }
-
-    writer
-        .write_event(Event::End(BytesEnd::new("v")))
-        .map_err(|e| e.to_string())?;
-    write_newline(writer)?;
-    Ok(())
+    if thin || node.children.is_empty() {
+        out.push_str("</v>\n");
+        return;
+    }
+    out.push('\n');
+    for child in &node.children {
+        write_vnode(out, outline, child, thin_roots, written, with_body, depth + 1);
+    }
+    out.push_str("</v>\n");
 }
 
 #[cfg(test)]

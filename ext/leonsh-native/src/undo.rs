@@ -57,6 +57,14 @@ impl UndoManager {
         self.redo_stack.clear();
     }
 
+    /// Takes back the newest undo step if it is the one called `label`: for a step that was
+    /// recorded ahead of work that then changed nothing.
+    pub fn forget_top(&mut self, label: &str) {
+        if self.undo_stack.last().map(|e| e.label.as_str()) == Some(label) {
+            self.undo_stack.pop();
+        }
+    }
+
     pub fn can_undo(&self) -> bool {
         !self.undo_stack.is_empty()
     }

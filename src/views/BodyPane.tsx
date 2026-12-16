@@ -14,6 +14,7 @@ import chevronDown from "../../assets/icons/chevron-down.svg";
 import chevronUp from "../../assets/icons/chevron-up.svg";
 import close from "../../assets/icons/close.svg";
 import search from "../../assets/icons/search.svg";
+import { settings } from "../settings";
 import { bindShortcut, shortcutKeys, shortcutLabel } from "../shortcuts";
 import { type BodySession, store } from "../store";
 import { Icon } from "../ui/Icon";
@@ -22,6 +23,8 @@ interface Shown {
   session: BodySession;
   text: string;
   language: string | null;
+  /** The settings the editor was built with that it does not follow by itself (see `editorLook`). */
+  look: string;
   selections?: EditorSelection[];
   focus?: boolean;
 }
@@ -216,6 +219,15 @@ function showBodyMenu(at: { x: number; y: number }) {
   );
 }
 
+/** The `editor_rulers` setting as columns: "80, 120" gives [80, 120]. */
+function rulers(): number[] {
+  return settings
+    .str("editor_rulers")
+    .split(/[\s,;]+/)
+    .map((part) => Number.parseInt(part, 10))
+    .filter((n) => Number.isFinite(n) && n > 0 && n <= 400);
+}
+
 function BodyEditor(props: { shown: Shown }) {
   const { session, text, language, selections, focus } = props.shown;
   let editor: EditorRef | undefined;
@@ -255,6 +267,19 @@ function BodyEditor(props: { shown: Shown }) {
       softWrap={session.wrap}
       tabSize={Math.abs(store.bodyTabWidth())}
       hardTabs={store.bodyTabWidth() > 0}
+      fontFamily={settings.str("editor_font_family").trim() || null}
+      fontSize={settings.num("editor_font_size")}
+      lineHeight={Math.round(settings.num("editor_font_size") * settings.num("editor_line_height"))}
+      lineNumbers={settings.bool("editor_line_numbers")}
+      highlighting={settings.bool("editor_syntax_highlighting")}
+      activeLine={settings.bool("editor_active_line")}
+      indentGuides={settings.bool("editor_indent_guides")}
+      folding={settings.bool("editor_folding")}
+      showWhitespaces={settings.bool("editor_show_whitespace")}
+      rulers={rulers()}
+      autoClose={settings.bool("editor_auto_close")}
+      autoIndent={settings.bool("editor_auto_indent")}
+      scrollBeyondLastLine={settings.bool("editor_scroll_beyond_last_line")}
       search={
         findOpen() && findQuery() !== ""
           ? { query: findQuery(), caseSensitive: findCase(), wholeWord: findWord(), regex: findRegex() }
@@ -282,6 +307,20 @@ function BodyEditor(props: { shown: Shown }) {
   );
 }
 
+/**
+ * The settings an editor has to be built again for: after its font or the theme changes, an editor
+ * that is already there keeps its text but loses the colors of its syntax highlighting.
+ */
+function editorLook(): string {
+  return [
+    settings.str("editor_font_family"),
+    settings.num("editor_font_size"),
+    settings.num("editor_line_height"),
+    settings.bool("editor_syntax_highlighting"),
+    settings.lookKey(),
+  ].join("|");
+}
+
 const LANGUAGE_PAUSE_MS = 400;
 const TYPING_MS = 3000;
 
@@ -300,20 +339,22 @@ export function BodyPane() {
   effect(() => {
     const current = store.session();
     const language = store.bodyLanguage();
+    const look = editorLook();
     const now = untracked(shown);
     rest();
     if (!current) {
       shown.set(null);
     } else if (!now || now.session !== current) {
-      shown.set({ session: current, text: current.text, language });
-    } else if (now.language !== language) {
+      shown.set({ session: current, text: current.text, language, look });
+    } else if (now.language !== language || now.look !== look) {
       pending = setTimeout(async () => {
         const selections = (await liveEditor?.selections()) ?? undefined;
-        if (store.session() !== current || store.bodyLanguage() !== language) return;
+        if (store.session() !== current || store.bodyLanguage() !== language || editorLook() !== look) return;
         shown.set({
           session: current,
           text: store.currentBodyText(),
           language,
+          look,
           selections,
           focus: Date.now() - store.lastBodyEdit < TYPING_MS,
         });

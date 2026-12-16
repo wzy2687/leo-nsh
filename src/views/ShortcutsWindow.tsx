@@ -1,7 +1,9 @@
 import { Scroll, Text, View } from "nsh";
+import { Button } from "nsh/base";
 import { Window } from "nsh/desktop";
 import { shortcutGroups, shortcutLabels } from "../shortcuts";
 import { store } from "../store";
+import { showSettings } from "./SettingsWindow";
 
 function Keys(props: { label: string }) {
   return (
@@ -54,7 +56,13 @@ export function ShortcutsWindow() {
             </View>
           )}
         </Each>
-        <Text class="px-1 text-xs text-muted-foreground">Change them in src/shortcuts.ts: this list and the tooltips follow.</Text>
+        <Button
+          testID="btn-change-shortcuts"
+          onPress={() => showSettings("shortcuts")}
+          class="h-7 items-center justify-center self-start rounded-md border border-border bg-background px-2.5 hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring"
+        >
+          <Text class="text-xs text-foreground">Change shortcuts…</Text>
+        </Button>
       </Scroll>
     </Window>
   );

@@ -1,7 +1,11 @@
-import { keymap } from "nsh";
+import { effect, type KeyEvent, keymap, platform } from "nsh";
+import { settings } from "./settings";
 
-/** Central keyboard shortcut registry (Leo defaults where OS allows). */
-export const shortcuts = {
+/**
+ * The keyboard shortcuts the app starts with (Leo's where the system allows). The user changes them
+ * in Settings, Shortcuts: `keysOf` gives a command's keystrokes as they are now.
+ */
+export const defaultShortcuts = {
   // Files
   newOutline: ["mod+n"],
   openOutline: ["mod+o"],
@@ -58,11 +62,24 @@ export const shortcuts = {
   outlineFindNext: ["mod+alt+g"],
   outlineFindPrevious: ["mod+alt+shift+g"],
 
-  // Help
+  // Help and settings
   showShortcuts: ["f1", "mod+shift+/"],
+  showSettings: ["mod+,"],
 } satisfies Record<string, string[]>;
 
-export type ShortcutName = keyof typeof shortcuts;
+export type ShortcutName = keyof typeof defaultShortcuts;
+
+export const shortcutNames = Object.keys(defaultShortcuts) as ShortcutName[];
+
+/** The keystrokes of `name` now: the user's, else the defaults. Reactive. */
+export function keysOf(name: ShortcutName): string[] {
+  return settings.shortcutOverrides()[name] ?? defaultShortcuts[name];
+}
+
+/** Whether the user changed the keystrokes of `name`. */
+export function isCustomShortcut(name: ShortcutName): boolean {
+  return settings.shortcutOverrides()[name] !== undefined;
+}
 
 function everywhere(keystroke: string) {
   const keys = keystroke.split("+");
@@ -71,15 +88,41 @@ function everywhere(keystroke: string) {
 
 const handlers: Partial<Record<ShortcutName, () => void>> = {};
 
+/** While the settings window waits for a key, it takes the keystrokes that would run commands. */
+let recorder: ((keystroke: string) => void) | null = null;
+
+export function setShortcutRecorder(take: ((keystroke: string) => void) | null) {
+  recorder = take;
+}
+
+function fire(name: ShortcutName, keystroke: string | undefined) {
+  if (recorder) {
+    if (keystroke) recorder(keystroke);
+    return;
+  }
+  handlers[name]?.();
+}
+
+/** Runs `handler` on the keystrokes of `name`, following them as the user changes them. */
 export function bindShortcut(name: ShortcutName, handler: () => void) {
   handlers[name] = handler;
-  for (const keystroke of shortcuts[name]) {
-    keymap.bind(keystroke, handler, everywhere(keystroke) ? { when: "always" } : undefined);
-  }
+  effect(() => {
+    const offs: (() => void)[] = [];
+    for (const keystroke of keysOf(name)) {
+      try {
+        offs.push(keymap.bind(keystroke, () => fire(name, keystroke), everywhere(keystroke) ? { when: "always" } : undefined));
+      } catch {
+        // A keystroke that does not read, or one the system keeps: it stays unbound.
+      }
+    }
+    return () => {
+      for (const off of offs) off();
+    };
+  });
 }
 
 export function runShortcut(name: ShortcutName) {
-  handlers[name]?.();
+  fire(name, keysOf(name)[0]);
 }
 
 export function bindShortcuts(map: Partial<Record<ShortcutName, () => void>>) {
@@ -89,16 +132,78 @@ export function bindShortcuts(map: Partial<Record<ShortcutName, () => void>>) {
 }
 
 export function shortcutKeys(name: ShortcutName): string | undefined {
-  return shortcuts[name][0];
+  return keysOf(name)[0];
+}
+
+function label(keystroke: string): string {
+  try {
+    return keymap.label(keystroke);
+  } catch {
+    return keystroke;
+  }
 }
 
 export function shortcutLabel(name: ShortcutName): string | undefined {
-  const first: string | undefined = shortcuts[name][0];
-  return first === undefined ? undefined : keymap.label(first);
+  const first: string | undefined = keysOf(name)[0];
+  return first === undefined ? undefined : label(first);
 }
 
 export function shortcutLabels(name: ShortcutName): string[] {
-  return shortcuts[name].map((keystroke) => keymap.label(keystroke));
+  return keysOf(name).map(label);
+}
+
+export const keystrokeLabel = label;
+
+/** A keystroke with its modifiers in one order, to compare two. */
+export function normalKeystroke(keystroke: string): string {
+  const parts = keystroke.toLowerCase().split("+").map((p) => p.trim());
+  const key = parts.pop() ?? "";
+  const alias: Record<string, string> = { cmdorctrl: "mod", command: "cmd", meta: "cmd", super: "cmd", win: "cmd", control: "ctrl", option: "alt", opt: "alt" };
+  const apple = platform.os === "macos" || platform.os === "ios";
+  const mods = new Set(parts.map((m) => alias[m] ?? m).map((m) => (m === "cmd" && apple ? "mod" : m === "ctrl" && !apple ? "mod" : m)));
+  return [...["mod", "cmd", "ctrl", "alt", "shift"].filter((m) => mods.has(m)), key].join("+");
+}
+
+/** The commands other than `except` that `keystroke` runs now. */
+export function commandsOn(keystroke: string, except?: ShortcutName): ShortcutName[] {
+  const wanted = normalKeystroke(keystroke);
+  return shortcutNames.filter((name) => name !== except && keysOf(name).some((k) => normalKeystroke(k) === wanted));
+}
+
+const NAMED_KEYS: Record<string, string> = {
+  Enter: "enter", NumpadEnter: "enter", Escape: "escape", Tab: "tab", Space: "space", " ": "space", Backspace: "backspace",
+  Delete: "delete", Insert: "insert", ArrowUp: "up", ArrowDown: "down", ArrowLeft: "left", ArrowRight: "right", Home: "home",
+  End: "end", PageUp: "pageup", PageDown: "pagedown", Minus: "minus", Equal: "plus", BracketLeft: "[", BracketRight: "]",
+  Semicolon: ";", Quote: "'", Comma: ",", Period: ".", Slash: "/", Backslash: "\\", Backquote: "`",
+};
+
+/**
+ * The keystroke a key press makes, as `keymap` writes one (`"mod+shift+k"`); `null` for a modifier
+ * on its own or a key with no name here. The key is named by where it is on the keyboard, so the
+ * keystroke is the same on any layout.
+ */
+export function keystrokeOf(e: KeyEvent): string | null {
+  let key: string | undefined;
+  const code = e.code;
+  if (/^Key[A-Z]$/.test(code)) key = code.slice(3).toLowerCase();
+  else if (/^Digit\d$/.test(code)) key = code.slice(5);
+  else if (/^F\d{1,2}$/.test(code)) key = code.toLowerCase();
+  else if (NAMED_KEYS[code]) key = NAMED_KEYS[code];
+  else if (!code) {
+    const k = e.key;
+    if (NAMED_KEYS[k]) key = NAMED_KEYS[k];
+    else if (/^F\d{1,2}$/.test(k)) key = k.toLowerCase();
+    else if (k.length === 1) key = k === "+" ? "plus" : k === "-" ? "minus" : k.toLowerCase();
+  }
+  if (!key) return null;
+  const mods: string[] = [];
+  const apple = platform.os === "macos" || platform.os === "ios";
+  if (apple ? e.modifiers.platform : e.modifiers.control) mods.push("mod");
+  if (!apple && e.modifiers.platform) mods.push("cmd");
+  if (apple && e.modifiers.control) mods.push("ctrl");
+  if (e.modifiers.alt) mods.push("alt");
+  if (e.modifiers.shift) mods.push("shift");
+  return [...mods, key].join("+");
 }
 
 export const shortcutGroups: { title: string; note?: string; items: { name: ShortcutName; does: string }[] }[] = [
@@ -178,9 +283,10 @@ export const shortcutGroups: { title: string; note?: string; items: { name: Shor
       { name: "save", does: "Save" },
       { name: "saveAs", does: "Save as" },
       { name: "closeOutline", does: "Close the outline" },
-      { name: "runScript", does: "Run the node as a Python/JS script" },
+      { name: "runScript", does: "Run the node as a script (JavaScript or TypeScript)" },
       { name: "openNodeUrl", does: "Open @url or link in node" },
-      { name: "showShortcuts", does: "Show this window" },
+      { name: "showShortcuts", does: "Show the keyboard shortcuts" },
+      { name: "showSettings", does: "Open the settings" },
     ],
   },
 ];

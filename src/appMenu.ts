@@ -1,12 +1,12 @@
 import { effect } from "nsh";
 import { Menu, type MenuItem } from "nsh/desktop";
-import { runShortcut, type ShortcutName, shortcuts } from "./shortcuts";
+import { keysOf, runShortcut, type ShortcutName } from "./shortcuts";
 import { displayName, store } from "./store";
 
 const separator: MenuItem = { type: "separator" };
 
 function command(label: string, name: ShortcutName, disabled = false): MenuItem {
-  const keys: string | undefined = shortcuts[name][0];
+  const keys: string | undefined = keysOf(name)[0];
   const when = keys && /(^|\+)(ctrl|mod)(\+|$)/.test(keys) ? "always" : "auto";
   return { label, shortcut: keys, when, disabled, onSelect: () => runShortcut(name) };
 }
@@ -24,6 +24,8 @@ function build(): MenuItem[] {
       label: "LeoNSH",
       submenu: [
         { role: "about" },
+        separator,
+        command("Settings…", "showSettings"),
         separator,
         { role: "hide" },
         { role: "hideOthers" },
@@ -197,7 +199,7 @@ function build(): MenuItem[] {
       ],
     },
     { label: "Window", submenu: [{ role: "minimize" }, { role: "zoom" }] },
-    { label: "Help", submenu: [command("Keyboard Shortcuts", "showShortcuts")] },
+    { label: "Help", submenu: [command("Keyboard Shortcuts", "showShortcuts"), command("Settings…", "showSettings")] },
   ];
 }
 

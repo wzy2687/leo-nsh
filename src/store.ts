@@ -1,6 +1,7 @@
-import { computed, openUrl, signal, type Signal, Storage } from "nsh";
+import { colorScheme, computed, effect, openUrl, signal, type Signal, Storage, untracked } from "nsh";
 import { AlertDialog, type TreeItem } from "nsh/base";
 import { LeoEngine, NativeDialogs } from "leonsh-native";
+import { settings } from "./settings";
 import type {
   ExternalChangesDto,
   LeoCommandDto,
@@ -58,6 +59,9 @@ function toTreeItems(nodes: TreeNodeDto[]): TreeItem[] {
     id: n.id,
     label: n.label,
     children: n.children.length > 0 ? toTreeItems(n.children) : undefined,
+    // The core sends the rows that show, not what is inside closed nodes: such a node still
+    // has children, which arrive when it is opened.
+    expandable: n.has_children && n.children.length === 0 ? true : undefined,
   }));
 }
 
@@ -78,6 +82,7 @@ export class LeoStore {
   readonly bodyFocusRequests = signal(0);
   readonly activePane = signal<"outline" | "body">("outline");
   readonly shortcutsOpen = signal(false);
+  readonly settingsOpen = signal(false);
   readonly bodyCaret = signal<BodyCaret | null>({ line: 1, column: 1, carets: 1 });
   readonly reveal = signal<RevealMatch | null>(null);
   readonly commandHistory = signal<string[]>([]);
@@ -178,6 +183,8 @@ export class LeoStore {
         does: "@command user script",
       }));
       const uiBuiltins = [
+        { name: "show-settings", does: "Open the settings: appearance, theme, editor, outline, shortcuts" },
+        { name: "toggle-dark-mode", does: "Switch between the light and the dark appearance" },
         { name: "open-url", does: "Open the @url or first HTTP(S) link in the selected node" },
         { name: "toggle-active-pane", does: "Toggle keyboard focus between Outline and Body" },
       ];
@@ -189,15 +196,32 @@ export class LeoStore {
     void this.restoreSession();
   }
 
+  /**
+   * Hands the user's settings to the core, now and whenever one changes: the core uses the tab
+   * width, wrapping, default language, Leo ID and Python program, and scripts read them all.
+   * Call once, where the app renders.
+   */
+  followSettings() {
+    effect(() => {
+      const json = settings.coreJson();
+      untracked(() => {
+        this.engine.setUserSettingsJson(json);
+        this.refresh();
+      });
+    });
+  }
+
   private async restoreSession() {
     try {
+      await settings.loaded;
+      this.engine.setUserSettingsJson(settings.coreJson());
       const raw = await Storage.getItem("leonsh:session");
       if (!raw) return;
       const saved = JSON.parse(raw) as { recentFiles?: string[]; openFiles?: string[]; activePath?: string | null };
       if (Array.isArray(saved.recentFiles) && saved.recentFiles.length > 0) {
         this.engine.setRecentFilesJson(JSON.stringify(saved.recentFiles));
       }
-      if (Array.isArray(saved.openFiles) && saved.openFiles.length > 0) {
+      if (settings.bool("restore_session") && Array.isArray(saved.openFiles) && saved.openFiles.length > 0) {
         let openedAny = false;
         for (const p of saved.openFiles) {
           if (typeof p === "string" && p.includes("/")) {
@@ -256,6 +280,7 @@ export class LeoStore {
 
   refresh(forceBodyReset = false) {
     const next = JSON.parse(this.engine.stateJson()) as WorkspaceStateDto;
+    settings.setOutlineSettings(next.outlineSettings ?? {});
     this.state.set(next);
     this.syncSession(next, forceBodyReset);
     if (this.lowerTab() === "preview") {
@@ -272,6 +297,7 @@ export class LeoStore {
     this.lastBodyEdit = Date.now();
     this.engine.setBody(value);
     const next = JSON.parse(this.engine.stateJson()) as WorkspaceStateDto;
+    settings.setOutlineSettings(next.outlineSettings ?? {});
     this.state.set(next);
     if (this.lowerTab() === "preview") {
       this.composedPreview.set(this.engine.composeScript(""));
@@ -327,6 +353,14 @@ export class LeoStore {
     }
     if (clean === "toggle-active-pane") {
       this.toggleActivePane();
+      return;
+    }
+    if (clean === "show-settings" || clean === "settings") {
+      this.settingsOpen.set(true);
+      return;
+    }
+    if (clean === "toggle-dark-mode") {
+      settings.set("color_scheme", colorScheme() === "dark" ? "light" : "dark");
       return;
     }
     const custom = this.customCommands().find((cc) => cc.name === clean.toLowerCase());
@@ -405,6 +439,7 @@ export class LeoStore {
 
   async checkExternalChanges(mode: "focus" | "beforeSave"): Promise<"proceed" | "reloaded" | "cancel"> {
     if (this.checkingExternal || this.files().length === 0) return "proceed";
+    if (mode === "focus" && !settings.bool("check_external_changes")) return "proceed";
     const changes = JSON.parse(this.engine.checkExternalChangesJson()) as ExternalChangesDto;
     const totalExt = changes.externalChanged.length;
     if (!changes.leoChanged && totalExt === 0) return "proceed";
@@ -568,160 +603,13 @@ export class LeoStore {
     }
   }
 
+  /**
+   * Runs a node's script. Scripts are JavaScript or TypeScript and run in the engine that is
+   * part of the Rust core (the app itself runs no code from strings); what a script prints,
+   * and any error, go to the log.
+   */
   runScript(gnx = "") {
-    const code = this.engine.composeScript(gnx);
-    if (!code.trim()) {
-      this.engine.appendLog("info", "Execute script: node is empty.");
-      this.lowerTab.set("log");
-      this.refresh();
-      return;
-    }
-
-    const lang = this.engine.scriptLanguage(gnx);
-    if (lang === "python") {
-      this.engine.runPythonScript(gnx);
-      this.lowerTab.set("log");
-      this.refresh(true);
-      return;
-    }
-
-    const captured: { kind: "log" | "info" | "error"; text: string }[] = [];
-    const fmt = (args: unknown[]) =>
-      args.map((a) => (typeof a === "string" ? a : JSON.stringify(a))).join(" ");
-    const emit = (kind: "log" | "info" | "error", args: unknown[]) => {
-      captured.push({ kind, text: fmt(args) });
-    };
-
-    const g = {
-      es: (...args: unknown[]) => emit("log", args),
-      es_print: (...args: unknown[]) => emit("log", args),
-      note: (...args: unknown[]) => emit("info", args),
-      warning: (...args: unknown[]) => emit("error", args),
-      error: (...args: unknown[]) => emit("error", args),
-    };
-
-    const makePos = (id: string): Record<string, unknown> => ({
-      get gnx() {
-        return store.nodes()[id]?.gnx ?? "";
-      },
-      pos: id,
-      get h() {
-        return store.nodes()[id]?.label ?? "";
-      },
-      set h(val: string) {
-        store.engine.setHeadline(id, String(val));
-        store.refresh();
-      },
-      get b() {
-        return store.engine.getBodyAt(id);
-      },
-      set b(val: string) {
-        store.engine.setBodyAt(id, String(val));
-        store.refresh(true);
-      },
-      isMarked: () => store.nodes()[id]?.is_marked ?? false,
-      setMarked: (val = true) => {
-        store.engine.setMarkedAt(id, Boolean(val));
-        store.refresh();
-      },
-      isCloned: () => store.nodes()[id]?.is_clone ?? false,
-      parent: () => {
-        const slash = id.lastIndexOf("/");
-        return slash > 0 ? makePos(id.slice(0, slash)) : null;
-      },
-      children: () => (store.nodes()[id]?.children ?? []).map((ch) => makePos(ch.id)),
-      subtree: () => {
-        const prefix = `${id}/`;
-        return Object.keys(store.nodes())
-          .filter((k) => k.startsWith(prefix))
-          .map((k) => makePos(k));
-      },
-      self_and_subtree: () => {
-        const prefix = `${id}/`;
-        return [makePos(id), ...Object.keys(store.nodes()).filter((k) => k.startsWith(prefix)).map((k) => makePos(k))];
-      },
-      insertAsLastChild: (headline = "New Child") => {
-        const newId = store.engine.insertChildAt(id, String(headline));
-        store.refresh();
-        return newId ? makePos(newId) : null;
-      },
-      insertAfter: (headline = "New Node") => {
-        const newId = store.engine.insertAfterAt(id, String(headline));
-        store.refresh();
-        return newId ? makePos(newId) : null;
-      },
-      clone: () => {
-        const newId = store.engine.cloneAt(id);
-        store.refresh();
-        return newId ? makePos(newId) : null;
-      },
-      doDelete: () => {
-        const ok = store.engine.deleteAt(id);
-        store.refresh();
-        return ok;
-      },
-    });
-
-    const selId = this.selectedId();
-    const p = selId ? makePos(selId) : null;
-    const c = {
-      p,
-      fileName: () => this.fileName(),
-      all_positions: () => Object.keys(this.nodes()).map((id) => makePos(id)),
-      all_unique_nodes: () => {
-        const seen = new Set<string>();
-        const out: Record<string, unknown>[] = [];
-        for (const [id, n] of Object.entries(this.nodes())) {
-          if (!seen.has(n.gnx)) {
-            seen.add(n.gnx);
-            out.push(makePos(id));
-          }
-        }
-        return out;
-      },
-      selectPosition: (pos: { pos?: string } | null) => {
-        if (pos?.pos) {
-          this.engine.revealAndSelect(pos.pos);
-          this.refresh();
-        }
-      },
-      save: () => void this.saveActive(),
-      doCommandByName: (cmd: string) => this.run(cmd),
-      redraw: () => this.refresh(true),
-    };
-
-    const log = (...args: unknown[]) => emit("log", args);
-
-    let fn: Function;
-    try {
-      fn = new Function("g", "c", "p", "engine", "log", "print", code);
-    } catch (compileErr) {
-      // If not explicitly JS/TS and syntax isn't valid JS (e.g. Python syntax), run via python3
-      if (lang !== "javascript" && lang !== "typescript") {
-        this.engine.runPythonScript(gnx);
-        this.lowerTab.set("log");
-        this.refresh(true);
-        return;
-      }
-      this.engine.appendLog("error", `script syntax error: ${String(compileErr)}`);
-      this.lowerTab.set("log");
-      this.refresh();
-      return;
-    }
-
-    try {
-      const res = fn(g, c, p, this.engine, log, log);
-      for (const entry of captured) {
-        this.engine.appendLog(entry.kind, entry.text);
-      }
-      if (res !== undefined) {
-        this.engine.appendLog("log", typeof res === "string" ? res : JSON.stringify(res));
-      } else if (captured.length === 0) {
-        this.engine.appendLog("info", "script finished.");
-      }
-    } catch (err) {
-      this.engine.appendLog("error", `script error: ${String(err)}`);
-    }
+    this.engine.runScript(gnx);
     this.lowerTab.set("log");
     this.refresh(true);
   }

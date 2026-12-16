@@ -6,13 +6,14 @@ import { LowerPane } from "./LowerPane";
 import { Minibuffer, StatusBar } from "./Minibuffer";
 import { Outline } from "./Outline";
 import { ScriptButtons } from "./ScriptButtons";
+import { SettingsWindow } from "./SettingsWindow";
 import { ShortcutsWindow } from "./ShortcutsWindow";
 import { Toolbar } from "./Toolbar";
 
 /** Classic Leo layout: Outline over Log/Nav/Find on the left, full-height Body on the right, Minibuffer & StatusBar below. */
 export function Workbench() {
   return (
-    <View class="flex-1 bg-background">
+    <View testID="workbench" class="flex-1 bg-background">
       <Toolbar />
       <FileTabs />
       <ScriptButtons />
@@ -34,6 +35,7 @@ export function Workbench() {
       <Minibuffer />
       <StatusBar />
       <ShortcutsWindow />
+      <SettingsWindow />
     </View>
   );
 }

@@ -6,13 +6,13 @@ use crate::atfile;
 use crate::find::{self, NavEntryDto, SearchHit, SearchOptions};
 use crate::leojs;
 use crate::model::{
-    decode_pos, encode_pos, ChapterDto, CustomCommandDto, Outline, ScriptButtonDto, SubtreeClip,
-    TreeNodeDto,
+    canonical_setting_name, decode_pos, default_user_id, encode_pos, ChapterDto, CustomCommandDto, Outline,
+    OutlineSettings, ScriptButtonDto, SubtreeClip, TreeNodeDto,
 };
 use crate::undo::UndoManager;
 use crate::xml;
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -112,6 +112,8 @@ pub struct WorkspaceStateDto {
     pub chapters: Vec<ChapterDto>,
     pub active_chapter: String,
     pub logs: Vec<LogLineDto>,
+    /// The settings of the active outline's `@settings` trees: canonical name to value.
+    pub outline_settings: BTreeMap<String, String>,
 }
 
 pub struct OpenDoc {
@@ -125,6 +127,17 @@ pub struct OpenDoc {
     pub last_find_key: Option<String>,
     /// Disk mtime/size stamps for `.leo` and synced external files to detect external modifications.
     pub file_stamps: HashMap<PathBuf, FileStamp>,
+    /// For each external file: a hash of the text its node composed when the file was last read
+    /// or written. A node whose text no longer matches has changed, whatever kind of edit it was
+    /// (typing, moving, deleting, undo), and its file is written on the next save.
+    pub file_sigs: HashMap<PathBuf, u64>,
+}
+
+pub(crate) fn text_hash(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    h.finish()
 }
 
 impl OpenDoc {
@@ -142,7 +155,53 @@ impl OpenDoc {
             pinned_buttons: Vec::new(),
             last_find_key: None,
             file_stamps: HashMap::new(),
+            file_sigs: HashMap::new(),
         }
+    }
+
+    /// Notes, for every file node (or just the one at `only`), the text it composes now.
+    fn remember_file_texts(&mut self, only: Option<&[usize]>) {
+        let settings = self.outline.parse_settings();
+        let targets: Vec<Vec<usize>> = match only {
+            Some(pos) => vec![pos.to_vec()],
+            None => atfile::find_all_external_positions(&self.outline),
+        };
+        for pos in targets {
+            if let Ok(ext) = atfile::compose_external(&self.outline, &pos, Some(&settings)) {
+                self.file_sigs.insert(ext.path, text_hash(&ext.content));
+            }
+        }
+    }
+
+    /// The file nodes whose tree need not be stored in the `.leo` file, because their external
+    /// file holds it (Leo's rule for `@file`), and holds exactly what the outline now has.
+    fn thin_roots(&self) -> HashSet<String> {
+        let settings = self.outline.parse_settings();
+        let mut out = HashSet::new();
+        for pos in atfile::find_all_external_positions(&self.outline) {
+            let Ok(ext) = atfile::compose_external(&self.outline, &pos, Some(&settings)) else {
+                continue;
+            };
+            let in_step = ext.errors.is_empty()
+                && self.file_sigs.get(&ext.path) == Some(&text_hash(&ext.content))
+                && match (self.file_stamps.get(&ext.path), FileStamp::of(&ext.path)) {
+                    (Some(known), Some(now)) => *known == now,
+                    _ => false,
+                };
+            if !in_step {
+                continue;
+            }
+            let Some(node) = self.outline.node_at(&pos) else { continue };
+            let thin = match ext.kind {
+                "@file" | "@thin" => true,
+                "@edit" => node.children.is_empty(),
+                _ => false,
+            };
+            if thin {
+                out.insert(node.gnx.clone());
+            }
+        }
+        out
     }
 
     fn record_visit(&mut self) {
@@ -201,6 +260,10 @@ pub struct Workspace {
     pub clipboard: Option<SubtreeClip>,
     pub logs: Vec<LogLineDto>,
     next_log_id: u64,
+    /// The user's settings as the app hands them over: canonical name to value.
+    pub user_settings: BTreeMap<String, String>,
+    /// Those of them the core uses where an outline's `@settings` say nothing.
+    defaults: OutlineSettings,
 }
 
 impl Default for Workspace {
@@ -220,6 +283,8 @@ impl Workspace {
             clipboard: None,
             logs: Vec::new(),
             next_log_id: 1,
+            user_settings: BTreeMap::new(),
+            defaults: OutlineSettings::default(),
         };
         let demo = Outline::new_starter();
         let doc = OpenDoc::new(ws.alloc_doc_id(), "demo.leo".to_string(), demo);
@@ -282,11 +347,66 @@ impl Workspace {
         }
     }
 
+    /// Gives an outline the user's settings: what it falls back to, and whose gnxs it makes.
+    fn dress(&self, outline: &mut Outline) {
+        outline.defaults = self.defaults.clone();
+        if let Some(id) = self.leo_id() {
+            outline.gnx_gen.user_id = id;
+        }
+    }
+
+    /// The user's `leo_id` setting, if it is one Leo would take (no blanks, dots, commas or
+    /// quotes, three characters or more).
+    fn leo_id(&self) -> Option<String> {
+        let raw = self.user_settings.get("leoid")?;
+        let id: String = raw.trim().chars().filter(|c| !c.is_whitespace() && !matches!(c, '.' | ',' | '"' | '\'')).collect();
+        (id.chars().count() >= 3).then_some(id)
+    }
+
+    /// The program that runs `@language python` scripts (the `python_path` setting).
+    fn python_program(&self) -> String {
+        match self.user_settings.get("pythonpath").map(|s| s.trim()) {
+            Some(p) if !p.is_empty() => p.to_string(),
+            _ => "python3".to_string(),
+        }
+    }
+
+    /// Takes the user's settings (name to value, as text) in place of those it had. Names
+    /// compare as Leo's do. Open outlines follow at once.
+    pub fn set_user_settings(&mut self, settings: &BTreeMap<String, String>) {
+        self.user_settings = settings.iter().map(|(k, v)| (canonical_setting_name(k), v.clone())).collect();
+        let mut defaults = OutlineSettings::default();
+        for (name, value) in &self.user_settings {
+            defaults.take(name, value);
+        }
+        self.defaults = defaults;
+        let fresh_id = default_user_id();
+        let id = self.leo_id().unwrap_or(fresh_id);
+        for doc in &mut self.docs {
+            doc.outline.defaults = self.defaults.clone();
+            doc.outline.gnx_gen.user_id = id.clone();
+        }
+    }
+
+    /// A setting as a script asks for it (`c.config.get`): the active outline's `@settings`
+    /// first, then the user's. Names compare as Leo's do.
+    pub fn setting(&self, name: &str) -> Option<String> {
+        let key = canonical_setting_name(name);
+        if let Some(doc) = self.active_doc() {
+            if let Some(v) = doc.outline.own_settings().values.get(&key) {
+                return Some(v.value.clone());
+            }
+        }
+        self.user_settings.get(&key).cloned()
+    }
+
     pub fn new_outline(&mut self) -> u32 {
         let name = format!("untitled-{}.leo", self.untitled_seq);
         self.untitled_seq += 1;
         let id = self.alloc_doc_id();
-        let doc = OpenDoc::new(id, name.clone(), Outline::new_empty());
+        let mut outline = Outline::new_empty();
+        self.dress(&mut outline);
+        let doc = OpenDoc::new(id, name.clone(), outline);
         self.docs.push(doc);
         self.active_id = Some(id);
         self.log_info(format!("created: {name}"));
@@ -316,6 +436,7 @@ impl Workspace {
         if !path.is_empty() {
             parsed.file_path = Some(path.to_string());
         }
+        self.dress(&mut parsed);
         let outline_elapsed = start.elapsed().as_secs_f64();
 
         // Automatically read existing external @file / @clean / @edit files from disk (like original Leo)
@@ -332,9 +453,10 @@ impl Workspace {
         let mut ext_errors: Vec<String> = Vec::new();
         if !path.is_empty() {
             let targets = atfile::external_file_targets(&parsed);
+            let settings = parsed.parse_settings();
             for (pos, target_path) in targets {
                 if target_path.exists() {
-                    match atfile::read_external_node_ex(&mut parsed, &pos, false) {
+                    match atfile::read_external_node_deferred(&mut parsed, &pos, false, Some(&settings)) {
                         Ok((p, _)) => {
                             if let Some(st) = FileStamp::of(&p) {
                                 file_stamps.insert(p, st);
@@ -345,10 +467,10 @@ impl Workspace {
                     }
                 }
             }
+            parsed.garbage_collect();
+            parsed.repair_positions();
             parsed.changed = false;
-            for n in parsed.nodes.values_mut() {
-                n.dirty = false;
-            }
+            crate::model::update_nodes(&mut parsed.nodes, |n| n.dirty, |n| n.dirty = false);
         }
         let ext_elapsed = ext_start.elapsed().as_secs_f64();
 
@@ -363,6 +485,9 @@ impl Workspace {
         let id = self.alloc_doc_id();
         let mut doc = OpenDoc::new(id, display.clone(), parsed);
         doc.file_stamps = file_stamps;
+        if !path.is_empty() {
+            doc.remember_file_texts(None);
+        }
         self.docs.push(doc);
         self.active_id = Some(id);
         if !path.is_empty() {
@@ -431,23 +556,56 @@ impl Workspace {
         // Ensure relative @file/@clean/@edit paths resolve against the target .leo path
         doc.outline.file_path = Some(target.clone());
 
-        // Auto-write all dirty (or not-yet-created) non-ignored external files before saving .leo
+        // Write the external files that changed since they were read or written (any kind of
+        // change: text, structure, undo). A file whose tree cannot be written whole is not
+        // written, as in Leo; the outline keeps everything and the save goes on.
         let mut written_ext = 0usize;
-        let ext_targets = atfile::external_file_targets(&doc.outline);
-        for (pos, ext_path) in ext_targets {
-            if atfile::is_subtree_dirty(&doc.outline, &pos) || !ext_path.exists() {
-                let written_path = atfile::write_external_node(&doc.outline, &pos)?;
-                if let Some(st) = FileStamp::of(&written_path) {
-                    doc.file_stamps.insert(written_path, st);
+        let mut write_errors: Vec<String> = Vec::new();
+        let settings = doc.outline.parse_settings();
+        for pos in atfile::find_all_external_positions(&doc.outline) {
+            let ext = match atfile::compose_external(&doc.outline, &pos, Some(&settings)) {
+                Ok(ext) => ext,
+                Err(e) => {
+                    write_errors.push(e);
+                    continue;
                 }
-                written_ext += 1;
+            };
+            let sig = text_hash(&ext.content);
+            if doc.file_sigs.get(&ext.path) == Some(&sig) && !atfile::is_subtree_dirty(&doc.outline, &pos) {
+                continue; // As read or as last written.
+            }
+            // Never write over what someone else wrote: a file that changed on disk since it
+            // was read (or that was never read) is written only if it already says the same.
+            let on_disk = FileStamp::of(&ext.path);
+            if on_disk.is_some() && doc.file_stamps.get(&ext.path) != on_disk.as_ref() && ext.errors.is_empty() {
+                let same = std::fs::read(&ext.path).map(|b| b == ext.content.as_bytes()).unwrap_or(false);
+                if !same {
+                    write_errors.push(format!(
+                        "not written: {} was changed outside (or was not read from) this outline. \
+                         Select its node and run refresh-from-disk to take the file, or write-selected-at-file to replace it.",
+                        ext.path.display()
+                    ));
+                    continue;
+                }
+            }
+            match atfile::write_composed(&ext) {
+                Ok(wrote) => {
+                    if wrote {
+                        written_ext += 1;
+                    }
+                    if let Some(st) = FileStamp::of(&ext.path) {
+                        doc.file_stamps.insert(ext.path.clone(), st);
+                    }
+                    doc.file_sigs.insert(ext.path, sig);
+                }
+                Err(e) => write_errors.push(e),
             }
         }
 
         let serialized = if leojs::is_leojs_path(&target) {
             leojs::write_leojs(&doc.outline)?
         } else {
-            xml::write_leo_xml(&doc.outline)?
+            xml::write_leo_xml_thin(&doc.outline, &doc.thin_roots())?
         };
         if let Some(parent) = std::path::Path::new(&target).parent() {
             if !parent.as_os_str().is_empty() {
@@ -465,13 +623,14 @@ impl Workspace {
             .unwrap_or(&target)
             .to_string();
         doc.outline.changed = false;
-        for n in doc.outline.nodes.values_mut() {
-            n.dirty = false;
-        }
+        crate::model::update_nodes(&mut doc.outline.nodes, |n| n.dirty, |n| n.dirty = false);
         let name = doc.display_name.clone();
         self.push_recent(&target);
         if written_ext > 0 {
             self.log_out(format!("wrote {written_ext} external file(s)"));
+        }
+        for e in write_errors {
+            self.log_err(e);
         }
         self.log_out(format!("saved: {name}"));
         Ok(target)
@@ -543,13 +702,18 @@ impl Workspace {
                     doc.undo.record(&doc.outline, "Reload External File", None);
                     atfile::read_external_node_ex(&mut doc.outline, &pos, false)
                 };
-                if let Ok((p, _)) = res {
-                    if let Some(st) = FileStamp::of(&p) {
+                match res {
+                    Ok((p, _)) => {
                         if let Some(doc) = self.active_doc_mut() {
-                            doc.file_stamps.insert(p, st);
+                            if let Some(st) = FileStamp::of(&p) {
+                                doc.file_stamps.insert(p, st);
+                            }
+                            doc.outline.repair_positions();
+                            doc.remember_file_texts(None);
                         }
+                        reloaded += 1;
                     }
-                    reloaded += 1;
+                    Err(e) => self.log_err(e),
                 }
             }
         }
@@ -590,6 +754,7 @@ impl Workspace {
             xml::parse_leo_xml(&content)?
         };
         parsed.file_path = Some(path.clone());
+        self.dress(&mut parsed);
 
         let mut stamps = HashMap::new();
         let leo_p = PathBuf::from(&path);
@@ -599,7 +764,7 @@ impl Workspace {
         let mut ext_count = 0usize;
         for (pos, target_path) in atfile::external_file_targets(&parsed) {
             if target_path.exists() {
-                if let Ok((p, _)) = atfile::read_external_node_ex(&mut parsed, &pos, false) {
+                if let Ok((p, _)) = atfile::read_external_node_deferred(&mut parsed, &pos, false, None) {
                     if let Some(st) = FileStamp::of(&p) {
                         stamps.insert(p, st);
                     }
@@ -607,14 +772,16 @@ impl Workspace {
                 }
             }
         }
+        parsed.garbage_collect();
+        parsed.repair_positions();
         parsed.changed = false;
-        for n in parsed.nodes.values_mut() {
-            n.dirty = false;
-        }
+        crate::model::update_nodes(&mut parsed.nodes, |n| n.dirty, |n| n.dirty = false);
 
         if let Some(doc) = self.active_doc_mut() {
             doc.outline = parsed;
             doc.file_stamps = stamps;
+            doc.file_sigs.clear();
+            doc.remember_file_texts(None);
             doc.undo.clear();
             doc.history.clear();
             doc.record_visit();
@@ -639,14 +806,14 @@ impl Workspace {
             let (tree, expanded) = doc.outline.build_tree_view();
             let selected_id = Some(encode_pos(&doc.outline.selected));
             let sel_node = doc.outline.node_at(&doc.outline.selected);
-            let counts = doc.outline.ref_counts();
+            let counts = doc.outline.ref_counts_ref();
             let clone_count = counts.values().filter(|&&c| c > 1).count();
             let (gnx, headline, body, is_clone, is_marked, is_dirty, is_at_file) = match sel_node {
                 Some(n) => (
                     n.gnx.clone(),
                     n.headline.clone(),
                     n.body.clone(),
-                    counts.get(&n.gnx).copied().unwrap_or(0) > 1,
+                    counts.get(n.gnx.as_str()).copied().unwrap_or(0) > 1,
                     n.marked,
                     n.dirty,
                     n.at_file_directive().is_some(),
@@ -699,6 +866,13 @@ impl Workspace {
                     .map(|s| s.trim().to_string())
                     .unwrap_or_else(|| "main".to_string()),
                 logs: self.logs.clone(),
+                outline_settings: doc
+                    .outline
+                    .own_settings()
+                    .values
+                    .into_iter()
+                    .map(|(k, v)| (k, v.value))
+                    .collect(),
             }
         } else {
             WorkspaceStateDto {
@@ -732,6 +906,7 @@ impl Workspace {
                 chapters: Vec::new(),
                 active_chapter: "main".to_string(),
                 logs: self.logs.clone(),
+                outline_settings: BTreeMap::new(),
             }
         }
     }
@@ -963,7 +1138,66 @@ impl Workspace {
         } else {
             gnx
         };
-        atfile::compose_clean_text(&doc.outline, target)
+        // A script is JavaScript or TypeScript unless it says it is Python, so that is how
+        // its doc parts are written as comments.
+        let pos = doc.outline.find_position_of_gnx(target).unwrap_or_default();
+        let mut ctx = crate::sentinels::file_context(&doc.outline, &pos);
+        if !matches!(ctx.language.as_str(), "python" | "javascript" | "typescript") {
+            let tab_width = ctx.tab_width;
+            ctx = crate::sentinels::FileContext::for_language("javascript");
+            ctx.tab_width = tab_width;
+        }
+        crate::sentinels::compose(&doc.outline, target, &ctx, false).public_text()
+    }
+
+    /// Runs the script of the node `gnx` (the selected node when empty): JavaScript or
+    /// TypeScript, in the engine built into this program. A node that says `@language python`
+    /// is handed to a `python3` on this machine instead, if there is one.
+    pub fn run_script(&mut self, gnx: &str) -> Result<(), String> {
+        let code = self.compose_by_gnx(gnx);
+        if code.trim().is_empty() {
+            self.log_info("Execute script: node is empty.");
+            return Ok(());
+        }
+        let lang = self.language_for_gnx(gnx);
+        if lang == "python" {
+            return self.run_python_script(gnx).map(|_| ());
+        }
+        const LABEL: &str = "Run Script";
+        if let Some(doc) = self.active_doc_mut() {
+            doc.undo.record(&doc.outline, LABEL, None);
+        }
+        let outcome = crate::script::run(self, &code);
+        let changed = match &outcome {
+            Ok(o) => o.mutated,
+            Err(_) => true, // It may have changed things before it failed.
+        };
+        if let Some(doc) = self.active_doc_mut() {
+            doc.outline.repair_positions();
+            if !changed {
+                doc.undo.forget_top(LABEL);
+            }
+        }
+        match outcome {
+            Ok(o) => {
+                match o.result {
+                    Some(text) => self.log_out(text),
+                    None if !o.logged => self.log_info("script finished."),
+                    None => {}
+                }
+                Ok(())
+            }
+            Err(e) => {
+                let explicit = matches!(lang.as_str(), "javascript" | "typescript");
+                if e.starts_with("script syntax error") && !explicit {
+                    Err(format!(
+                        "{e}\nScripts are JavaScript or TypeScript. For a Python script, put @language python in the node (it needs python3 on this machine)."
+                    ))
+                } else {
+                    Err(e)
+                }
+            }
+        }
     }
 
     /// Returns the detected language (`"python"`, `"javascript"`, `"rust"`, `"plain"`, ...) for `gnx` (or selected node).
@@ -1158,7 +1392,7 @@ if out_text:
 print(json.dumps({"logs": logs, "mutations": mutations, "ops": ops, "error": err}))
 "#;
 
-        let mut child = std::process::Command::new("python3")
+        let mut child = std::process::Command::new(self.python_program())
             .args(["-c", shim])
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -1769,16 +2003,46 @@ print(json.dumps({"logs": logs, "mutations": mutations, "ops": ops, "error": err
                     self.log_info("no @clean / @file / @edit nodes in outline");
                     return Ok(String::new());
                 }
+                let settings = doc.outline.parse_settings();
                 let mut written = 0usize;
+                let mut same = 0usize;
+                let mut errors: Vec<String> = Vec::new();
                 for pos in positions {
-                    let p = atfile::write_external_node(&doc.outline, &pos)?;
-                    if let Some(st) = FileStamp::of(&p) {
-                        doc.file_stamps.insert(p, st);
+                    let ext = match atfile::compose_external(&doc.outline, &pos, Some(&settings)) {
+                        Ok(ext) => ext,
+                        Err(e) => {
+                            errors.push(e);
+                            continue;
+                        }
+                    };
+                    match atfile::write_composed(&ext) {
+                        Ok(wrote) => {
+                            if wrote {
+                                written += 1;
+                            } else {
+                                same += 1;
+                            }
+                            if let Some(st) = FileStamp::of(&ext.path) {
+                                doc.file_stamps.insert(ext.path.clone(), st);
+                            }
+                            doc.file_sigs.insert(ext.path.clone(), text_hash(&ext.content));
+                        }
+                        Err(e) => errors.push(e),
                     }
-                    written += 1;
                 }
-                self.log_out(format!("wrote {written} external file(s)"));
-                Ok(format!("Wrote {written} external file(s)"))
+                let failed = errors.len();
+                for e in errors {
+                    self.log_err(e);
+                }
+                let mut msg = format!("Wrote {written} external file(s)");
+                if same > 0 {
+                    msg.push_str(&format!(", {same} unchanged"));
+                }
+                if failed > 0 {
+                    msg.push_str(&format!(", {failed} not written"));
+                }
+                self.log_out(msg.to_lowercase());
+                Ok(msg)
             }
             "write-selected-at-file" => {
                 let doc = self.active_doc_mut().ok_or("No active outline")?;
@@ -1787,6 +2051,7 @@ print(json.dumps({"logs": logs, "mutations": mutations, "ops": ops, "error": err
                 if let Some(st) = FileStamp::of(&path) {
                     doc.file_stamps.insert(path.clone(), st);
                 }
+                doc.remember_file_texts(Some(&sel));
                 self.log_out(format!("wrote: {}", path.display()));
                 Ok(format!("Wrote {}", path.display()))
             }
@@ -1798,8 +2063,13 @@ print(json.dumps({"logs": logs, "mutations": mutations, "ops": ops, "error": err
                 if let Some(st) = FileStamp::of(&path) {
                     doc.file_stamps.insert(path.clone(), st);
                 }
+                doc.remember_file_texts(Some(&sel));
                 self.log_out(format!("refreshed {} ({updated} node(s) updated)", path.display()));
                 Ok(format!("Refreshed {}", path.display()))
+            }
+            "execute-script" | "run-script" => {
+                self.run_script("")?;
+                Ok(String::new())
             }
             "script-button" => {
                 let name = self.add_pinned_script_button()?;
@@ -1869,6 +2139,78 @@ mod tests {
         assert!(ws.close_file(id2));
         assert_eq!(ws.docs.len(), 1);
         assert_eq!(ws.active_id, Some(1));
+    }
+
+    #[test]
+    fn saving_writes_structure_changes_keeps_file_trees_out_of_the_leo_file_and_never_overwrites_outside_edits() {
+        let dir = std::env::temp_dir().join(format!("leo_nsh_save_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let leo_path = dir.join("proj.leo");
+        let leo = leo_path.to_str().unwrap().to_string();
+        let file = dir.join("a.py");
+
+        let mut ws = Workspace::new();
+        ws.new_outline();
+        {
+            let o = &mut ws.active_doc_mut().unwrap().outline;
+            o.set_headline(&[0], "@file a.py".into()).unwrap();
+            o.set_body(&[0], "@language python\n@others\n".into()).unwrap();
+            let one = o.insert_child(&[0], "one").unwrap();
+            o.set_body(&one, "def one():\n    pass\n".into()).unwrap();
+            let two = o.insert_node(&one, "two").unwrap();
+            o.set_body(&two, "def two():\n    pass\n".into()).unwrap();
+        }
+        ws.save_active(Some(&leo)).unwrap();
+        let v1 = std::fs::read_to_string(&file).unwrap();
+        assert!(v1.starts_with("# @+leo-ver=5-thin\n"), "{v1}");
+        assert!(v1.find("def one").unwrap() < v1.find("def two").unwrap());
+        // As in Leo, the tree of an @file node lives in its file, not in the .leo file.
+        let xml1 = std::fs::read_to_string(&leo_path).unwrap();
+        assert!(xml1.contains("@file a.py") && !xml1.contains("def one") && !xml1.contains("<vh>one</vh>"), "{xml1}");
+
+        // A change of structure alone (no text typed) is written on the next save.
+        ws.run_command("select 0/1").ok();
+        {
+            let o = &mut ws.active_doc_mut().unwrap().outline;
+            o.move_up(&[0, 1]).unwrap();
+        }
+        ws.save_active(None).unwrap();
+        let v2 = std::fs::read_to_string(&file).unwrap();
+        assert!(v2.find("def two").unwrap() < v2.find("def one").unwrap(), "{v2}");
+
+        // Saving again writes nothing.
+        let stamp = FileStamp::of(&file);
+        ws.save_active(None).unwrap();
+        assert_eq!(FileStamp::of(&file), stamp);
+
+        // The file is edited outside, and the outline too: the save must not replace the file.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let outside = v2.replace("def one():\n    pass", "def one():\n    return 'outside'");
+        std::fs::write(&file, &outside).unwrap();
+        {
+            let o = &mut ws.active_doc_mut().unwrap().outline;
+            let two = o.gnx_at(&[0, 0]).unwrap().to_string();
+            o.nodes.get_mut(&two).unwrap().body = "def two():\n    return 'inside'\n".into();
+        }
+        ws.save_active(None).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), outside);
+        assert!(ws.logs.iter().any(|l| l.kind == "error" && l.text.contains("changed outside")), "{:?}", ws.logs.last());
+        // Since the file and the outline differ, the .leo file keeps the outline's tree: nothing is lost.
+        let xml2 = std::fs::read_to_string(&leo_path).unwrap();
+        assert!(xml2.contains("return 'inside'"), "{xml2}");
+        // Saying which one wins settles it.
+        ws.run_command("write-at-file-nodes").unwrap();
+        assert!(std::fs::read_to_string(&file).unwrap().contains("return 'inside'"));
+
+        // Opening the .leo again rebuilds the tree from the file.
+        let mut ws2 = Workspace::new();
+        ws2.open_file(&leo).unwrap();
+        let o = &ws2.active_doc().unwrap().outline;
+        let kids: Vec<&str> = o.node_at(&[0]).unwrap().children.iter().map(|g| o.nodes[g].headline.as_str()).collect();
+        assert_eq!(kids, ["two", "one"]);
+        assert_eq!(o.node_at(&[0, 0]).unwrap().body, "def two():\n    return 'inside'\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

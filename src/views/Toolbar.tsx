@@ -14,6 +14,7 @@ import play from "../../assets/icons/play.svg";
 import plus from "../../assets/icons/plus.svg";
 import redo from "../../assets/icons/redo.svg";
 import save from "../../assets/icons/save.svg";
+import gear from "../../assets/icons/settings.svg";
 import trash from "../../assets/icons/trash.svg";
 import undo from "../../assets/icons/undo.svg";
 import { bindShortcuts, shortcutLabel } from "../shortcuts";
@@ -94,6 +95,7 @@ export function Toolbar() {
     expandOrGoRight: () => store.run("expand-and-go-right"),
     runScript: () => store.runScript(),
     showShortcuts: () => store.shortcutsOpen.set(true),
+    showSettings: () => store.settingsOpen.set(true),
   });
 
   return (
@@ -116,8 +118,9 @@ export function Toolbar() {
       <IconButton testID="btn-left" icon={arrowLeft} label="Move node left" shortcut={shortcutLabel("moveLeft")} disabled={noNode()} onPress={() => store.run("move-outline-left")} />
       <IconButton testID="btn-right" icon={arrowRight} label="Move node right" shortcut={shortcutLabel("moveRight")} disabled={noNode()} onPress={() => store.run("move-outline-right")} />
       <Separator />
-      <IconButton testID="btn-run-script" icon={play} label="Run node as JS script" shortcut={shortcutLabel("runScript")} disabled={noNode()} onPress={() => store.runScript()} />
+      <IconButton testID="btn-run-script" icon={play} label="Run node as script" shortcut={shortcutLabel("runScript")} disabled={noNode()} onPress={() => store.runScript()} />
       <View class="flex-1" />
+      <IconButton testID="btn-settings" icon={gear} label="Settings" shortcut={shortcutLabel("showSettings")} onPress={() => store.settingsOpen.set(true)} />
       <IconButton testID="btn-shortcuts" icon={keyboard} label="Keyboard shortcuts" shortcut={shortcutLabel("showShortcuts")} onPress={() => store.shortcutsOpen.set(true)} />
     </BaseToolbar>
   );

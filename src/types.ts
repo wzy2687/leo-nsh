@@ -83,6 +83,8 @@ export interface WorkspaceStateDto {
   chapters: ChapterDto[];
   activeChapter: string;
   logs: LogLineDto[];
+  /** The open outline's `@settings`: canonical name to the value as written. */
+  outlineSettings: Record<string, string>;
 }
 
 export interface NavEntryDto {

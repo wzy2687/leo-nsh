@@ -2,6 +2,7 @@ import { cleanup, effect, keymap, type Point, signal, Text, View, type ViewRef }
 import { Button, Input, Menu, MenuItem, Tree, type TreeEntry, type TreeRef } from "nsh/base";
 import chevron from "../../assets/icons/chevron-right.svg";
 import cloneIcon from "../../assets/icons/clone.svg";
+import { settings } from "../settings";
 import { bindShortcut } from "../shortcuts";
 import { store } from "../store";
 import { Icon } from "../ui/Icon";
@@ -43,29 +44,35 @@ function OutlineRow(props: { entry: TreeEntry }) {
   return (
     <View
       ref={(view: ViewRef) => rowViews.set(props.entry.id, view)}
-      class="h-7 flex-1 flex-row items-center gap-1.5 pr-2"
-      style={{ paddingLeft: 6 + props.entry.depth * 16 }}
+      class="flex-1 flex-row items-center gap-1.5 pr-2"
+      style={{ height: settings.num("outline_row_height"), paddingLeft: 6 + props.entry.depth * settings.num("outline_indent") }}
     >
       <View class="h-3.5 w-3.5 items-center justify-center transition-transform group-aria-expanded:rotate-90">
         <If when={node()?.has_children === true}>
           <Icon src={chevron} size={12} tone="muted" />
         </If>
       </View>
-      <View
-        class="h-2.5 w-3.5 items-center justify-center rounded-[2px] border"
-        classList={{
-          "border-destructive": node()?.is_marked === true,
-          "border-muted-foreground": node()?.is_marked !== true,
-        }}
-      >
-        <If when={node()?.has_body === true}>
-          <View class="h-1 w-2 rounded-[1px] bg-muted-foreground" />
-        </If>
-      </View>
+      <If when={settings.bool("outline_show_icons")}>
+        <View
+          class="h-2.5 w-3.5 items-center justify-center rounded-[2px] border"
+          classList={{
+            "border-destructive": node()?.is_marked === true,
+            "border-muted-foreground": node()?.is_marked !== true,
+          }}
+        >
+          <If when={node()?.has_body === true}>
+            <View class="h-1 w-2 rounded-[1px] bg-muted-foreground" />
+          </If>
+        </View>
+      </If>
       {store.editingId() === props.entry.id ? (
         <HeadlineEditor id={props.entry.id} headline={node()?.label ?? props.entry.label} />
       ) : (
-        <Text style={{ numberOfLines: 1 }} class="flex-1 text-sm text-foreground">
+        <Text
+          style={{ numberOfLines: 1, fontSize: settings.num("outline_font_size") }}
+          class="flex-1 text-foreground"
+          classList={{ "text-destructive": !settings.bool("outline_show_icons") && node()?.is_marked === true }}
+        >
           {node()?.label ?? props.entry.label}
         </Text>
       )}
@@ -184,7 +191,8 @@ export function Outline() {
         accessibilityLabel="Outline"
         class="flex-1"
         listClass="p-1"
-        itemClass="group h-7 rounded-md hover:bg-accent selected:bg-primary/10 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
+        itemClass="group rounded-md hover:bg-accent selected:bg-primary/10 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
+        itemStyle={{ height: settings.num("outline_row_height") }}
         renderItem={(entry) => <OutlineRow entry={entry} />}
       />
     </View>

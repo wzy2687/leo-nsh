@@ -134,7 +134,7 @@ export function Minibuffer() {
 export function StatusBar() {
   return (
     <View class="h-6 flex-row items-center gap-2 border-t border-border bg-muted/40 px-3">
-      <View class="h-2 w-2 rounded-full bg-primary" />
+      <View testID="status-dot" class="h-2 w-2 rounded-full bg-primary" />
       <Text style={{ numberOfLines: 1 }} class="text-xs text-muted-foreground">
         Rust Core
       </Text>
