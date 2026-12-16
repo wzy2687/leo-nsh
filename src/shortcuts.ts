@@ -1,4 +1,5 @@
-import { effect, type KeyEvent, keymap, platform } from "nsh";
+import { effect, type KeyEvent, keymap, platform, signal } from "nsh";
+import { focusedWindow, type WindowRef } from "nsh/desktop";
 import { settings } from "./settings";
 
 /**
@@ -89,15 +90,57 @@ function everywhere(keystroke: string) {
 const handlers: Partial<Record<ShortcutName, () => void>> = {};
 
 /** While the settings window waits for a key, it takes the keystrokes that would run commands. */
-let recorder: ((keystroke: string) => void) | null = null;
+type Recorder = (keystroke: string) => void;
+let recorder: Recorder | null = null;
+const waiting = signal(false);
 
-export function setShortcutRecorder(take: ((keystroke: string) => void) | null) {
+/** A recorder waits for a key (reactive): the menu bar then gives every key it has to it. */
+export function recorderWaits() {
+  return waiting();
+}
+
+/** Makes `take` the one that gets the keystrokes; returns what ends that, if it still is the one. */
+export function setShortcutRecorder(take: Recorder): () => void {
   recorder = take;
+  waiting.set(true);
+  return () => {
+    if (recorder !== take) return;
+    recorder = null;
+    waiting.set(false);
+  };
+}
+
+/**
+ * The window with the focus when it is not the outline's (Settings, Keyboard Shortcuts), else
+ * `null`. The commands are the outline's: with another window in front, a shortcut or a menu
+ * item must not change an outline the user is not looking at.
+ */
+export function windowInFront(): WindowRef | null {
+  let front: WindowRef | null = null;
+  try {
+    front = focusedWindow();
+  } catch {
+    // No windows here (a phone, a test without them): the commands are the outline's.
+  }
+  return front && !front.main ? front : null;
+}
+
+/** The commands that are not about the outline: they run whichever window has the focus. */
+const ANYWHERE: readonly ShortcutName[] = ["showSettings", "showShortcuts"];
+
+export function runsAnywhere(name: ShortcutName) {
+  return ANYWHERE.includes(name);
 }
 
 function fire(name: ShortcutName, keystroke: string | undefined) {
   if (recorder) {
     if (keystroke) recorder(keystroke);
+    return;
+  }
+  const front = windowInFront();
+  if (front && !runsAnywhere(name)) {
+    // The key that closes an outline closes the window in front, as it does everywhere.
+    if (name === "closeOutline") front.close();
     return;
   }
   handlers[name]?.();
@@ -287,7 +330,6 @@ export const shortcutGroups: { title: string; note?: string; items: { name: Shor
       { name: "focusBody", does: "Body" },
       { name: "focusNav", does: "Nav search" },
       { name: "focusLog", does: "Log" },
-      { name: "focusFind", does: "Find and replace in the outline" },
       { name: "focusMinibuffer", does: "Minibuffer" },
     ],
   },

@@ -226,7 +226,9 @@ fn pos_arg(outline: &Outline, path: &str, gnx: &str) -> Result<PosPath, String> 
 fn keeping_selection<T>(outline: &mut Outline, change: impl FnOnce(&mut Outline) -> Result<T, String>) -> Result<T, String> {
     let selected = outline.selected.clone();
     let selected_gnx = outline.gnx_at(&selected).map(|s| s.to_string());
+    let hoist = outline.hoist_marks();
     let done = change(outline);
+    outline.restore_hoist(hoist);
     if let Some(gnx) = selected_gnx {
         if let Some(now) = resolve(outline, &selected, &gnx) {
             outline.selected = now;
@@ -273,31 +275,41 @@ fn outline_dir(ws: &Workspace) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// Runs `command` in the system's shell, in `dir`, for `g.shell`: what it wrote and how it ended,
-/// as JSON. It gets no input (a command that reads some sees the end at once), and one that is
-/// not done after `seconds` is stopped, since the program waits for it.
-fn run_shell(command: &str, dir: &Path, seconds: f64) -> Result<String, String> {
-    use std::io::Read;
+/// How a program that was run and waited for ended.
+pub(crate) struct ChildOutput {
+    /// Its exit code; `None` when it was stopped or ended without one.
+    pub code: Option<i32>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    /// It was not done after the time it was given, and was stopped.
+    pub timed_out: bool,
+}
+
+/// Runs `command` to its end and gives what it wrote. It gets `input` (or none: a program that
+/// reads some sees the end at once), and one that is not done after `seconds` is stopped, with
+/// what it started, since the program waits for it (0 or less: it is waited for for ever).
+pub(crate) fn run_child(mut command: std::process::Command, input: Option<Vec<u8>>, seconds: f64) -> Result<ChildOutput, String> {
+    use std::io::{Read, Write};
     use std::process::{Command, Stdio};
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
-    let mut shell = if cfg!(windows) {
-        let mut c = Command::new("cmd");
-        c.arg("/C");
-        c
-    } else {
-        let mut c = Command::new("sh");
-        c.arg("-c");
-        c
-    };
-    shell.arg(command).current_dir(dir).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    command
+        .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     // Its own process group, so that stopping it stops what it started too.
     #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut shell, 0);
-    let mut child = shell.spawn().map_err(|e| format!("cannot run the command: {e}"))?;
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    let mut child = command.spawn().map_err(|e| format!("cannot run the command: {e}"))?;
 
-    // The pipes are read while it runs, or a command that writes much would wait for a reader.
+    // Its input is written and its pipes are read while it runs: a program that reads or writes
+    // much would else wait for the other side, and this for it.
+    if let (Some(bytes), Some(mut stdin)) = (input, child.stdin.take()) {
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&bytes);
+        });
+    }
     type Shared = std::sync::Arc<std::sync::Mutex<Vec<u8>>>;
     fn reader(pipe: Option<impl Read + Send + 'static>) -> (Shared, mpsc::Receiver<()>) {
         let bytes = Shared::default();
@@ -348,19 +360,43 @@ fn run_shell(command: &str, dir: &Path, seconds: f64) -> Result<String, String> 
     let _ = out_done.recv_timeout(wait);
     let _ = err_done.recv_timeout(wait);
     let taken = |b: &Shared| std::mem::take(&mut *b.lock().unwrap_or_else(|e| e.into_inner()));
-    let stdout = taken(&out);
-    let mut stderr = String::from_utf8_lossy(&taken(&err)).into_owned();
-    if timed_out {
+    Ok(ChildOutput {
+        code: if timed_out { None } else { status.and_then(|s| s.code()) },
+        stdout: taken(&out),
+        stderr: taken(&err),
+        timed_out,
+    })
+}
+
+/// Runs `command` in the system's shell, in `dir`, for `g.shell`: what it wrote and how it ended,
+/// as JSON. It gets no input (a command that reads some sees the end at once), and one that is
+/// not done after `seconds` is stopped, since the program waits for it.
+fn run_shell(command: &str, dir: &Path, seconds: f64) -> Result<String, String> {
+    use std::process::Command;
+
+    let mut shell = if cfg!(windows) {
+        let mut c = Command::new("cmd");
+        c.arg("/C");
+        c
+    } else {
+        let mut c = Command::new("sh");
+        c.arg("-c");
+        c
+    };
+    shell.arg(command).current_dir(dir);
+    let ran = run_child(shell, None, seconds)?;
+    let mut stderr = String::from_utf8_lossy(&ran.stderr).into_owned();
+    if ran.timed_out {
         if !stderr.is_empty() && !stderr.ends_with('\n') {
             stderr.push('\n');
         }
         stderr.push_str(&format!("stopped: not done after {seconds} seconds (g.shell(command, seconds) waits longer; 0 waits for ever)\n"));
     }
     Ok(serde_json::json!({
-        "code": if timed_out { -1 } else { status.and_then(|s| s.code()).unwrap_or(-1) },
-        "stdout": String::from_utf8_lossy(&stdout),
+        "code": ran.code.unwrap_or(-1),
+        "stdout": String::from_utf8_lossy(&ran.stdout),
         "stderr": stderr,
-        "timedOut": timed_out,
+        "timedOut": ran.timed_out,
     })
     .to_string())
 }
@@ -451,7 +487,7 @@ fn host_op(ws: &mut Workspace, op: &str, a: &str, b: &str, c: &str) -> Result<St
             if !same {
                 let node = o.nodes.get_mut(a).ok_or("no such node")?;
                 if op == "set_h" {
-                    node.headline = b.replace(['\n', '\r'], " ");
+                    node.headline = crate::model::one_line(b);
                 } else {
                     node.body = b.to_string();
                 }

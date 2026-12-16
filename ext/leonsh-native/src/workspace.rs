@@ -7,7 +7,7 @@ use crate::find::{self, NavEntryDto, SearchHit, SearchOptions};
 use crate::leojs;
 use crate::model::{
     canonical_setting_name, decode_pos, default_user_id, encode_pos, ChapterDto, CustomCommandDto, Outline,
-    OutlineSettings, ScriptButtonDto, SubtreeClip, TreeNodeDto,
+    OutlineSettings, PosPath, ScriptButtonDto, SubtreeClip, TreeNodeDto,
 };
 use crate::undo::UndoManager;
 use crate::xml;
@@ -173,6 +173,23 @@ impl OpenDoc {
         }
     }
 
+    /// The `@file` trees that were kept as the `.leo` file has them (see `keeps_own_tree`) are
+    /// not in step with their files: nothing is recorded for them, so the next save stores them
+    /// in the `.leo` file again and does not write over the files. Returns what to tell the user.
+    fn keep_own_trees(&mut self, kept: &[(PosPath, PathBuf)]) -> Vec<String> {
+        let mut notes = Vec::new();
+        for (pos, path) in kept {
+            self.file_sigs.remove(path);
+            self.file_stamps.remove(path);
+            let headline = self.outline.node_at(pos).map(|n| n.headline.clone()).unwrap_or_default();
+            notes.push(format!(
+                "kept the outline's own tree of {headline}: the .leo file holds it (it was not written to {} when the outline was saved), and the file says something else.                  Select the node and run refresh-from-disk to take the file, or write-selected-at-file to replace it.",
+                path.display()
+            ));
+        }
+        notes
+    }
+
     /// The file nodes whose tree need not be stored in the `.leo` file, because their external
     /// file holds it (Leo's rule for `@file`), and holds exactly what the outline now has.
     fn thin_roots(&self) -> HashSet<String> {
@@ -251,6 +268,34 @@ impl OpenDoc {
     }
 }
 
+/// Whether the tree of the `@file` node at `pos` is to stay as the `.leo` file has it, instead
+/// of being read from `file`. A `.leo` file holds no tree for an `@file` node whose file has it
+/// (Leo's rule, and this program's): where it does hold one, the outline was saved while the
+/// file could not be written (a node that no `@others` reaches, a change made outside that the
+/// user chose to leave), and the tree is the newer of the two. It stays unless the file says
+/// the very same.
+fn keeps_own_tree(outline: &Outline, pos: &[usize], file: &Path, settings: Option<&OutlineSettings>) -> bool {
+    let Some(node) = outline.node_at(pos) else {
+        return false;
+    };
+    if !matches!(node.at_file_directive(), Some(("@file", _)) | Some(("@thin", _))) {
+        return false;
+    }
+    if node.children.is_empty() && node.body.is_empty() {
+        return false;
+    }
+    let same = match (atfile::compose_external(outline, pos, settings), atfile::read_text(file)) {
+        (Ok(ext), Ok(text)) => ext.errors.is_empty() && ext.content == text.replace('\r', ""),
+        _ => false,
+    };
+    !same
+}
+
+/// How long a Python script may run before it is stopped. The program waits for the script
+/// (the outline is given to it as it was, and its changes are applied when it ends), so one
+/// that never ends would hold the program for good.
+const PYTHON_SECONDS: f64 = 120.0;
+
 pub struct Workspace {
     pub docs: Vec<OpenDoc>,
     pub active_id: Option<u32>,
@@ -264,6 +309,8 @@ pub struct Workspace {
     pub user_settings: BTreeMap<String, String>,
     /// Those of them the core uses where an outline's `@settings` say nothing.
     defaults: OutlineSettings,
+    /// How long a Python script may run before it is stopped (see `PYTHON_SECONDS`).
+    pub python_seconds: f64,
 }
 
 impl Default for Workspace {
@@ -285,6 +332,7 @@ impl Workspace {
             next_log_id: 1,
             user_settings: BTreeMap::new(),
             defaults: OutlineSettings::default(),
+            python_seconds: PYTHON_SECONDS,
         };
         let demo = Outline::new_starter();
         let doc = OpenDoc::new(ws.alloc_doc_id(), "demo.leo".to_string(), demo);
@@ -451,11 +499,16 @@ impl Workspace {
         let ext_start = std::time::Instant::now();
         let mut ext_read_count = 0usize;
         let mut ext_errors: Vec<String> = Vec::new();
+        let mut kept_trees: Vec<(PosPath, PathBuf)> = Vec::new();
         if !path.is_empty() {
             let targets = atfile::external_file_targets(&parsed);
             let settings = parsed.parse_settings();
             for (pos, target_path) in targets {
                 if target_path.exists() {
+                    if keeps_own_tree(&parsed, &pos, &target_path, Some(&settings)) {
+                        kept_trees.push((pos, target_path));
+                        continue;
+                    }
                     match atfile::read_external_node_deferred(&mut parsed, &pos, false, Some(&settings)) {
                         Ok((p, _)) => {
                             if let Some(st) = FileStamp::of(&p) {
@@ -488,6 +541,7 @@ impl Workspace {
         if !path.is_empty() {
             doc.remember_file_texts(None);
         }
+        let kept_notes = doc.keep_own_trees(&kept_trees);
         self.docs.push(doc);
         self.active_id = Some(id);
         if !path.is_empty() {
@@ -504,6 +558,9 @@ impl Workspace {
         for err in ext_errors.into_iter().take(5) {
             self.log_err(err);
         }
+        for note in kept_notes {
+            self.log_err(note);
+        }
         Ok(id)
     }
 
@@ -512,8 +569,7 @@ impl Workspace {
         if trimmed.is_empty() {
             return Err("File path is empty".to_string());
         }
-        let content = std::fs::read_to_string(trimmed)
-            .map_err(|e| format!("Failed to read {trimmed}: {e}"))?;
+        let content = atfile::read_text(Path::new(trimmed)).map_err(|e| format!("Failed to read {trimmed}: {e}"))?;
         self.open_xml(&content, trimmed)
     }
 
@@ -763,8 +819,7 @@ impl Workspace {
             .active_doc()
             .and_then(|d| d.outline.file_path.clone())
             .ok_or("Outline has not been saved to disk yet")?;
-        let content = std::fs::read_to_string(&path)
-            .map_err(|e| format!("Failed to read {path}: {e}"))?;
+        let content = atfile::read_text(Path::new(&path)).map_err(|e| format!("Failed to read {path}: {e}"))?;
         let mut parsed = if leojs::is_leojs_path(&path) || content.trim_start().starts_with('{') {
             leojs::parse_leojs(&content)?
         } else {
@@ -779,8 +834,13 @@ impl Workspace {
             stamps.insert(leo_p, st);
         }
         let mut ext_count = 0usize;
+        let mut kept_trees: Vec<(PosPath, PathBuf)> = Vec::new();
         for (pos, target_path) in atfile::external_file_targets(&parsed) {
             if target_path.exists() {
+                if keeps_own_tree(&parsed, &pos, &target_path, None) {
+                    kept_trees.push((pos, target_path));
+                    continue;
+                }
                 if let Ok((p, _)) = atfile::read_external_node_deferred(&mut parsed, &pos, false, None) {
                     if let Some(st) = FileStamp::of(&p) {
                         stamps.insert(p, st);
@@ -794,16 +854,21 @@ impl Workspace {
         parsed.changed = false;
         crate::model::update_nodes(&mut parsed.nodes, |n| n.dirty, |n| n.dirty = false);
 
+        let mut revert_notes = Vec::new();
         if let Some(doc) = self.active_doc_mut() {
             doc.outline = parsed;
             doc.file_stamps = stamps;
             doc.file_sigs.clear();
             doc.remember_file_texts(None);
+            revert_notes = doc.keep_own_trees(&kept_trees);
             doc.undo.clear();
             doc.history.clear();
             doc.record_visit();
         }
         self.log_out(format!("reverted: {path} ({ext_count} external file(s) synced)"));
+        for note in revert_notes {
+            self.log_err(note);
+        }
         Ok(())
     }
 
@@ -949,6 +1014,27 @@ impl Workspace {
                 }
             }
         }
+    }
+
+    /// Selects the node a list of results names: the one at `pos_id` while it is still the node
+    /// `gnx`, else that node where it is now (the outline changed since the list was made).
+    /// Says which: "here", "moved", or "gone" when the outline has no such node any more.
+    pub fn reveal_node(&mut self, pos_id: &str, gnx: &str) -> &'static str {
+        let Some(doc) = self.active_doc_mut() else {
+            return "gone";
+        };
+        let here = decode_pos(pos_id).filter(|path| doc.outline.gnx_at(path) == Some(gnx));
+        let (path, found) = match here {
+            Some(path) => (path, "here"),
+            None => match doc.outline.find_position_of_gnx(gnx) {
+                Some(path) => (path, "moved"),
+                None => return "gone",
+            },
+        };
+        doc.outline.reveal_position(&path);
+        doc.outline.selected = path;
+        doc.record_visit();
+        found
     }
 
     pub fn goto_gnx(&mut self, gnx: &str) -> bool {
@@ -1189,7 +1275,12 @@ impl Workspace {
         if let (Some((id, cp)), Some(doc)) = (before, self.active_doc_mut()) {
             if doc.id == id {
                 doc.outline.repair_positions();
-                doc.undo.rollback_if_unchanged(cp, &doc.outline);
+                match &outcome {
+                    // It changed nothing: where the selection is and which nodes are open is
+                    // not a step to undo, and what could be redone still can.
+                    Ok(o) if !o.mutated => doc.undo.rollback(cp),
+                    _ => doc.undo.rollback_if_unchanged(cp, &doc.outline),
+                }
             }
         }
         match outcome {
@@ -1406,26 +1497,18 @@ if out_text:
 print(json.dumps({"logs": logs, "mutations": mutations, "ops": ops, "error": err}))
 "#;
 
-        let mut child = std::process::Command::new(self.python_program())
-            .args(["-c", shim])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
+        // A script that never ends would hold the whole program: it is stopped after a while.
+        let mut python = std::process::Command::new(self.python_program());
+        python.args(["-c", shim]);
+        let seconds = self.python_seconds;
+        let output = crate::script::run_child(python, Some(payload.into_bytes()), seconds)
             .map_err(|e| format!("Failed to launch python3: {e}"))?;
-
-        if let Some(mut stdin) = child.stdin.take() {
-            use std::io::Write;
-            stdin
-                .write_all(payload.as_bytes())
-                .map_err(|e| format!("Failed sending script to python3: {e}"))?;
+        if output.timed_out {
+            return Err(format!(
+                "The Python script was stopped: it was not done after {seconds} seconds. Nothing it did to the outline was taken."
+            ));
         }
-
-        let output = child
-            .wait_with_output()
-            .map_err(|e| format!("python3 execution failed: {e}"))?;
-
-        if !output.status.success() {
+        if output.code != Some(0) {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
             return Err(if stderr.is_empty() {
                 "python3 exited with non-zero status".to_string()
@@ -1440,6 +1523,7 @@ print(json.dumps({"logs": logs, "mutations": mutations, "ops": ops, "error": err
 
         // Apply tree mutation ops queued by the Python script first (mapping temp GNXs to real GNXs)
         let mut tmp_gnx_map: HashMap<String, String> = HashMap::new();
+        let hoist = self.active_doc().map(|d| (d.id, d.outline.hoist_marks()));
         if let Some(ops) = parsed.get("ops").and_then(|v| v.as_array()) {
             // The script saw the outline as it was before it ran, and names nodes by where they
             // were then. Each operation moves the nodes after it, so every place the script
@@ -1522,6 +1606,12 @@ print(json.dumps({"logs": logs, "mutations": mutations, "ops": ops, "error": err
             }
         }
 
+        if let (Some((id, marks)), Some(doc)) = (hoist, self.active_doc_mut()) {
+            if doc.id == id {
+                doc.outline.restore_hoist(marks);
+            }
+        }
+
         // Apply any node headline/body/marked mutations (including onto newly created temp nodes!)
         if let Some(muts) = parsed.get("mutations").and_then(|v| v.as_object()) {
             if !muts.is_empty() {
@@ -1534,7 +1624,7 @@ print(json.dumps({"logs": logs, "mutations": mutations, "ops": ops, "error": err
                             .unwrap_or(raw_gnx.as_str());
                         if let Some(node) = doc.outline.nodes.get_mut(target_gnx) {
                             if let Some(h) = fields.get("h").and_then(|v| v.as_str()) {
-                                node.headline = h.to_string();
+                                node.headline = crate::model::one_line(h);
                                 node.dirty = true;
                                 doc.outline.changed = true;
                             }
@@ -1696,7 +1786,7 @@ print(json.dumps({"logs": logs, "mutations": mutations, "ops": ops, "error": err
             LeoCommandDto { name: "open", does: "Usage: open <path> — open a .leo outline from disk" },
             LeoCommandDto { name: "save", does: "Save the active outline to disk" },
             LeoCommandDto { name: "save-as", does: "Usage: save-as <path> — save the active outline to a new path" },
-            LeoCommandDto { name: "import-file", does: "Usage: import-file <path> — import a file as @clean outline nodes" },
+            LeoCommandDto { name: "import-file", does: "Usage: import-file <path> — import a file as @clean outline nodes (Markdown: @auto-md)" },
             LeoCommandDto { name: "recursive-import", does: "Usage: recursive-import <dir> — recursively import a directory into @clean nodes" },
             LeoCommandDto { name: "chapter-select", does: "Usage: chapter-select <name|main> — switch active @chapter" },
         ]
@@ -1705,7 +1795,15 @@ print(json.dumps({"logs": logs, "mutations": mutations, "ops": ops, "error": err
     /// Executes a Leo command by name (with optional arguments, e.g. `open foo.leo`, `clone-find-all greet`).
     pub fn run_command(&mut self, raw: &str) -> Result<String, String> {
         let before = self.active_doc().map(|d| (d.id, d.undo.checkpoint()));
+        let hoist = self.active_doc().map(|d| (d.id, d.outline.hoist_marks()));
         let result = self.run_command_inner(raw);
+        // A command may move the node the outline is hoisted to (a change in a clone of the
+        // list it is in): the hoist stays on that node.
+        if let (Some((id, marks)), Some(doc)) = (hoist, self.active_doc_mut()) {
+            if doc.id == id {
+                doc.outline.restore_hoist(marks);
+            }
+        }
         // Commands record their undo step before they work; one that then failed or changed
         // nothing leaves none and preserves the prior redo stack.
         if let (Some((id, cp)), Some(doc)) = (before, self.active_doc_mut()) {
@@ -2133,8 +2231,18 @@ print(json.dumps({"logs": logs, "mutations": mutations, "ops": ops, "error": err
                 let p = crate::atfile::expand_tilde(arg);
                 let doc = self.active_doc_mut().ok_or("No active outline")?;
                 let sel = doc.outline.selected.clone();
+                // The node stands for the file that is imported, wherever that is: its headline
+                // gives the way to it from the directory the node's files are in (the outline's,
+                // or what `@path` nodes above say). Without a saved outline, the whole path.
+                let base = atfile::resolve_external_path_for_pos(&doc.outline, &sel, "");
+                let whole = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone()).display().to_string();
+                let shown = if base.as_os_str().is_empty() || !base.is_absolute() {
+                    whole
+                } else {
+                    crate::importer::relative_path(&base, &p).unwrap_or(whole)
+                };
                 doc.undo.record(&doc.outline, "Import File", None);
-                crate::importer::import_file(&mut doc.outline, &sel, &p)?;
+                crate::importer::import_file_as(&mut doc.outline, &sel, &p, &shown)?;
                 doc.record_visit();
                 self.log_out(format!("imported file: {}", p.display()));
                 Ok(format!("Imported {}", p.display()))
@@ -2489,5 +2597,207 @@ mod tests {
         );
         ws.run_script("").unwrap();
         assert_eq!(heads(&ws), ["A", "C", "D", "E", "F"]);
+    }
+
+    #[test]
+    fn a_script_that_changes_nothing_leaves_undo_and_redo_as_they_were() {
+        let mut ws = Workspace::new();
+        ws.new_outline();
+        ws.select("0");
+        ws.run_command("insert-node B").unwrap();
+        ws.run_command("insert-node C").unwrap();
+        ws.run_command("undo").unwrap();
+        let count = |ws: &Workspace| ws.active_doc().unwrap().outline.root_children.len();
+        assert_eq!(count(&ws), 2);
+
+        // A script that only moves the selection and opens a node: not a step to undo.
+        ws.select("0");
+        ws.active_doc_mut().unwrap().outline.set_body(&[0], "c.selectPosition(c.p.next()); c.p.expand(); g.es('moved');".into()).unwrap();
+        ws.run_script("").unwrap();
+        assert_eq!(ws.active_doc().unwrap().outline.selected, vec![1]);
+        assert!(ws.active_doc().unwrap().undo.can_redo(), "what could be redone still can");
+        ws.run_command("redo").unwrap();
+        assert_eq!(count(&ws), 3);
+        // And the step below is still the insert of C, then of B.
+        ws.run_command("undo").unwrap();
+        ws.run_command("undo").unwrap();
+        assert_eq!(count(&ws), 1);
+
+        // A script that does change the outline is one step.
+        ws.select("0");
+        ws.active_doc_mut().unwrap().outline.set_body(&[0], "c.p.insertAfter('made'); c.p.insertAfter('too');".into()).unwrap();
+        ws.run_script("").unwrap();
+        assert_eq!(count(&ws), 3);
+        ws.run_command("undo").unwrap();
+        assert_eq!(count(&ws), 1);
+    }
+
+    #[test]
+    fn a_python_script_that_does_not_end_is_stopped() {
+        if std::process::Command::new("python3").arg("--version").output().map(|o| !o.status.success()).unwrap_or(true) {
+            return; // No Python here: nothing to run the script with.
+        }
+        let mut ws = Workspace::new();
+        ws.new_outline();
+        ws.python_seconds = 0.5;
+        ws.active_doc_mut().unwrap().outline.set_body(&[0], "@language python\np.h = 'never'\nwhile True:\n    pass\n".into()).unwrap();
+        ws.select("0");
+        let started = std::time::Instant::now();
+        let err = ws.run_script("").unwrap_err();
+        assert!(err.contains("stopped"), "{err}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+        assert_ne!(ws.active_doc().unwrap().outline.node_at(&[0]).unwrap().headline, "never");
+    }
+
+    /// A new outline in a directory of its own, with an `@file` node of one child at `[0]`.
+    fn outline_with_file(tag: &str, file: &str, root_body: &str, child: (&str, &str)) -> (Workspace, PathBuf, String) {
+        let dir = std::env::temp_dir().join(format!("leo_nsh_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut ws = Workspace::new();
+        ws.new_outline();
+        let o = &mut ws.active_doc_mut().unwrap().outline;
+        o.set_headline(&[0], format!("@file {file}")).unwrap();
+        o.set_body(&[0], root_body.into()).unwrap();
+        let c = o.insert_child(&[0], child.0).unwrap();
+        o.set_body(&c, child.1.into()).unwrap();
+        let leo = dir.join("t.leo").to_str().unwrap().to_string();
+        ws.save_active(Some(&leo)).unwrap();
+        (ws, dir, leo)
+    }
+
+    #[test]
+    fn a_tree_kept_in_the_leo_file_is_not_replaced_by_its_older_file() {
+        let (mut ws, dir, leo) = outline_with_file("kept_tree", "c.py", "@language python\n@others\n", ("c1", "y = 1\n"));
+        let on_disk = std::fs::read_to_string(dir.join("c.py")).unwrap();
+
+        // The tree changes so that its file cannot be written (no @others reaches the child):
+        // the save keeps the whole tree in the .leo file.
+        {
+            let o = &mut ws.active_doc_mut().unwrap().outline;
+            o.set_body(&[0], "@language python\n".into()).unwrap();
+            o.set_body(&[0, 0], "y = 2  # newer\n".into()).unwrap();
+        }
+        ws.save_active(None).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("c.py")).unwrap(), on_disk);
+
+        // Opened again, the outline has what was saved, not what the older file says, and says so.
+        let mut again = Workspace::new();
+        again.open_file(&leo).unwrap();
+        let body = |ws: &Workspace, pos: &[usize]| ws.active_doc().unwrap().outline.node_at(pos).unwrap().body.clone();
+        assert_eq!(body(&again, &[0, 0]), "y = 2  # newer\n");
+        assert_eq!(body(&again, &[0]), "@language python\n");
+        assert!(again.logs.iter().any(|l| l.text.contains("kept the outline's own tree of @file c.py")), "{:?}", again.logs.iter().map(|l| &l.text).collect::<Vec<_>>());
+        assert!(!again.active_doc().unwrap().outline.changed);
+
+        // Saved once more, it is still all there, and the file is still not written over.
+        again.save_active(None).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("c.py")).unwrap(), on_disk);
+        let mut third = Workspace::new();
+        third.open_file(&leo).unwrap();
+        assert_eq!(body(&third, &[0, 0]), "y = 2  # newer\n");
+
+        // The user can still take the file: refresh-from-disk.
+        third.select("0");
+        third.run_command("refresh-from-disk").unwrap();
+        assert_eq!(body(&third, &[0, 0]), "y = 1\n");
+        assert_eq!(body(&third, &[0]), "@language python\n@others\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_tree_that_its_file_holds_is_read_from_the_file_as_ever() {
+        // The usual case: the .leo file holds no tree for the @file node, and the file is read.
+        let (_, dir, leo) = outline_with_file("thin_tree", "d.py", "@language python\n@others\n", ("d1", "y = 1\n"));
+        assert!(!std::fs::read_to_string(&leo).unwrap().contains("d1"));
+        let text = std::fs::read_to_string(dir.join("d.py")).unwrap();
+        std::fs::write(dir.join("d.py"), text.replace("y = 1", "y = 3  # outside")).unwrap();
+        let mut again = Workspace::new();
+        again.open_file(&leo).unwrap();
+        assert_eq!(again.active_doc().unwrap().outline.node_at(&[0, 0]).unwrap().body, "y = 3  # outside\n");
+        assert!(!again.logs.iter().any(|l| l.text.contains("kept the outline's own tree")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_external_file_that_starts_with_a_byte_order_mark_is_read() {
+        let (_, dir, leo) = outline_with_file("bom", "m.py", "@language python\n@others\n", ("m1", "y = 1\n"));
+        let text = std::fs::read_to_string(dir.join("m.py")).unwrap();
+        std::fs::write(dir.join("m.py"), format!("\u{feff}{}", text.replace("y = 1", "y = 5"))).unwrap();
+        let mut again = Workspace::new();
+        again.open_file(&leo).unwrap();
+        let o = &again.active_doc().unwrap().outline;
+        assert_eq!(o.node_at(&[0]).unwrap().body, "@language python\n@others\n");
+        assert_eq!(o.node_at(&[0, 0]).unwrap().body, "y = 5\n");
+        assert!(!again.logs.iter().any(|l| l.kind == "error"), "{:?}", again.logs.iter().map(|l| &l.text).collect::<Vec<_>>());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cweb_file_reads_back_as_it_was_written() {
+        // The comment delimiter of cweb ends in '@', so every other '@' of a sentinel is written
+        // twice: reading takes the second one away again.
+        let (ws, dir, leo) = outline_with_file("cweb", "x.w", "@language cweb\n@others\n", ("@ a section @ two", "int x;\n@ text\n"));
+        let file = std::fs::read_to_string(dir.join("x.w")).unwrap();
+        assert!(file.contains("@q@@@@language cweb@>\n"), "{file}");
+        assert!(file.contains("** @@ a section @@ two@>\n"), "{file}");
+        let mut again = Workspace::new();
+        again.open_file(&leo).unwrap();
+        let (was, now) = (&ws.active_doc().unwrap().outline, &again.active_doc().unwrap().outline);
+        for pos in [&[0usize][..], &[0, 0]] {
+            assert_eq!(now.node_at(pos).unwrap().headline, was.node_at(pos).unwrap().headline);
+            assert_eq!(now.node_at(pos).unwrap().body, was.node_at(pos).unwrap().body);
+        }
+        // And writing it again gives the same file: nothing grows with each round.
+        again.run_command("write-at-file-nodes").unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("x.w")).unwrap(), file);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_imported_file_is_the_file_its_node_stands_for() {
+        let dir = std::env::temp_dir().join(format!("leo_nsh_import_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let code = "import os\n\ndef a():\n    return 1\n\ndef b():\n    return 2\n";
+        let guide = "## Setup\n\ntext\n\n    # install\n\n#### Deep\n\nmore\n";
+        std::fs::write(dir.join("src/c.py"), code).unwrap();
+        std::fs::write(dir.join("src/README.md"), guide).unwrap();
+
+        let mut ws = Workspace::new();
+        ws.new_outline();
+        let leo = dir.join("t.leo");
+        ws.save_active(Some(leo.to_str().unwrap())).unwrap();
+        for name in ["c.py", "README.md"] {
+            ws.select("0");
+            ws.run_command(&format!("import-file {}", dir.join("src").join(name).display())).unwrap();
+        }
+        let heads: Vec<String> = {
+            let o = &ws.active_doc().unwrap().outline;
+            o.node_at(&[0]).unwrap().children.iter().map(|g| o.nodes[g].headline.clone()).collect()
+        };
+        assert_eq!(heads, ["@clean src/c.py", "@auto-md src/README.md"]);
+
+        // The save has nothing to complain about, leaves both files as they were, and makes no
+        // second file beside the outline.
+        let before = ws.logs.len();
+        ws.save_active(None).unwrap();
+        let errors: Vec<&str> = ws.logs[before..].iter().filter(|l| l.kind == "error").map(|l| l.text.as_str()).collect();
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(std::fs::read_to_string(dir.join("src/c.py")).unwrap(), code);
+        assert_eq!(std::fs::read_to_string(dir.join("src/README.md")).unwrap(), guide);
+        assert!(!dir.join("c.py").exists() && !dir.join("README.md").exists());
+
+        // A change in the outline goes to the file that was imported.
+        let (first, _) = {
+            let o = &ws.active_doc().unwrap().outline;
+            let pos = vec![0, 0, 0];
+            (pos.clone(), o.node_at(&pos).unwrap().body.clone())
+        };
+        let body = ws.active_doc().unwrap().outline.node_at(&first).unwrap().body.replace("return 1", "return 100");
+        ws.active_doc_mut().unwrap().outline.set_body(&first, body).unwrap();
+        ws.save_active(None).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("src/c.py")).unwrap(), code.replace("return 1", "return 100"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

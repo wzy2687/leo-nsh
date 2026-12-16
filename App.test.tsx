@@ -531,3 +531,103 @@ test("close: an outline with nothing to save closes without a question", async (
   await app.waitUntil(() => app.window("main").state() === null);
   expect(asked).toEqual([]);
 });
+
+test("nav: a result goes to its node, also after the outline changed or another one is shown", async () => {
+  const app = await openDesktop();
+  await app.press("id:tab-nav");
+  await app.type("id:nav-input", "greet\n");
+  const rows = app.count("id:nav-row");
+  expect(rows > 0).toBe(true);
+  await app.press("id:nav-row >> nth=0");
+  const body = app.value("id:body-editor");
+  expect(body).toMatch("greet");
+
+  // A node goes in at the top: every place the list has is one too high now.
+  await app.type("id:minibuffer-input", "goto-first-node\n");
+  await app.type("id:minibuffer-input", "insert-node\n");
+  expect(app.value("id:body-editor")).toBe("");
+  await app.press("id:nav-row >> nth=0");
+  expect(app.value("id:body-editor")).toBe(body);
+
+  // The node is deleted: the result says so, and no other node is selected in its place.
+  await app.type("id:minibuffer-input", "delete-node\n");
+  const after = app.value("id:body-editor");
+  await app.press("id:nav-row >> nth=0");
+  expect(app.texts().some((t) => t.includes("is no longer in the outline"))).toBe(true);
+  expect(app.value("id:body-editor")).toBe(after);
+
+  // Another outline has none of these results.
+  await app.clear("id:nav-input");
+  await app.type("id:nav-input", "Welcome\n");
+  expect(app.count("id:nav-row") > 0).toBe(true);
+  await app.press("id:btn-new");
+  expect(app.count("id:nav-row")).toBe(0);
+});
+
+test("shortcuts: with Settings in front they leave the outline alone, and the close key closes Settings", async () => {
+  const app = await openMac();
+  await app.press("id:btn-settings");
+  await app.waitUntil(() => app.window("settings").state()?.focused === true);
+  // Once the window has drawn all it shows, what is on screen stays as it is.
+  await app.wait(400);
+  const before = app.texts();
+  await app.keyboard.press("mod+i");
+  await app.keyboard.press("mod+b");
+  await app.wait(150);
+  expect(app.count("id:inline-headline-input")).toBe(0);
+  expect(app.texts()).toEqual(before);
+
+  // The key that opens the shortcuts' list is not about the outline: it works from here, and
+  // the key that closes an outline closes the window in front, and only that one.
+  await app.keyboard.press("f1");
+  await app.waitUntil(() => app.windowIds().includes("shortcuts"));
+  await app.waitUntil(() => app.window("shortcuts").state()?.focused === true);
+  await app.keyboard.press("mod+w");
+  await app.waitUntil(() => !app.windowIds().includes("shortcuts"));
+  expect(app.windowIds()).toEqual(["main", "settings"]);
+  await app.window("settings").pressClose();
+
+  await app.press("id:btn-settings");
+  await app.waitUntil(() => app.window("settings").state()?.focused === true);
+  await app.keyboard.press("mod+w");
+  await app.waitUntil(() => !app.windowIds().includes("settings"));
+  expect(app.windowIds()).toEqual(["main"]);
+  expect(app.dialogs()).toEqual([]);
+
+  // Back in the outline's window, the same keys are the outline's again.
+  await app.keyboard.press("mod+i");
+  await app.waitFor("id:inline-headline-input");
+});
+
+test("settings: every command's keys can be recorded, and a theme is read past comments and @import", async () => {
+  const app = await openMac();
+  await app.press("id:btn-settings");
+  await app.press("id:settings-page-shortcuts");
+  // Each command is listed once: one recorder opens for it.
+  expect(app.count("id:record-focusFind")).toBe(1);
+  await app.press("id:record-focusFind");
+  await app.waitFor("id:shortcut-recorder");
+  expect(app.count("id:shortcut-recorder")).toBe(1);
+  await app.keyboard.press("mod+b");
+  await app.waitUntil(() => storedSettings(app).shortcuts?.focusFind !== undefined);
+  expect(storedSettings(app).shortcuts?.focusFind).toEqual(["mod+alt+f", "mod+b"]);
+  expect(app.count("id:shortcut-recorder")).toBe(0);
+  // A key whose command cannot run just now (Save, with nothing to save) is taken too.
+  await app.press("id:record-focusFind");
+  await app.waitFor("id:shortcut-recorder");
+  await app.keyboard.press("mod+s");
+  await app.waitUntil(() => storedSettings(app).shortcuts?.focusFind?.length === 3);
+  expect(storedSettings(app).shortcuts?.focusFind).toEqual(["mod+alt+f", "mod+b", "mod+s"]);
+
+  await app.press("id:settings-page-appearance");
+  await app.type(
+    "id:theme-text",
+    '@import "tailwindcss";\n/* Light { not: a rule } */\n:root { --background: #112233; /* the page */ --foreground: #f0f0f0; }\n/* Dark */\n.dark { --background: #000000; }',
+  );
+  await app.type("id:theme-name", "Commented");
+  await app.press("id:theme-add");
+  await app.waitUntil(() => app.viewStyle("id:workbench")?.backgroundColor === "#112233ff");
+  const theme = storedSettings(app).customThemes?.find((t) => t.id === "custom-commented");
+  expect(theme?.light).toEqual({ background: "#112233", foreground: "#f0f0f0" });
+  expect(theme?.dark).toEqual({ background: "#000000" });
+});

@@ -1,14 +1,26 @@
 import { effect } from "nsh";
 import { Menu, type MenuItem } from "nsh/desktop";
-import { keysOf, runShortcut, type ShortcutName } from "./shortcuts";
+import { keysOf, recorderWaits, runShortcut, runsAnywhere, type ShortcutName, windowInFront } from "./shortcuts";
 import { displayName, store } from "./store";
 
 const separator: MenuItem = { type: "separator" };
 
+/** Another window than the outline's has the focus: the outline's commands are off (as read by `build`). */
+let away = false;
+/** The settings wait for a key to record: every command's key must reach them (as read by `build`). */
+let recording = false;
+
 function command(label: string, name: ShortcutName, disabled = false): MenuItem {
   const keys: string | undefined = keysOf(name)[0];
   const when = keys && /(^|\+)(ctrl|mod)(\+|$)/.test(keys) ? "always" : "auto";
-  return { label, shortcut: keys, when, disabled, onSelect: () => runShortcut(name) };
+  const onSelect = () => runShortcut(name);
+  // While a key is recorded every item is on: a dimmed item keeps its key to itself, and the
+  // key of a command that cannot run just now (Save, with nothing to save) could not be taken.
+  // `runShortcut` hands the key to the recorder instead of running the command.
+  if (recording) return { label, shortcut: keys, when, onSelect };
+  // With another window in front the outline's commands are dimmed, and have no key.
+  if (away && !runsAnywhere(name)) return { label, disabled: true };
+  return { label, shortcut: keys, when, disabled, onSelect };
 }
 
 function leo(label: string, action: string, disabled = false): MenuItem {
@@ -16,7 +28,12 @@ function leo(label: string, action: string, disabled = false): MenuItem {
 }
 
 function build(): MenuItem[] {
-  const idle = store.files().length === 0;
+  // The menu is about the window in front: with Settings or Keyboard Shortcuts there, the
+  // outline's commands are dimmed and the key that closes an outline closes that window.
+  const front = windowInFront();
+  recording = recorderWaits();
+  away = front !== null;
+  const idle = away || store.files().length === 0;
   const noNode = idle || store.selectedId() === null;
   const tab = store.lowerTab();
   return [
@@ -41,7 +58,7 @@ function build(): MenuItem[] {
         command("Open…", "openOutline", false),
         {
           label: "Open Recent",
-          disabled: store.recentFiles().length === 0,
+          disabled: away || store.recentFiles().length === 0,
           submenu: store.recentFiles().map(
             (path): MenuItem => ({ label: displayName(path), onSelect: () => store.openFile(path) }),
           ),
@@ -59,7 +76,9 @@ function build(): MenuItem[] {
           onSelect: () => void store.refreshFromDiskWithPrompt(),
         },
         separator,
-        command("Close Outline", "closeOutline", idle),
+        front
+          ? { label: "Close Window", shortcut: keysOf("closeOutline")[0], when: "always", onSelect: () => runShortcut("closeOutline") }
+          : command("Close Outline", "closeOutline", idle),
       ],
     },
     {
@@ -189,6 +208,7 @@ function build(): MenuItem[] {
         {
           label: "Composed Preview",
           checked: tab === "preview",
+          disabled: away,
           onSelect: () => {
             store.lowerTab.set("preview");
             store.composedPreview.set(store.engine.composeScript(""));

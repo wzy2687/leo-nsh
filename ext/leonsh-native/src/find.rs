@@ -393,13 +393,28 @@ pub fn replace_all(outline: &mut Outline, opts: &SearchOptions, replacement: &st
                 }
             }
             if opts.search_body {
-                let n = re.find_iter(&node.body).count();
-                if n > 0 {
-                    node.body = if opts.regexp {
-                        re.replace_all(&node.body, replacement).into_owned()
+                // Line by line, as Find goes: what a pattern says of a line's start or end
+                // holds for every line, and no match takes a line end with it.
+                let mut body = String::with_capacity(node.body.len());
+                let mut n = 0usize;
+                for whole in node.body.split_inclusive('\n') {
+                    let text = whole.strip_suffix('\n').unwrap_or(whole);
+                    let text = text.strip_suffix('\r').unwrap_or(text);
+                    let here = re.find_iter(text).count();
+                    if here == 0 {
+                        body.push_str(whole);
+                        continue;
+                    }
+                    n += here;
+                    if opts.regexp {
+                        body.push_str(&re.replace_all(text, replacement));
                     } else {
-                        re.replace_all(&node.body, regex::NoExpand(replacement)).into_owned()
-                    };
+                        body.push_str(&re.replace_all(text, regex::NoExpand(replacement)));
+                    }
+                    body.push_str(&whole[text.len()..]);
+                }
+                if n > 0 {
+                    node.body = body;
                     total += n;
                     node_changed = true;
                 }
@@ -714,5 +729,29 @@ mod tests {
         assert!(replace_one_in_selected(&mut o, &opts, "b$1", Some("0:2:5")));
         assert_eq!(o.node_at(&[0]).unwrap().body, "bat concat bat\r\nlast bat");
         assert!(!replace_one_in_selected(&mut o, &opts, "b$1", None));
+    }
+
+    #[test]
+    fn replace_all_goes_line_by_line_as_find_does() {
+        let mut o = Outline::new_empty();
+        o.set_body(&[0], "TODO a\nkeep\nTODO b\r\nx;  \ny;".into()).unwrap();
+        let mut opts = plain("^TODO");
+        opts.regexp = true;
+        opts.search_headline = false;
+        // What Find shows is what Replace All changes: the start of every line, not of the body.
+        assert_eq!(search_all(&o, &opts).len(), 2);
+        assert_eq!(replace_all(&mut o, &opts, "DONE"), 2);
+        assert_eq!(o.node_at(&[0]).unwrap().body, "DONE a\nkeep\nDONE b\r\nx;  \ny;");
+
+        // The end of a line, also of one that ends in CR LF and of the last one without an end.
+        opts.query = r"[b;]$".into();
+        assert_eq!(search_all(&o, &opts).len(), 2);
+        assert_eq!(replace_all(&mut o, &opts, "!"), 2);
+        assert_eq!(o.node_at(&[0]).unwrap().body, "DONE a\nkeep\nDONE !\r\nx;  \ny!");
+
+        // A match does not take the line end with it.
+        opts.query = r";\s*".into();
+        assert_eq!(replace_all(&mut o, &opts, ","), 1);
+        assert_eq!(o.node_at(&[0]).unwrap().body, "DONE a\nkeep\nDONE !\r\nx,\ny!");
     }
 }

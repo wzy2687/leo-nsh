@@ -28,6 +28,10 @@ Outlines and external files go both ways between Leo NSH and Leo (Python):
 - What Leo NSH writes, Leo reads with the same nodes, headlines, bodies and gnxs.
 - A file that cannot be written whole (an orphan node, an undefined section) is not written, as in Leo; the log says why, and the `.leo` file keeps the tree.
 - A save never replaces an external file that was changed outside since it was read: the log names it, and `refresh-from-disk` or `write-selected-at-file` settles which side wins.
+- When the `.leo` file holds the tree of an `@file` node (because its file could not be written) and the file on disk says something else, opening the outline keeps the tree and says so; the same two commands settle it.
+- `.leo` files with Windows line ends, external files that start with a byte order mark, and `@file` nodes in `cweb` are read as Leo reads them.
+- A node's user attributes (uAs) are kept, and go between `.leo` and `.leojs`: plain values (text, numbers, lists, dicts) as JSON in `uas`, anything else as the hex the `.leo` file had, under `leonsh_pickled`.
+- `@auto-md` writes back the file it read: a heading's level is its depth in the outline, with Leo's `placeholder level N` nodes where the file skips a level. `import-file` makes a node for the file where it is (`@clean sub/x.py`; Markdown as `@auto-md`).
 
 Not carried over from Leo: Python scripts and plugins (below), `@shadow`, `@asis`, and Leo's settings files beyond the `@settings` tree of the outline itself. `@auto` uses simpler importers than Leo's.
 
@@ -59,7 +63,7 @@ return p.children().length; // a returned value goes to the log
 - `g`: `es()`, `note()`, `warning()`, `error()`, `readFile()`, `writeFile()`, `listDir()`, `os_path_exists()`, `os_path_join()`, `os_path_basename()`, `os_path_dirname()`, `shell(cmd, seconds)` (gets no input; stopped after 60 seconds unless `seconds` says otherwise, 0: never), `execute_shell_commands()`, `findNodeAnywhere(c, h)`, `splitLines()`
 - also `print()`, `log()` and `console.log()`
 
-Everything a script changes is one undo step. `@button` and `@command` nodes run the same way. A node that says `@language python` is handed to `python3` (or the program the `python_path` setting names) with a small `g`/`c`/`p` stand-in, if the machine has one; nothing else uses Python.
+Everything a script changes is one undo step. `@button` and `@command` nodes run the same way. A node that says `@language python` is handed to `python3` (or the program the `python_path` setting names) with a small `g`/`c`/`p` stand-in, if the machine has one; nothing else uses Python. A Python script that is not done after 120 seconds is stopped, and nothing it did is taken.
 
 ## Settings and themes
 

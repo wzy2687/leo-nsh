@@ -9,6 +9,7 @@ pub mod leojs;
 pub mod model;
 pub mod script;
 pub mod sentinels;
+pub mod ua;
 pub mod undo;
 pub mod workspace;
 pub mod xml;
@@ -147,6 +148,12 @@ impl LeoEngine {
     /// Expands all ancestors of `pos_id` and selects it.
     pub fn reveal_and_select(&mut self, pos_id: String) {
         self.ws.reveal_and_select(&pos_id);
+    }
+
+    /// Selects the node `gnx` that a list of results had at `pos_id`: there, or where it is now.
+    /// Returns "here", "moved" or "gone".
+    pub fn reveal_node(&mut self, pos_id: String, gnx: String) -> String {
+        self.ws.reveal_node(&pos_id, &gnx).to_string()
     }
 
     /// Jumps to the first occurrence of `gnx` in the active outline.

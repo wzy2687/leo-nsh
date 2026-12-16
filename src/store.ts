@@ -291,6 +291,9 @@ export class LeoStore {
     settings.setOutlineSettings(next.outlineSettings ?? {});
     this.state.set(next);
     this.syncSession(next, forceBodyReset);
+    // The Nav tab's results are of the outline they were found in: another one has none of them.
+    const active = next.files.find((f) => f.active)?.id ?? null;
+    if (this.navFile !== null && this.navFile !== active) this.clearNav();
     if (this.lowerTab() === "preview") {
       this.composedPreview.set(this.engine.composeScript(""));
     }
@@ -701,15 +704,32 @@ export class LeoStore {
   }
 
   // ---- Nav tab ----
+  /** The outline the Nav tab's results are from, and how to make them again. */
+  private navFile: number | null = null;
+  private navAgain: (() => void) | null = null;
+
+  private clearNav() {
+    this.navFile = null;
+    this.navAgain = null;
+    this.navEntries.set([]);
+    this.navMessage.set("");
+    this.navActiveKey.set(null);
+  }
+
+  private navFrom(again: () => void) {
+    this.navFile = this.state().files.find((f) => f.active)?.id ?? null;
+    this.navAgain = again;
+  }
+
   navSearch(query: string, includeBodies: boolean) {
     const q = query.trim();
     if (!q) {
-      this.navEntries.set([]);
-      this.navMessage.set("");
+      this.clearNav();
       return;
     }
     const raw = this.engine.navSearchJson(q, includeBodies, this.navScope());
     const entries = JSON.parse(raw) as NavEntryDto[];
+    this.navFrom(() => this.navSearch(query, includeBodies));
     this.navEntries.set(entries);
     this.navMessage.set(
       entries.length === 0
@@ -721,22 +741,41 @@ export class LeoStore {
   navList(kind: "marked" | "changed" | "history") {
     const raw = this.engine.navListJson(kind);
     const entries = JSON.parse(raw) as NavEntryDto[];
+    this.navFrom(() => this.navList(kind));
     this.navEntries.set(entries);
     const label = kind === "marked" ? "marked" : kind === "changed" ? "changed" : "visited";
     this.navMessage.set(entries.length === 0 ? `No ${label} nodes` : `${entries.length} ${label} node${entries.length === 1 ? "" : "s"}`);
   }
 
+  /**
+   * Goes to the node of a result. The outline may have changed since the list was made, so the
+   * result names its node (the gnx), not a place: a node that moved is found where it is now,
+   * and one that is gone is said to be gone instead of another node being selected in its place.
+   */
   navGoTo(entry: NavEntryDto) {
     this.takeRename();
+    const again = this.navAgain;
+    const found = this.engine.revealNode(entry.pos_id, entry.gnx);
+    if (found === "gone") {
+      again?.();
+      this.navMessage.set(`"${entry.text.trim()}" is no longer in the outline. The list is made again.`);
+      return;
+    }
     this.navActiveKey.set(entry.key);
-    this.engine.revealAndSelect(entry.pos_id);
     this.refresh();
-    if (entry.kind === "body" && entry.line > 0) {
+    const line = entry.kind === "body" && entry.line > 0 ? this.localBodyText.split("\n")[entry.line - 1] : undefined;
+    // The line of a match in the body is shown while the body still has that much of it.
+    if (line !== undefined && line.length >= entry.column + entry.len) {
       this.reveal.set({
         gnx: entry.gnx,
         anchor: { line: entry.line - 1, column: entry.column },
         head: { line: entry.line - 1, column: entry.column + Math.max(entry.len, 1) },
       });
+    }
+    // The list has places that are no longer right: made again, its other rows are right too.
+    if (found === "moved" || (entry.kind === "body" && line === undefined)) {
+      again?.();
+      this.navActiveKey.set(entry.key);
     }
   }
 

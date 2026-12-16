@@ -7,6 +7,16 @@ use std::collections::{HashMap, HashSet};
 
 /// Parses a `.leo` XML string into an [`Outline`].
 pub fn parse_leo_xml(xml: &str) -> Result<Outline, String> {
+    // XML says that a reader takes CR LF and a lone CR as one line end (2.11), and Leo's reader
+    // does; this one's does not, so it is done first. A body that kept its CRs would have no
+    // line that ends as a directive or a section reference must.
+    let normalized;
+    let xml = if xml.contains('\r') {
+        normalized = xml.replace("\r\n", "\n").replace('\r', "\n");
+        normalized.as_str()
+    } else {
+        xml
+    };
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
 
@@ -453,5 +463,22 @@ mod tests {
         o.insert_node(&[0], "@settings").unwrap();
         o.insert_child(&[1], "@string stylesheet = ekr_test.xsl type=\"text/xsl\"").unwrap();
         assert!(write_leo_xml(&o).unwrap().contains("<?xml-stylesheet ekr_test.xsl type=\"text/xsl\" ?>\n"));
+    }
+
+    #[test]
+    fn line_ends_of_a_leo_file_are_read_as_xml_says() {
+        let mut o = Outline::new_empty();
+        o.set_headline(&[0], "node".into()).unwrap();
+        o.set_body(&[0], "line one\n<< sec >>\n@\ndoc\n@c\nlast".into()).unwrap();
+        let unix = write_leo_xml(&o).unwrap();
+        assert!(!unix.contains('\r'));
+        for file in [unix.replace('\n', "\r\n"), unix.replace('\n', "\r")] {
+            let back = parse_leo_xml(&file).unwrap();
+            assert_eq!(back.node_at(&[0]).unwrap().body, "line one\n<< sec >>\n@\ndoc\n@c\nlast");
+            assert_eq!(back.node_at(&[0]).unwrap().headline, "node");
+        }
+        // A CR that the file writes as a character reference is the user's own, and stays.
+        let kept = parse_leo_xml(&unix.replace("line one", "line&#13;one")).unwrap();
+        assert_eq!(kept.node_at(&[0]).unwrap().body, "line\rone\n<< sec >>\n@\ndoc\n@c\nlast");
     }
 }

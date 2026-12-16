@@ -3,12 +3,26 @@
 use crate::model::{Outline, PosPath};
 use std::path::Path;
 
-/// Imports Markdown text into nested child nodes under `root_gnx` by ATX heading level (`#`, `##`, ...).
+/// The headline of a node that stands for a heading level the file skips (Leo's
+/// `Importer.create_placeholders`): `# A` then `### B` puts B under one, so that B is still at
+/// depth 3 and is written with three hashes again. Such a node is not written itself.
+fn placeholder_headline(level: usize) -> String {
+    format!("placeholder level {level}")
+}
+
+fn is_placeholder(headline: &str) -> bool {
+    headline
+        .strip_prefix("placeholder level ")
+        .is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit()))
+}
+
+/// Imports Markdown text into nested child nodes under `root_gnx` by ATX heading level (`#`, `##`, ...),
+/// as Leo's markdown importer does: a node's depth below the root is its heading's level.
 /// Respects fenced code blocks (` ``` ` / `~~~`) so `#` comments inside code are never split.
 pub fn import_markdown_into(outline: &mut Outline, root_gnx: &str, content: &str) -> usize {
     let mut preamble = Vec::new();
-    // Stack of (heading_level, gnx)
-    let mut stack: Vec<(usize, String)> = Vec::new();
+    // The node of each level above the line being read; the root is level 0.
+    let mut stack: Vec<String> = vec![root_gnx.to_string()];
     let mut active_gnx: Option<String> = None;
     let mut in_fence = false;
     let mut created = 0usize;
@@ -16,6 +30,13 @@ pub fn import_markdown_into(outline: &mut Outline, root_gnx: &str, content: &str
     if let Some(root) = outline.nodes.get_mut(root_gnx) {
         root.children.clear();
     }
+    let add_child = |outline: &mut Outline, parent: &str, headline: String| -> String {
+        let child = outline.alloc_node(headline, "");
+        if let Some(parent) = outline.nodes.get_mut(parent) {
+            parent.children.push(child.clone());
+        }
+        child
+    };
 
     for line in content.lines() {
         let trimmed = line.trim_start();
@@ -24,23 +45,18 @@ pub fn import_markdown_into(outline: &mut Outline, root_gnx: &str, content: &str
         }
 
         if !in_fence {
-            if let Some((level, title)) = parse_atx_heading(trimmed) {
-                while let Some(&(top_lvl, _)) = stack.last() {
-                    if top_lvl >= level {
-                        stack.pop();
-                    } else {
-                        break;
-                    }
+            // A heading starts its line (Leo's `md_hash_pattern`): indented, it is text, a line
+            // of code that happens to start with a hash.
+            if let Some((level, title)) = parse_atx_heading(line) {
+                stack.truncate(level);
+                while stack.len() < level {
+                    let parent = stack[stack.len() - 1].clone();
+                    let placeholder = add_child(outline, &parent, placeholder_headline(stack.len()));
+                    stack.push(placeholder);
                 }
-                let child_gnx = outline.alloc_node(title, "");
-                let parent_gnx = stack
-                    .last()
-                    .map(|(_, g)| g.clone())
-                    .unwrap_or_else(|| root_gnx.to_string());
-                if let Some(parent) = outline.nodes.get_mut(&parent_gnx) {
-                    parent.children.push(child_gnx.clone());
-                }
-                stack.push((level, child_gnx.clone()));
+                let parent = stack[stack.len() - 1].clone();
+                let child_gnx = add_child(outline, &parent, title);
+                stack.push(child_gnx.clone());
                 active_gnx = Some(child_gnx);
                 created += 1;
                 continue;
@@ -69,16 +85,19 @@ pub fn import_markdown_into(outline: &mut Outline, root_gnx: &str, content: &str
     created
 }
 
-fn parse_atx_heading(trimmed: &str) -> Option<(usize, String)> {
-    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+/// The level and the text of a heading line: one to six hashes at the start of the line, then
+/// a blank. The text is kept as it is but for the blanks around it (also hashes that close
+/// it), so that it is written back as it was.
+fn parse_atx_heading(line: &str) -> Option<(usize, String)> {
+    let hashes = line.bytes().take_while(|&b| b == b'#').count();
     if hashes == 0 || hashes > 6 {
         return None;
     }
-    let rest = &trimmed[hashes..];
+    let rest = &line[hashes..];
     if !rest.starts_with(' ') && !rest.starts_with('\t') {
         return None;
     }
-    let title = rest.trim().trim_end_matches('#').trim();
+    let title = rest.trim();
     if title.is_empty() {
         None
     } else {
@@ -108,8 +127,12 @@ fn emit_md_node(outline: &Outline, gnx: &str, level: usize, out: &mut String) {
     let Some(node) = outline.nodes.get(gnx) else {
         return;
     };
-    let hashes = "#".repeat(level.clamp(1, 6));
-    out.push_str(&format!("{hashes} {}\n", node.headline.trim()));
+    // A placeholder stands for a level the file skips, and Leo's `!Declarations` node for the
+    // text before the first heading: neither has a heading line of its own (Leo's writer).
+    if !is_placeholder(&node.headline) && node.headline != "!Declarations" {
+        let hashes = "#".repeat(level.clamp(1, 6));
+        out.push_str(&format!("{hashes} {}\n", node.headline.trim()));
+    }
     if !node.body.is_empty() {
         out.push_str(&node.body);
         if !node.body.ends_with('\n') {
@@ -238,24 +261,44 @@ fn detect_top_level_decl(ext: &str, line: &str) -> Option<String> {
     }
 }
 
-/// Imports a single file from disk as a `@clean <filename>` child under `parent_pos`.
+/// Imports a single file from disk as a child under `parent_pos`, named by its file name: an
+/// `@clean` node, or `@auto-md` for Markdown (its headings become nodes that hold no heading
+/// line of their own, which only `@auto-md` writes back).
 pub fn import_file(outline: &mut Outline, parent_pos: &[usize], path: &Path) -> Result<PosPath, String> {
-    let content = std::fs::read_to_string(path)
-        .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
-    let name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("imported.txt");
+    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("imported.txt").to_string();
+    import_file_as(outline, parent_pos, path, &name)
+}
+
+/// As `import_file`, with `shown` as the path the node's headline gives: what leads from the
+/// directory the node's files are in to the file, so that the node stands for that very file.
+pub fn import_file_as(outline: &mut Outline, parent_pos: &[usize], path: &Path, shown: &str) -> Result<PosPath, String> {
+    let content = crate::atfile::read_text(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_lowercase();
+    let kind = if matches!(ext.as_str(), "md" | "markdown") { "@auto-md" } else { "@clean" };
 
-    let node_pos = outline.insert_child(parent_pos, &format!("@clean {name}"))?;
+    let node_pos = outline.insert_child(parent_pos, &format!("{kind} {shown}"))?;
     let node_gnx = outline.gnx_at(&node_pos).ok_or("Missing node")?.to_string();
     import_code_into(outline, &node_gnx, &ext, &content);
     Ok(node_pos)
+}
+
+/// The way from the directory `base` to `file`, with `/` between its parts: `sub/a.py`,
+/// `../other/a.py`. `None` when there is none (another drive) or the two cannot be looked up.
+pub fn relative_path(base: &Path, file: &Path) -> Option<String> {
+    let base = std::fs::canonicalize(base).ok()?;
+    let file = std::fs::canonicalize(file).ok()?;
+    let (b, f): (Vec<_>, Vec<_>) = (base.components().collect(), file.components().collect());
+    let common = b.iter().zip(&f).take_while(|(x, y)| x == y).count();
+    if common == 0 {
+        return None;
+    }
+    let mut parts: Vec<String> = vec!["..".to_string(); b.len() - common];
+    parts.extend(f[common..].iter().map(|c| c.as_os_str().to_string_lossy().into_owned()));
+    Some(parts.join("/"))
 }
 
 const IGNORED_DIRS: &[&str] = &[
@@ -384,6 +427,45 @@ mod tests {
         let count = recursive_import(&mut o, &[0], &dir).unwrap();
         assert_eq!(count, 2);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_markdown_writes_back_the_file_it_read() {
+        // A file that starts below level 1, skips a level, has a line of code that starts with
+        // a hash, a heading closed by hashes and one that only looks like one.
+        let md = "Intro\n\n## Setup\n\ntext\n\n    # install\n\n#### Deep\n\nmore\n\n# Top ##\n#hashtag, not a heading\n### Third\nend\n";
+        let mut o = Outline::new_empty();
+        o.set_headline(&[0], "@auto-md guide.md".into()).unwrap();
+        let root = o.gnx_at(&[0]).unwrap().to_string();
+        assert_eq!(import_markdown_into(&mut o, &root, md), 4);
+        assert_eq!(compose_auto_markdown(&o, &root), md);
+
+        // Each heading is as deep in the tree as its level says, under placeholders where the
+        // file skips levels (as Leo imports it).
+        let head = |pos: &[usize]| o.node_at(pos).unwrap().headline.clone();
+        assert_eq!(head(&[0, 0]), "placeholder level 1");
+        assert_eq!(head(&[0, 0, 0]), "Setup");
+        assert!(o.node_at(&[0, 0, 0]).unwrap().body.contains("    # install\n"));
+        assert_eq!(head(&[0, 0, 0, 0]), "placeholder level 3");
+        assert_eq!(head(&[0, 0, 0, 0, 0]), "Deep");
+        assert_eq!(head(&[0, 1]), "Top ##");
+        assert_eq!(head(&[0, 1, 0]), "placeholder level 2");
+        assert_eq!(head(&[0, 1, 0, 0]), "Third");
+    }
+
+    #[test]
+    fn the_way_from_a_directory_to_a_file() {
+        let dir = std::env::temp_dir().join(format!("leo_nsh_rel_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("a/b")).unwrap();
+        std::fs::create_dir_all(dir.join("c")).unwrap();
+        std::fs::write(dir.join("a/b/x.py"), "").unwrap();
+        std::fs::write(dir.join("c/y.py"), "").unwrap();
+        assert_eq!(relative_path(&dir, &dir.join("a/b/x.py")).as_deref(), Some("a/b/x.py"));
+        assert_eq!(relative_path(&dir.join("a/b"), &dir.join("a/b/x.py")).as_deref(), Some("x.py"));
+        assert_eq!(relative_path(&dir.join("a/b"), &dir.join("c/y.py")).as_deref(), Some("../../c/y.py"));
+        assert_eq!(relative_path(&dir, &dir.join("no/such.py")), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

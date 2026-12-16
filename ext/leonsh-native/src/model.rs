@@ -296,6 +296,16 @@ pub struct OutlineSnapshot {
     pub hoist_stack: Vec<PosPath>,
 }
 
+/// A headline is one line: line ends are taken out of it, as Leo's `v.setHeadString` does. (A
+/// line end in a headline would break the sentinel line that carries it in an `@file`.)
+pub fn one_line(headline: &str) -> String {
+    if headline.contains(['\n', '\r']) {
+        headline.replace(['\n', '\r'], "")
+    } else {
+        headline.to_string()
+    }
+}
+
 /// The complete Leo outline document state.
 #[derive(Debug, Clone)]
 pub struct Outline {
@@ -405,6 +415,7 @@ impl Outline {
 
     pub fn alloc_node(&mut self, headline: impl Into<String>, body: impl Into<String>) -> String {
         let gnx = self.gnx_gen.next(&self.nodes);
+        let headline = one_line(&headline.into());
         self.nodes.insert(gnx.clone(), VNode::new(gnx.clone(), headline, body));
         gnx
     }
@@ -657,8 +668,46 @@ impl Outline {
         self.nodes.get(parent_gnx).map(|n| n.children.as_slice())
     }
 
+    /// Whether `pos` is the node the outline is hoisted to. That node stays where it is: what
+    /// would put a node beside it puts it inside, and what would take it away is refused (as
+    /// Leo does: `c.insertHeadline`, `c.canClone`, `c.canDeleteHeadline`, `c.canMoveOutlineRight`).
+    pub fn is_hoist_root(&self, pos: &[usize]) -> bool {
+        self.hoist_stack.last().is_some_and(|h| h.as_slice() == pos)
+    }
+
+    /// The hoisted nodes as they can be found again after the outline changed: see `restore_hoist`.
+    pub fn hoist_marks(&self) -> Vec<(PosPath, Option<Vec<(String, usize)>>)> {
+        self.hoist_stack.iter().map(|p| (p.clone(), self.trail_of(p))).collect()
+    }
+
+    /// Puts each hoist back on the node it was on when `marks` were taken, wherever that node is
+    /// now; a hoist whose node is gone ends, and those inside it with it. Does nothing when the
+    /// hoists themselves changed since (hoist, dehoist).
+    pub fn restore_hoist(&mut self, marks: Vec<(PosPath, Option<Vec<(String, usize)>>)>) {
+        if marks.len() != self.hoist_stack.len() || marks.iter().zip(&self.hoist_stack).any(|((was, _), now)| was != now) {
+            return;
+        }
+        let mut stack = Vec::with_capacity(marks.len());
+        for (_, trail) in marks {
+            match trail.and_then(|t| self.follow_trail(&t)) {
+                Some(path) => stack.push(path),
+                None => break,
+            }
+        }
+        if stack != self.hoist_stack {
+            self.hoist_stack = stack;
+            // The selection stays inside what is shown.
+            if let Some(top) = self.hoist_stack.last() {
+                if !self.selected.starts_with(top) {
+                    self.selected = top.clone();
+                }
+            }
+        }
+    }
+
     /// Inserts a new sibling right after `pos` (or as first child if `pos` is expanded and has children,
-    /// matching classic Leo `insert-node` behavior).
+    /// matching classic Leo `insert-node` behavior). The node the outline is hoisted to gets it
+    /// as its first child: beside it, it would not show.
     pub fn insert_node(&mut self, pos: &[usize], headline: &str) -> Result<PosPath, String> {
         let gnx = self.gnx_at(pos).ok_or("Invalid position")?.to_string();
         let has_children = self
@@ -667,7 +716,7 @@ impl Outline {
             .map(|n| !n.children.is_empty())
             .unwrap_or(false);
 
-        if has_children && self.expanded_gnxs.contains(&gnx) {
+        if (has_children && self.expanded_gnxs.contains(&gnx)) || self.is_hoist_root(pos) {
             return self.insert_child_at(pos, 0, headline);
         }
 
@@ -725,6 +774,9 @@ impl Outline {
     /// Creates a live Clone of `pos` as its immediate next sibling.
     pub fn clone_node(&mut self, pos: &[usize]) -> Result<PosPath, String> {
         let gnx = self.gnx_at(pos).ok_or("Invalid position")?.to_string();
+        if self.is_hoist_root(pos) {
+            return Err("Cannot clone the hoisted node: its clone would be outside the hoist".to_string());
+        }
         let parent_path = &pos[..pos.len() - 1];
         if self.would_create_cycle(parent_path, &gnx) {
             return Err("Cannot clone node: would create cycle".to_string());
@@ -749,6 +801,9 @@ impl Outline {
     pub fn delete_node(&mut self, pos: &[usize]) -> Result<PosPath, String> {
         if self.gnx_at(pos).is_none() {
             return Err("Invalid position".to_string());
+        }
+        if self.hoist_stack.iter().any(|h| h.starts_with(pos)) {
+            return Err("Cannot delete the hoisted node: de-hoist first".to_string());
         }
         let parent_path = pos[..pos.len() - 1].to_vec();
         let idx = pos[pos.len() - 1];
@@ -954,6 +1009,9 @@ impl Outline {
     pub fn move_right(&mut self, pos: &[usize]) -> Result<PosPath, String> {
         let gnx = self.gnx_at(pos).ok_or("Invalid position")?.to_string();
         let idx = pos[pos.len() - 1];
+        if self.is_hoist_root(pos) {
+            return Err("Cannot move the hoisted node".to_string());
+        }
         if idx == 0 {
             return Err("No previous sibling to move under".to_string());
         }
@@ -1047,6 +1105,7 @@ impl Outline {
     }
 
     pub fn set_headline(&mut self, pos: &[usize], headline: String) -> Result<(), String> {
+        let headline = one_line(&headline);
         let gnx = self.gnx_at(pos).ok_or("Invalid position")?.to_string();
         let node = self.nodes.get_mut(&gnx).ok_or("Missing node")?;
         if node.headline != headline {
@@ -1536,7 +1595,8 @@ impl Outline {
                 return true;
             }
         }
-        if self.selected.len() > 1 {
+        // Not out of the hoist: the parent of the hoisted node does not show.
+        if self.selected.len() > 1 && !self.is_hoist_root(&self.selected) {
             self.selected.pop();
             return true;
         }
@@ -1684,16 +1744,28 @@ impl Outline {
         clip: &SubtreeClip,
         as_clone: bool,
     ) -> Result<PosPath, String> {
+        // Pasted after the node at `pos`; into the node the outline is hoisted to, as beside it
+        // the pasted node would not show.
+        let inside = self.is_hoist_root(pos);
         let parent_path = if pos.is_empty() {
             Vec::new()
+        } else if inside {
+            pos.to_vec()
         } else {
             pos[..pos.len() - 1].to_vec()
         };
         let insert_idx = if pos.is_empty() {
             self.root_children.len()
+        } else if inside {
+            0
         } else {
             pos[pos.len() - 1] + 1
         };
+        if inside {
+            if let Some(gnx) = self.gnx_at(pos).map(str::to_string) {
+                self.expanded_gnxs.insert(gnx);
+            }
+        }
 
         let pasted_root_gnx = if as_clone && self.nodes.contains_key(&clip.root_gnx) {
             if self.would_create_cycle(&parent_path, &clip.root_gnx) {
@@ -2185,5 +2257,91 @@ mod tests {
         assert_eq!(o.follow_trail(&c), Some(vec![0, 1]));
         assert_eq!(o.follow_trail(&a), None);
         assert_eq!(o.trail_of(&[0, 7]), None);
+    }
+
+    #[test]
+    fn the_hoisted_node_stays_where_it_is() {
+        let mut o = Outline::new_empty();
+        o.set_headline(&[0], "A".into()).unwrap();
+        o.insert_node(&[0], "B").unwrap();
+        o.insert_node(&[1], "C").unwrap();
+        o.insert_child(&[1], "b1").unwrap();
+        let clip = o.copy_subtree(&[2]).unwrap();
+        o.hoist(&[1]).unwrap();
+        let tops = |o: &Outline| -> Vec<String> { o.root_children.iter().map(|g| o.nodes[g].headline.clone()).collect() };
+        let in_b = |o: &Outline| -> Vec<String> { o.node_at(&[1]).unwrap().children.iter().map(|g| o.nodes[g].headline.clone()).collect() };
+
+        // It is not deleted, cloned or moved under its neighbour: the hoist would be on nothing,
+        // or on another node.
+        assert!(o.delete_node(&[1]).is_err());
+        assert!(o.clone_node(&[1]).is_err());
+        assert!(o.move_right(&[1]).is_err());
+        assert!(o.move_left(&[1]).is_err());
+        assert_eq!(tops(&o), ["A", "B", "C"]);
+        assert_eq!(o.hoist_stack, vec![vec![1]]);
+
+        // A node made or pasted "after" it goes inside, where it shows.
+        let b = o.gnx_at(&[1]).unwrap().to_string();
+        o.expanded_gnxs.remove(&b);
+        assert_eq!(o.insert_node(&[1], "new").unwrap(), vec![1, 0]);
+        assert_eq!(o.paste_subtree(&[1], &clip, false).unwrap(), vec![1, 0]);
+        assert_eq!(in_b(&o), ["C", "new", "b1"]);
+        assert_eq!(tops(&o), ["A", "B", "C"]);
+
+        // Left from it does not leave the hoist.
+        o.selected = vec![1];
+        o.expanded_gnxs.remove(&b);
+        assert!(!o.contract_or_go_left());
+        assert_eq!(o.selected, vec![1]);
+
+        // Its children are deleted as ever.
+        o.delete_node(&[1, 0]).unwrap();
+        assert_eq!(in_b(&o), ["new", "b1"]);
+    }
+
+    #[test]
+    fn a_hoist_stays_on_its_node_when_the_node_moves() {
+        let mut o = Outline::new_empty();
+        o.set_headline(&[0], "A".into()).unwrap();
+        o.insert_node(&[0], "B").unwrap();
+        o.hoist(&[1]).unwrap();
+        o.selected = vec![1];
+
+        // A script puts a node before the hoisted one.
+        let marks = o.hoist_marks();
+        o.insert_child_at(&[], 0, "first").ok();
+        if o.root_children.len() == 2 {
+            // No inserting at the top level by a parent path: put it there by hand.
+            let g = o.alloc_node("first", "");
+            o.root_children.insert(0, g);
+        }
+        o.restore_hoist(marks);
+        assert_eq!(o.hoist_stack, vec![vec![2]]);
+        assert_eq!(o.node_at(&o.hoist_stack[0]).unwrap().headline, "B");
+        assert_eq!(o.selected, vec![2]);
+
+        // A hoist whose node is gone ends.
+        let marks = o.hoist_marks();
+        o.root_children.remove(2);
+        o.restore_hoist(marks);
+        assert!(o.hoist_stack.is_empty());
+
+        // After hoist or dehoist the marks are of another time: nothing is done with them.
+        o.hoist(&[0]).unwrap();
+        let marks = o.hoist_marks();
+        o.dehoist();
+        o.restore_hoist(marks);
+        assert!(o.hoist_stack.is_empty());
+    }
+
+    #[test]
+    fn a_headline_is_one_line() {
+        let mut o = Outline::new_empty();
+        o.set_headline(&[0], "one\ntwo\r\n".into()).unwrap();
+        assert_eq!(o.node_at(&[0]).unwrap().headline, "onetwo");
+        let child = o.insert_child(&[0], "child\n").unwrap();
+        assert_eq!(o.node_at(&child).unwrap().headline, "child");
+        let next = o.insert_node(&child, "next\n").unwrap();
+        assert_eq!(o.node_at(&next).unwrap().headline, "next");
     }
 }

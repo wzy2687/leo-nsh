@@ -73,6 +73,7 @@ function NavRow(props: { entry: NavEntryDto }) {
   const kind = () => props.entry.kind;
   return (
     <Button
+      testID="nav-row"
       onPress={() => store.navGoTo(props.entry)}
       class="min-h-6 flex-row items-center gap-1.5 rounded px-2 py-0.5 transition-colors hover:bg-accent active:bg-accent/60 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
       classList={{ "bg-primary/10": store.navActiveKey() === props.entry.key, "mt-1": kind() === "parent" }}

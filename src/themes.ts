@@ -215,8 +215,11 @@ function cleanVars(raw: unknown): ThemeVars {
 
 function cssBlock(css: string, selector: RegExp): ThemeVars {
   const out: Record<string, string> = {};
-  const blocks = css.matchAll(/([^{}]+)\{([^{}]*)\}/g);
-  for (const [, head, body] of blocks) {
+  // Comments are no part of the rules, and a rule's selector starts after the statement before
+  // it: `@import "x.css"; :root { … }` and `/* Light */ :root { … }` are rules of `:root`.
+  const blocks = css.replace(/\/\*[\s\S]*?\*\//g, " ").matchAll(/([^{}]+)\{([^{}]*)\}/g);
+  for (const [, before, body] of blocks) {
+    const head = before.slice(before.lastIndexOf(";") + 1);
     if (!selector.test(head.trim())) continue;
     for (const [, name, value] of body.matchAll(/--([\w-]+)\s*:\s*([^;]+);?/g)) {
       out[name] = value.trim();

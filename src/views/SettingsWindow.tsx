@@ -586,8 +586,8 @@ function Recorder(props: { name: ShortcutName }) {
   let view: ViewRef | undefined;
   const take = (keystroke: string | null) => takeKeystroke(props.name, keystroke);
   // Shortcuts of the menu bar come here while this waits, instead of running their commands.
-  setShortcutRecorder((keystroke) => take(keystroke));
-  cleanup(() => setShortcutRecorder(null));
+  // Only this recorder's own claim ends with it: another one may have taken over by then.
+  cleanup(setShortcutRecorder((keystroke) => take(keystroke)));
   requestAnimationFrame(() => view?.focus());
   return (
     <View

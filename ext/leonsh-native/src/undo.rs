@@ -90,14 +90,25 @@ impl UndoManager {
     /// Takes back any steps recorded since `cp` if the outline is still what it was when they were
     /// recorded, restoring any evicted oldest entry and the prior redo stack when nothing changed.
     pub fn rollback_if_unchanged(&mut self, cp: UndoCheckpoint, outline: &Outline) {
+        let now = outline.snapshot();
+        self.rollback_while(cp, |before| *before == now);
+    }
+
+    /// Takes back every step recorded since `cp`, whatever the outline is now: for work that is
+    /// known to have changed nothing a step could undo (a script that only read the outline, or
+    /// only moved the selection, which is part of a step but not a change of its own).
+    pub fn rollback(&mut self, cp: UndoCheckpoint) {
+        self.rollback_while(cp, |_| true);
+    }
+
+    fn rollback_while(&mut self, cp: UndoCheckpoint, unchanged: impl Fn(&OutlineSnapshot) -> bool) {
         if self.next_seq == cp.next_seq {
             return;
         }
-        let now = outline.snapshot();
         while self
             .undo_stack
             .last()
-            .is_some_and(|e| e.seq >= cp.next_seq && e.snapshot == now)
+            .is_some_and(|e| e.seq >= cp.next_seq && unchanged(&e.snapshot))
         {
             self.undo_stack.pop();
         }

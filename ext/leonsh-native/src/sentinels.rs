@@ -990,6 +990,16 @@ pub fn parse(contents: &str, root_gnx: &str) -> Result<ParsedFile, String> {
             verbatim = true;
             continue;
         }
+        // Undo the cweb hack, as Leo does: the writer doubled every '@' of a sentinel but the
+        // first, because the comment delimiter of cweb ends in '@'.
+        let undone: String;
+        if delims.d1 == "@q@" && delims.d2 == "@>" {
+            let sentinel = format!("{}@", delims.d1);
+            if line.starts_with(&sentinel) {
+                undone = format!("{sentinel}{}", line[sentinel.len()..].replace("@@", "@"));
+                line = &undone;
+            }
+        }
         line = &line[unindent(line)..];
         if !in_doc && !strip_line.starts_with(&format!("{}@", delims.d1)) {
             bodies[body].push(line.to_string());

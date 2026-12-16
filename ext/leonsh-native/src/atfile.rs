@@ -30,6 +30,17 @@ pub fn is_ignored(outline: &Outline, pos: &[usize]) -> bool {
     false
 }
 
+/// The text of a file, without the byte order mark some editors put at its start (Leo takes
+/// it off too: `g.stripBOM`). With the mark left in, the first line of an `@file` would not be
+/// seen as the `@+leo` sentinel, and the whole file would not be read.
+pub fn read_text(path: &Path) -> std::io::Result<String> {
+    let text = std::fs::read_to_string(path)?;
+    Ok(match text.strip_prefix('\u{feff}') {
+        Some(rest) => rest.to_string(),
+        None => text,
+    })
+}
+
 /// Expands leading `~` or `~/` using `HOME` (Unix/macOS) or `USERPROFILE` (Windows).
 pub fn expand_tilde(raw: &str) -> PathBuf {
     let trimmed = raw.trim();
@@ -340,8 +351,7 @@ pub fn read_external_node_deferred(
     if kind == "@nosent" {
         return Ok((target, 0)); // Written, never read.
     }
-    let content = std::fs::read_to_string(&target)
-        .map_err(|e| format!("Failed reading {}: {e}", target.display()))?;
+    let content = read_text(&target).map_err(|e| format!("Failed reading {}: {e}", target.display()))?;
 
     let updated = match kind.as_str() {
         "@edit" => {
