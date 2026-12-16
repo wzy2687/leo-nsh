@@ -257,6 +257,8 @@ function BodyEditor(props: { shown: Shown }) {
     const match = store.reveal();
     if (!match || match.gnx !== session.gnx) return;
     requestAnimationFrame(() => {
+      if (store.reveal() !== match) return;
+      store.reveal.set(null);
       editor?.setSelections([{ anchor: match.anchor, head: match.head }]);
       editor?.scrollToLine(match.anchor.line);
     });
@@ -268,7 +270,7 @@ function BodyEditor(props: { shown: Shown }) {
       testID="body-editor"
       defaultValue={text}
       language={language}
-      softWrap={session.wrap}
+      softWrap={store.bodyWrap()}
       tabSize={Math.abs(store.bodyTabWidth())}
       hardTabs={store.bodyTabWidth() > 0}
       fontFamily={settings.str("editor_font_family").trim() || null}

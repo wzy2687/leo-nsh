@@ -21,7 +21,6 @@ export interface BodySession {
   id: number;
   gnx: string;
   text: string;
-  wrap: boolean;
 }
 
 export interface BodyCaret {
@@ -140,6 +139,7 @@ export class LeoStore {
   readonly selectedPath;
   readonly bodyLanguage;
   readonly bodyTabWidth;
+  readonly bodyWrap;
   readonly hoistDepth;
   readonly hoistLabel;
   readonly scriptButtons;
@@ -179,6 +179,7 @@ export class LeoStore {
       return l === "plain" ? null : l;
     });
     this.bodyTabWidth = computed(() => this.state().selectedTabWidth);
+    this.bodyWrap = computed(() => this.state().selectedWrap);
     this.hoistDepth = computed(() => this.state().hoistDepth);
     this.hoistLabel = computed(() => this.state().hoistLabel);
     this.scriptButtons = computed(() => this.state().scriptButtons);
@@ -273,7 +274,6 @@ export class LeoStore {
       forceReset ||
       !prev ||
       prev.gnx !== next.selectedGnx ||
-      prev.wrap !== next.selectedWrap ||
       next.selectedBody !== this.localBodyText
     ) {
       this.localBodyText = next.selectedBody;
@@ -281,7 +281,6 @@ export class LeoStore {
         id: this.sessionSeq++,
         gnx: next.selectedGnx,
         text: next.selectedBody,
-        wrap: next.selectedWrap,
       });
     }
   }
