@@ -598,8 +598,17 @@ impl Workspace {
     }
 
     pub fn save_active(&mut self, explicit_path: Option<&str>) -> Result<String, String> {
-        let Some(doc) = self.active_doc_mut() else {
+        let Some(id) = self.active_id else {
             return Err("No active outline".to_string());
+        };
+        self.save_doc(id, explicit_path)
+    }
+
+    /// Saves a specific open outline by its document `id`, even if another tab became active
+    /// while a non-blocking Save As dialog was open.
+    pub fn save_doc(&mut self, doc_id: u32, explicit_path: Option<&str>) -> Result<String, String> {
+        let Some(doc) = self.docs.iter_mut().find(|d| d.id == doc_id) else {
+            return Err("Outline is no longer open".to_string());
         };
         let target = if let Some(p) = explicit_path.filter(|s| !s.trim().is_empty()) {
             p.trim().to_string()
@@ -2952,5 +2961,31 @@ mod tests {
         assert!(composed.contains("## Setup"), "{composed}");
         assert!(composed.contains("#### Deep"), "{composed}");
         assert!(composed.contains("Details"), "{composed}");
+    }
+
+    #[test]
+    fn save_doc_saves_target_tab_even_after_switching_tabs_or_rejects_closed() {
+        let dir = std::env::temp_dir().join(format!("leo_nsh_savedoc_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut ws = Workspace::new();
+        let id_a = ws.new_outline();
+        ws.active_doc_mut().unwrap().outline.set_headline(&[0], "Outline A".into()).unwrap();
+        let id_b = ws.new_outline();
+        ws.active_doc_mut().unwrap().outline.set_headline(&[0], "Outline B".into()).unwrap();
+        assert_eq!(ws.active_id, Some(id_b));
+
+        // While tab B is active, saving doc A by id writes Outline A (not Outline B).
+        let target_a = dir.join("a.leo");
+        ws.save_doc(id_a, Some(target_a.to_str().unwrap())).unwrap();
+        let saved = std::fs::read_to_string(&target_a).unwrap();
+        assert!(saved.contains("Outline A"), "{saved}");
+        assert!(!saved.contains("Outline B"), "{saved}");
+        assert_eq!(ws.active_id, Some(id_b));
+
+        // Closing doc A makes subsequent save_doc fail cleanly instead of saving doc B.
+        ws.close_file(id_a);
+        assert!(ws.save_doc(id_a, Some(target_a.to_str().unwrap())).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

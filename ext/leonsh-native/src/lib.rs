@@ -140,6 +140,23 @@ impl LeoEngine {
         }
     }
 
+    /// Saves a specific outline tab by `id` to `path` (prevents Save As from overwriting a
+    /// different tab if the user switched tabs while the native dialog was open).
+    pub fn save_file_by_id(&mut self, id: u32, path: String) -> String {
+        let arg = if path.trim().is_empty() {
+            None
+        } else {
+            Some(path.as_str())
+        };
+        match self.ws.save_doc(id, arg) {
+            Ok(_) => String::new(),
+            Err(e) => {
+                self.ws.log_err(&e);
+                e
+            }
+        }
+    }
+
     /// Selects a node by its encoded position ID.
     pub fn select(&mut self, pos_id: String) {
         self.ws.select(&pos_id);

@@ -532,10 +532,13 @@ export class LeoStore {
   }
 
   async saveAsWithDialog(): Promise<boolean> {
+    this.takeRename();
+    const docId = this.state().activeFileId;
+    if (docId === null) return false;
     const suggested = displayName(this.state().filePath ?? "untitled.leo");
     const path = await NativeDialogs.chooseSaveFile(suggested);
     if (!path) return false;
-    const err = this.engine.saveFile(path);
+    const err = this.engine.saveFileById(docId, path);
     this.refresh();
     this.persistSession();
     return err === "";

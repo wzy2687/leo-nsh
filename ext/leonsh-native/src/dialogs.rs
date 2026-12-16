@@ -30,7 +30,7 @@ pub fn choose_open_leo_file() -> Option<String> {
 Add-Type -AssemblyName System.Windows.Forms
 $dlg = New-Object System.Windows.Forms.OpenFileDialog
 $dlg.Title = 'Open a Leo outline'
-$dlg.Filter = 'Leo outlines (*.leo)|*.leo|All files (*.*)|*.*'
+$dlg.Filter = 'Leo outlines (*.leo;*.leojs)|*.leo;*.leojs|All files (*.*)|*.*'
 if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $dlg.FileName }
 "#;
         let out = Command::new("powershell")
@@ -50,7 +50,7 @@ if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Outpu
             .args([
                 "--file-selection",
                 "--title=Open a Leo outline",
-                "--file-filter=Leo outlines | *.leo *.xml",
+                "--file-filter=Leo outlines | *.leo *.leojs *.xml *.json",
             ])
             .output()
         {
@@ -63,7 +63,7 @@ if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Outpu
             return None;
         }
         let out = Command::new("kdialog")
-            .args(["--getopenfilename", ".", "*.leo|Leo outlines"])
+            .args(["--getopenfilename", ".", "*.leo *.leojs|Leo outlines"])
             .output()
             .ok()?;
         if !out.status.success() {
@@ -119,7 +119,7 @@ Add-Type -AssemblyName System.Windows.Forms
 $dlg = New-Object System.Windows.Forms.SaveFileDialog
 $dlg.Title = 'Save the outline as'
 $dlg.FileName = '{escaped}'
-$dlg.Filter = 'Leo outlines (*.leo)|*.leo|All files (*.*)|*.*'
+$dlg.Filter = 'Leo outlines (*.leo;*.leojs)|*.leo;*.leojs|All files (*.*)|*.*'
 $dlg.DefaultExt = 'leo'
 if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ Write-Output $dlg.FileName }}
 "#
@@ -156,7 +156,7 @@ if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ Write-Outp
             if out.status.success() {
                 let mut path = String::from_utf8_lossy(&out.stdout).trim().to_string();
                 if !path.is_empty() {
-                    if !path.ends_with(".leo") {
+                    if !path.ends_with(".leo") && !path.ends_with(".leojs") {
                         path.push_str(".leo");
                     }
                     return Some(path);
