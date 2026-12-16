@@ -453,13 +453,12 @@ fn host_op(ws: &mut Workspace, op: &str, a: &str, b: &str, c: &str) -> Result<St
             return serde_json::to_string(&names).map_err(|e| e.to_string());
         }
         "shell" => {
-            // `b`: the seconds to wait (0: as long as it takes).
-            let seconds = b
-                .trim()
-                .parse::<f64>()
-                .ok()
-                .filter(|s| s.is_finite() && *s >= 0.0)
-                .unwrap_or(SHELL_SECONDS);
+            // `b`: the seconds to wait (0 or Infinity: as long as it takes).
+            let seconds = match b.trim().parse::<f64>() {
+                Ok(s) if s == f64::INFINITY => 0.0,
+                Ok(s) if s.is_finite() && s >= 0.0 => s,
+                _ => SHELL_SECONDS,
+            };
             return run_shell(a, &outline_dir(ws), seconds);
         }
         "command" => {
