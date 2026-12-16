@@ -31,7 +31,11 @@ thread_local! {
 /// A script may run a command that runs a script; this is how deep that may go.
 const MAX_SCRIPT_DEPTH: usize = 8;
 /// A loop that goes round this many times is taken to be endless, and the script is stopped.
-const LOOP_LIMIT: u64 = 200_000_000;
+/// It is what stops `while (true) {}`, and the program waits for it: kept low enough that the
+/// wait is a second or so, and far above what a script walking an outline needs.
+const LOOP_LIMIT: u64 = 10_000_000;
+/// How long `g.shell` waits for a command unless the script says otherwise.
+const SHELL_SECONDS: f64 = 60.0;
 
 const WRAP_HEAD: &str = "globalThis.__leo_script = function (g, c, p, log, print) {\n";
 const WRAP_TAIL: &str = "\n};\n";
@@ -269,6 +273,92 @@ fn outline_dir(ws: &Workspace) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// Runs `command` in the system's shell, in `dir`, for `g.shell`: what it wrote and how it ended,
+/// as JSON. It gets no input (a command that reads some sees the end at once), and one that is
+/// not done after `seconds` is stopped, since the program waits for it.
+fn run_shell(command: &str, dir: &Path, seconds: f64) -> Result<String, String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let mut shell = if cfg!(windows) {
+        let mut c = Command::new("cmd");
+        c.arg("/C");
+        c
+    } else {
+        let mut c = Command::new("sh");
+        c.arg("-c");
+        c
+    };
+    shell.arg(command).current_dir(dir).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    // Its own process group, so that stopping it stops what it started too.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut shell, 0);
+    let mut child = shell.spawn().map_err(|e| format!("cannot run the command: {e}"))?;
+
+    // The pipes are read while it runs, or a command that writes much would wait for a reader.
+    type Shared = std::sync::Arc<std::sync::Mutex<Vec<u8>>>;
+    fn reader(pipe: Option<impl Read + Send + 'static>) -> (Shared, mpsc::Receiver<()>) {
+        let bytes = Shared::default();
+        let (tx, done) = mpsc::channel();
+        let into = bytes.clone();
+        std::thread::spawn(move || {
+            if let Some(mut pipe) = pipe {
+                let mut chunk = [0u8; 8192];
+                while let Ok(n) = pipe.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    into.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&chunk[..n]);
+                }
+            }
+            let _ = tx.send(());
+        });
+        (bytes, done)
+    }
+    let (out, out_done) = reader(child.stdout.take());
+    let (err, err_done) = reader(child.stderr.take());
+
+    let deadline = (seconds > 0.0).then(|| Instant::now() + Duration::from_secs_f64(seconds));
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {}
+            Err(e) => return Err(format!("cannot run the command: {e}")),
+        }
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            timed_out = true;
+            #[cfg(unix)]
+            let _ = Command::new("kill").args(["-s", "KILL", "--", &format!("-{}", child.id())]).status();
+            let _ = child.kill();
+            break child.wait().ok();
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    // What it wrote. Something it started may still hold the pipes: no long wait for their end.
+    let wait = if timed_out { Duration::from_millis(300) } else { Duration::from_secs(2) };
+    let _ = out_done.recv_timeout(wait);
+    let _ = err_done.recv_timeout(wait);
+    let taken = |b: &Shared| std::mem::take(&mut *b.lock().unwrap_or_else(|e| e.into_inner()));
+    let stdout = taken(&out);
+    let mut stderr = String::from_utf8_lossy(&taken(&err)).into_owned();
+    if timed_out {
+        if !stderr.is_empty() && !stderr.ends_with('\n') {
+            stderr.push('\n');
+        }
+        stderr.push_str(&format!("stopped: not done after {seconds} seconds (g.shell(command, seconds) waits longer; 0 waits for ever)\n"));
+    }
+    Ok(serde_json::json!({
+        "code": if timed_out { -1 } else { status.and_then(|s| s.code()).unwrap_or(-1) },
+        "stdout": String::from_utf8_lossy(&stdout),
+        "stderr": stderr,
+        "timedOut": timed_out,
+    })
+    .to_string())
+}
+
 /// A path a script gave: `~` is the home directory, a relative path starts at the outline's
 /// directory.
 fn script_path(ws: &Workspace, given: &str) -> PathBuf {
@@ -321,18 +411,9 @@ fn host_op(ws: &mut Workspace, op: &str, a: &str, b: &str, c: &str) -> Result<St
             return serde_json::to_string(&names).map_err(|e| e.to_string());
         }
         "shell" => {
-            let out = std::process::Command::new("sh")
-                .arg("-c")
-                .arg(a)
-                .current_dir(outline_dir(ws))
-                .output()
-                .map_err(|e| format!("cannot run the command: {e}"))?;
-            return Ok(serde_json::json!({
-                "code": out.status.code().unwrap_or(-1),
-                "stdout": String::from_utf8_lossy(&out.stdout),
-                "stderr": String::from_utf8_lossy(&out.stderr),
-            })
-            .to_string());
+            // `b`: the seconds to wait (0: as long as it takes).
+            let seconds = b.trim().parse::<f64>().ok().filter(|s| *s >= 0.0).unwrap_or(SHELL_SECONDS);
+            return run_shell(a, &outline_dir(ws), seconds);
         }
         "command" => {
             mutated();
@@ -643,19 +724,25 @@ const PRELUDE: &str = r#"
     os_path_isdir(path) { return on(leo("is_dir", String(path))); },
     os_path_abspath(path) { return leo("abs_path", String(path)); },
     os_path_finalize(path) { return leo("abs_path", String(path)); },
-    os_path_basename(path) { return String(path).replace(/\/+$/, "").split("/").pop(); },
-    os_path_dirname(path) { const s = String(path); const i = s.lastIndexOf("/"); return i < 0 ? "" : i === 0 ? "/" : s.slice(0, i); },
+    // Paths with "/" or, as Windows writes them, with "\\" and a drive letter.
+    os_path_basename(path) { return String(path).replace(/[\/\\]+$/, "").split(/[\/\\]/).pop(); },
+    os_path_dirname(path) {
+      const s = String(path);
+      const i = Math.max(s.lastIndexOf("/"), s.lastIndexOf("\\"));
+      return i < 0 ? "" : i === 0 || (i === 2 && s[1] === ":") ? s.slice(0, i + 1) : s.slice(0, i);
+    },
     os_path_join(...parts) {
       let joined = "";
       for (const part of parts.map(String)) {
         if (!part) continue;
-        joined = part.startsWith("/") || !joined ? part : joined.replace(/\/+$/, "") + "/" + part;
+        const absolute = /^([\/\\]|[A-Za-z]:[\/\\])/.test(part);
+        joined = absolute || !joined ? part : joined.replace(/[\/\\]+$/, "") + (joined.includes("\\") && !joined.includes("/") ? "\\" : "/") + part;
       }
       return joined;
     },
     shortFileName(path) { return g.os_path_basename(path); },
     listDir(path = ".") { return JSON.parse(leo("list_dir", String(path))); },
-    shell(command) { return JSON.parse(leo("shell", String(command))); },
+    shell(command, seconds) { return JSON.parse(leo("shell", String(command), seconds === undefined ? "" : String(seconds))); },
     execute_shell_commands(commands) {
       for (const command of Array.isArray(commands) ? commands : [commands]) {
         const done = g.shell(command);
@@ -774,6 +861,17 @@ mod tests {
         let err = ws.run_script("").unwrap_err();
         assert!(err.contains("stop here"), "{err}");
 
+        // Work that would never end is stopped, and says so.
+        let mut ws = ws_with("g.es('going');\nwhile (true) {}");
+        let err = ws.run_script("").unwrap_err();
+        assert!(err.contains("iteration"), "{err}");
+        assert!(logs(&ws).contains(&"log:going".to_string()));
+        let mut ws = ws_with("function f() { return f(); }\nf();");
+        let err = ws.run_script("").unwrap_err();
+        assert!(err.contains("recursive"), "{err}");
+        // Neither leaves an undo step: nothing changed.
+        assert!(!ws.active_doc().unwrap().undo.can_undo());
+
         // Python is not JavaScript: say so, do not look for a Python.
         let mut ws = ws_with("for x in [1, 2]:\n    g.es(x)\n");
         let err = ws.run_script("").unwrap_err();
@@ -823,4 +921,40 @@ mod tests {
         assert_eq!(ws.state_dto().selected_tab_width, 2);
     }
 
+
+    #[cfg(unix)]
+    #[test]
+    fn the_shell_gets_no_input_and_is_not_waited_for_for_ever() {
+        let mut ws = ws_with(
+            "const ok = g.shell('echo out; echo err 1>&2; exit 3');\n\
+             g.es(ok.code, ok.stdout.trim(), ok.stderr.trim(), ok.timedOut);\n\
+             const read = g.shell('cat');\n\
+             g.es('cat', read.code, JSON.stringify(read.stdout));\n\
+             const slow = g.shell('echo first; sleep 30', 0.3);\n\
+             g.es('slow', slow.code, slow.timedOut, slow.stdout.trim(), slow.stderr.includes('stopped'));\n",
+        );
+        let started = std::time::Instant::now();
+        ws.run_script("").unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        let logs = logs(&ws);
+        assert!(logs.contains(&"log:3 out err false".to_string()), "{logs:?}");
+        assert!(logs.contains(&"log:cat 0 \"\"".to_string()), "{logs:?}");
+        assert!(logs.contains(&"log:slow -1 true first true".to_string()), "{logs:?}");
+    }
+
+    #[test]
+    fn path_helpers_take_both_kinds_of_separator() {
+        let mut ws = ws_with(
+            "g.es(g.os_path_basename('/a/b/c.txt'), g.os_path_dirname('/a/b/c.txt'), g.os_path_join('/a', 'b', 'c.txt'), g.os_path_join('a', '/b'));\n\
+             g.es(g.os_path_dirname('/c.txt'), JSON.stringify(g.os_path_dirname('c.txt')));\n\
+             g.es(g.os_path_basename('C:\\\\proj\\\\app.leo'), g.os_path_dirname('C:\\\\proj\\\\app.leo'), g.os_path_dirname('C:\\\\app.leo'));\n\
+             g.es(g.os_path_join('C:\\\\proj', 'src', 'a.ts'), g.os_path_join('C:\\\\proj', 'D:\\\\x'));\n",
+        );
+        ws.run_script("").unwrap();
+        let logs = logs(&ws);
+        assert!(logs.contains(&"log:c.txt /a/b /a/b/c.txt /b".to_string()), "{logs:?}");
+        assert!(logs.contains(&"log:/ \"\"".to_string()), "{logs:?}");
+        assert!(logs.contains(&"log:app.leo C:\\proj C:\\".to_string()), "{logs:?}");
+        assert!(logs.contains(&"log:C:\\proj\\src\\a.ts D:\\x".to_string()), "{logs:?}");
+    }
 }

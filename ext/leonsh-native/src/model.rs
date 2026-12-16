@@ -881,6 +881,12 @@ impl Outline {
         if pos.len() < 2 {
             return Err("Node is already at top level".to_string());
         }
+        // Leo's c.canMoveOutlineLeft: a node may not leave the hoisted tree.
+        if let Some(hoist) = self.hoist_stack.last() {
+            if !(pos.starts_with(hoist) && pos.len() >= hoist.len() + 2) {
+                return Err("Cannot move left: the node would leave the hoisted tree".to_string());
+            }
+        }
         let gnx = self.gnx_at(pos).ok_or("Invalid position")?.to_string();
         let parent_path = pos[..pos.len() - 1].to_vec();
         let grandparent_path = pos[..pos.len() - 2].to_vec();
@@ -1091,7 +1097,8 @@ impl Outline {
     }
 
     /// The settings the outline itself defines: every `@<kind> name = value` node under an
-    /// `@settings` node. Where a name is defined twice, the first in outline order counts.
+    /// `@settings` node. Where a name is defined twice, the last in outline order counts, as in
+    /// Leo (each definition replaces the one before).
     pub fn own_settings(&self) -> OutlineSettings {
         let mut settings = OutlineSettings::default();
         // The @settings nodes of the outline, in outline order.
@@ -1126,7 +1133,7 @@ impl Outline {
             }
             if let Some((kind, name, value)) = parse_setting_headline(h) {
                 let key = canonical_setting_name(&name);
-                if !key.is_empty() && !settings.values.contains_key(&key) {
+                if !key.is_empty() {
                     settings.take(&name, &value);
                     settings.values.insert(key, SettingValue { kind, name, value });
                 }
@@ -1281,11 +1288,18 @@ impl Outline {
     /// Takes the tree view's list of open rows: the rows that show are opened or closed to
     /// match it. Nodes inside closed nodes are not in the view, and keep their state.
     pub fn set_expanded_rows(&mut self, open_ids: &HashSet<String>) {
+        // A node that shows in several rows (clones) is open or closed in all of them. The tree
+        // changes one row at a time, so the row that differs from what the node was says what
+        // the user did; the rows that still say what it was say nothing.
+        let mut flipped: HashSet<String> = HashSet::new();
         for (path, gnx) in self.visible_positions() {
-            if open_ids.contains(&encode_pos(&path)) {
+            if open_ids.contains(&encode_pos(&path)) != self.expanded_gnxs.contains(&gnx) {
+                flipped.insert(gnx);
+            }
+        }
+        for gnx in flipped {
+            if !self.expanded_gnxs.remove(&gnx) {
                 self.expanded_gnxs.insert(gnx);
-            } else {
-                self.expanded_gnxs.remove(&gnx);
             }
         }
     }
@@ -2000,8 +2014,8 @@ mod tests {
         let node = o.insert_node(&[0], "Plain Node").unwrap();
 
         let own = o.own_settings();
-        // Names compare as Leo compares them, the first definition counts, @ignore hides its tree.
-        assert_eq!(own.values["editorfontsize"].value, "15");
+        // Names compare as Leo compares them, the last definition counts, @ignore hides its tree.
+        assert_eq!(own.values["editorfontsize"].value, "99");
         assert_eq!(own.values["editorfontsize"].kind, "int");
         assert_eq!(own.values["colorscheme"].value, "dark");
         assert_eq!(own.values["colorscheme"].kind, "string");
@@ -2035,5 +2049,57 @@ mod tests {
         assert_eq!(o.detect_language(&node), "python");
         assert!(o.detect_wrap(&node));
         assert_eq!(o.detect_tabwidth(&node), -2);
+    }
+
+    #[test]
+    fn a_clone_that_shows_twice_opens_and_closes_from_either_row() {
+        let mut o = Outline::new_empty();
+        o.set_headline(&[0], "A".into()).unwrap();
+        o.insert_child(&[0], "a1").unwrap();
+        let second = o.clone_node(&[0]).unwrap();
+        let gnx = o.gnx_at(&[0]).unwrap().to_string();
+        o.expanded_gnxs.clear();
+        let rows = |o: &Outline| -> HashSet<String> { o.build_tree_view().1.into_iter().collect() };
+
+        // The tree sends the rows that were open and the one the user opened.
+        let mut open = rows(&o);
+        open.insert(encode_pos(&[0]));
+        o.set_expanded_rows(&open);
+        assert!(o.expanded_gnxs.contains(&gnx));
+        // Both rows now show open; closing the second closes the node.
+        let mut open = rows(&o);
+        assert!(open.contains(&encode_pos(&[0])) && open.contains(&encode_pos(&second)));
+        open.remove(&encode_pos(&second));
+        o.set_expanded_rows(&open);
+        assert!(!o.expanded_gnxs.contains(&gnx));
+        // Opening by the second row, closing by the first.
+        let mut open = rows(&o);
+        open.insert(encode_pos(&second));
+        o.set_expanded_rows(&open);
+        assert!(o.expanded_gnxs.contains(&gnx));
+        let mut open = rows(&o);
+        open.remove(&encode_pos(&[0]));
+        o.set_expanded_rows(&open);
+        assert!(!o.expanded_gnxs.contains(&gnx));
+        // Rows that say what the node already is change nothing.
+        let open = rows(&o);
+        o.set_expanded_rows(&open);
+        assert!(!o.expanded_gnxs.contains(&gnx));
+    }
+
+    #[test]
+    fn a_node_does_not_move_left_out_of_the_hoisted_tree() {
+        let mut o = Outline::new_empty();
+        o.set_headline(&[0], "H".into()).unwrap();
+        let kid = o.insert_child(&[0], "kid").unwrap();
+        let grandkid = o.insert_child(&kid, "grandkid").unwrap();
+        o.hoist(&[0]).unwrap();
+        assert!(o.move_left(&kid).is_err());
+        assert_eq!(o.root_children.len(), 1);
+        // Inside the hoisted tree it moves as ever.
+        let moved = o.move_left(&grandkid).unwrap();
+        assert_eq!(moved, vec![0, 1]);
+        o.dehoist();
+        assert_eq!(o.move_left(&[0, 0]).unwrap(), vec![1]);
     }
 }

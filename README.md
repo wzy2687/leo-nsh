@@ -56,7 +56,7 @@ return p.children().length; // a returned value goes to the log
 
 - `p`: `h`, `b`, `gnx`, `children()`, `parent()`, `next()`, `back()`, `subtree()`, `self_and_subtree()`, `level()`, `insertAsLastChild(h)`, `insertAsFirstChild(h)`, `insertAfter(h)`, `insertBefore(h)`, `clone()`, `doDelete()`, `moveOutlineUp()`…, `isMarked()`, `setMarked()`, `isCloned()`, `expand()`, `contract()`, `script`
 - `c`: `p`, `all_positions()`, `all_unique_nodes()`, `rootPosition()`, `selectPosition(p)`, `fileName()`, `save()`, `doCommandByName(name)`, `isChanged()`, `config.getString(name)`, `config.getBool(name)`, `config.getInt(name)`, `config.get(name, fallback)`
-- `g`: `es()`, `note()`, `warning()`, `error()`, `readFile()`, `writeFile()`, `listDir()`, `os_path_exists()`, `os_path_join()`, `os_path_basename()`, `os_path_dirname()`, `shell(cmd)`, `execute_shell_commands()`, `findNodeAnywhere(c, h)`, `splitLines()`
+- `g`: `es()`, `note()`, `warning()`, `error()`, `readFile()`, `writeFile()`, `listDir()`, `os_path_exists()`, `os_path_join()`, `os_path_basename()`, `os_path_dirname()`, `shell(cmd, seconds)` (gets no input; stopped after 60 seconds unless `seconds` says otherwise, 0: never), `execute_shell_commands()`, `findNodeAnywhere(c, h)`, `splitLines()`
 - also `print()`, `log()` and `console.log()`
 
 Everything a script changes is one undo step. `@button` and `@command` nodes run the same way. A node that says `@language python` is handed to `python3` (or the program the `python_path` setting names) with a small `g`/`c`/`p` stand-in, if the machine has one; nothing else uses Python.
@@ -74,7 +74,7 @@ Settings open with ⌘, (the gear in the toolbar, the app menu, or `show-setting
 
 A setting's value comes from, in this order:
 
-1. the open outline's `@settings` tree, as in Leo: a node `@int editor_font_size = 15`, `@bool body_pane_wraps = True`, `@string theme = solarized` or `@color accent_color = #268bd2` under a node `@settings`. It holds while that outline is the one shown. `@ignore` hides a tree of them.
+1. the open outline's `@settings` tree, as in Leo: a node `@int editor_font_size = 15`, `@bool body_pane_wraps = True`, `@string theme = solarized` or `@color accent_color = #268bd2` under a node `@settings`. It holds while that outline is the one shown. `@ignore` hides a tree of them. Where a name is set twice, the last one counts, as in Leo.
 2. what the user chose in the settings window;
 3. the default.
 

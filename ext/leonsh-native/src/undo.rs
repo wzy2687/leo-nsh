@@ -65,6 +65,24 @@ impl UndoManager {
         }
     }
 
+    /// How many steps can be undone: to hand to `drop_unchanged` after work that may do nothing.
+    pub fn depth(&self) -> usize {
+        self.undo_stack.len()
+    }
+
+    /// Takes back the steps recorded since there were `depth` of them, if the outline is still
+    /// what it was when they were recorded: a command that failed, or that found nothing to do,
+    /// leaves no step that undoes nothing.
+    pub fn drop_unchanged(&mut self, depth: usize, outline: &Outline) {
+        while self.undo_stack.len() > depth {
+            let same = self.undo_stack.last().is_some_and(|e| e.snapshot == outline.snapshot());
+            if !same {
+                break;
+            }
+            self.undo_stack.pop();
+        }
+    }
+
     pub fn can_undo(&self) -> bool {
         !self.undo_stack.is_empty()
     }

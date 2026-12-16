@@ -154,6 +154,22 @@ export function shortcutLabels(name: ShortcutName): string[] {
 
 export const keystrokeLabel = label;
 
+/** Why `keystroke` cannot be a shortcut, or "" when it can: not a keystroke, or one the system keeps (⌘Q, ⌘H, ⌘M...). */
+export function keystrokeProblem(keystroke: string): string {
+  try {
+    keymap.label(keystroke);
+  } catch {
+    return `${keystroke} is not a keystroke.`;
+  }
+  try {
+    // Bound and unbound at once: binding is what refuses the keys the system keeps.
+    keymap.bind(keystroke, () => {})();
+  } catch {
+    return `${label(keystroke)} is kept by the system: it cannot be a shortcut.`;
+  }
+  return "";
+}
+
 /** A keystroke with its modifiers in one order, to compare two. */
 export function normalKeystroke(keystroke: string): string {
   const parts = keystroke.toLowerCase().split("+").map((p) => p.trim());

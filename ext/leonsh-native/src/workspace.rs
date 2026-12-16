@@ -723,7 +723,21 @@ impl Workspace {
         Ok(reloaded)
     }
 
-    /// Marks current disk stamps as acknowledged (used when user chooses Ignore or Overwrite).
+    /// The user chose to write the outline over what changed outside: the files that changed are
+    /// written by the next save whether or not the outline changed since it read them. (Without
+    /// this, an untouched tree is not written, and the `.leo` file would then leave an `@file`
+    /// tree to a file that holds something else.)
+    pub fn overwrite_external_changes(&mut self) {
+        let changed = self.check_external_changes().external_changed;
+        if let Some(doc) = self.active_doc_mut() {
+            for c in changed {
+                doc.file_sigs.remove(&PathBuf::from(c.path));
+            }
+        }
+        self.acknowledge_external_changes();
+    }
+
+    /// Marks current disk stamps as acknowledged (used when the user chooses Ignore).
     pub fn acknowledge_external_changes(&mut self) {
         let Some(doc) = self.active_doc_mut() else {
             return;
@@ -1164,6 +1178,7 @@ impl Workspace {
             return self.run_python_script(gnx).map(|_| ());
         }
         const LABEL: &str = "Run Script";
+        let depth = self.active_doc().map(|d| d.undo.depth()).unwrap_or(0);
         if let Some(doc) = self.active_doc_mut() {
             doc.undo.record(&doc.outline, LABEL, None);
         }
@@ -1176,6 +1191,9 @@ impl Workspace {
             doc.outline.repair_positions();
             if !changed {
                 doc.undo.forget_top(LABEL);
+            } else {
+                // It asked for a change that changed nothing (or failed before it changed anything).
+                doc.undo.drop_unchanged(depth, &doc.outline);
             }
         }
         match outcome {
@@ -1528,10 +1546,8 @@ print(json.dumps({"logs": logs, "mutations": mutations, "ops": ops, "error": err
 
         if let Some(err) = parsed.get("error").and_then(|v| v.as_str()) {
             if !err.is_empty() {
-                for line in err.lines() {
-                    self.log_err(line);
-                }
-                return Err(err.to_string());
+                // The caller puts the error in the log, once.
+                return Err(err.trim_end().to_string());
             }
         }
 
@@ -1666,6 +1682,19 @@ print(json.dumps({"logs": logs, "mutations": mutations, "ops": ops, "error": err
 
     /// Executes a Leo command by name (with optional arguments, e.g. `open foo.leo`, `clone-find-all greet`).
     pub fn run_command(&mut self, raw: &str) -> Result<String, String> {
+        let before = self.active_doc().map(|d| (d.id, d.undo.depth()));
+        let result = self.run_command_inner(raw);
+        // Commands record their undo step before they work; one that then failed or changed
+        // nothing leaves none.
+        if let (Some((id, depth)), Some(doc)) = (before, self.active_doc_mut()) {
+            if doc.id == id {
+                doc.undo.drop_unchanged(depth, &doc.outline);
+            }
+        }
+        result
+    }
+
+    fn run_command_inner(&mut self, raw: &str) -> Result<String, String> {
         let trimmed = raw.trim().trim_start_matches(['-', '!']);
         if trimmed.is_empty() {
             return Ok(String::new());
@@ -2302,5 +2331,60 @@ mod tests {
         assert!(fn_body_fresh.contains("return 'v2-from-disk'"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn overwrite_writes_the_outline_over_files_changed_outside() {
+        for kind in ["@file", "@clean"] {
+            let dir = std::env::temp_dir().join(format!("leo_nsh_overwrite_{}_{}", &kind[1..], std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut ws = Workspace::new();
+            ws.new_outline();
+            let doc = ws.active_doc_mut().unwrap();
+            doc.outline.set_headline(&[0], format!("{kind} foo.py")).unwrap();
+            doc.outline.set_body(&[0], "@language python\n@others\n".into()).unwrap();
+            let child = doc.outline.insert_child(&[0], "def a").unwrap();
+            doc.outline.set_body(&child, "def a():\n    return 1\n".into()).unwrap();
+            let leo = dir.join("t.leo");
+            ws.save_active(Some(leo.to_str().unwrap())).unwrap();
+
+            // Someone else writes the file; the outline is not touched.
+            let foo = dir.join("foo.py");
+            let ours = std::fs::read_to_string(&foo).unwrap();
+            std::fs::write(&foo, ours.replace("return 1", "return 999  # written outside, and longer")).unwrap();
+            assert_eq!(ws.check_external_changes().external_changed.len(), 1, "{kind}");
+
+            // "Overwrite", then the save: the file is the outline's again.
+            ws.overwrite_external_changes();
+            ws.save_active(None).unwrap();
+            assert_eq!(std::fs::read_to_string(&foo).unwrap(), ours, "{kind}");
+            assert!(ws.check_external_changes().external_changed.is_empty(), "{kind}");
+
+            // And the outline that is opened next is the one that was saved.
+            let mut again = Workspace::new();
+            again.open_file(leo.to_str().unwrap()).unwrap();
+            let o = &again.active_doc().unwrap().outline;
+            assert_eq!(o.node_at(&[0, 0]).unwrap().body, "def a():\n    return 1\n", "{kind}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_command_that_fails_or_changes_nothing_leaves_no_undo_step() {
+        let mut ws = Workspace::new();
+        ws.new_outline();
+        assert!(!ws.active_doc().unwrap().undo.can_undo());
+        ws.select("0");
+        assert!(ws.run_command("move-outline-left").is_err());
+        assert!(ws.run_command("move-outline-up").is_err());
+        assert!(ws.run_command("demote").is_err());
+        assert!(!ws.active_doc().unwrap().undo.can_undo());
+
+        // One that works still leaves its step.
+        ws.run_command("insert-node Second").unwrap();
+        assert!(ws.active_doc().unwrap().undo.can_undo());
+        ws.run_command("undo").unwrap();
+        assert_eq!(ws.active_doc().unwrap().outline.root_children.len(), 1);
     }
 }

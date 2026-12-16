@@ -47,6 +47,11 @@ export interface FindOptionsState {
   scope: number;
 }
 
+/** Whether `path` names a file in a folder (with "/" or, on Windows, "\\"), not just an outline that was never saved ("Untitled.leo"). */
+export function isFilePath(path: string | null | undefined): path is string {
+  return typeof path === "string" && /[\\/]/.test(path);
+}
+
 export function displayName(path: string): string {
   const clean = path.trim();
   if (!clean) return "Untitled.leo";
@@ -224,7 +229,7 @@ export class LeoStore {
       if (settings.bool("restore_session") && Array.isArray(saved.openFiles) && saved.openFiles.length > 0) {
         let openedAny = false;
         for (const p of saved.openFiles) {
-          if (typeof p === "string" && p.includes("/")) {
+          if (isFilePath(p)) {
             const err = this.engine.openFile(p);
             if (!err) openedAny = true;
           }
@@ -244,12 +249,12 @@ export class LeoStore {
 
   private persistSession() {
     const s = this.state();
-    const openFiles = s.files.map((f) => f.path).filter((p) => p.includes("/"));
+    const openFiles = s.files.map((f) => f.path).filter((p) => isFilePath(p));
     const active = s.files.find((f) => f.active);
     const payload = JSON.stringify({
       recentFiles: s.recentFiles,
       openFiles,
-      activePath: active && active.path.includes("/") ? active.path : null,
+      activePath: active && isFilePath(active.path) ? active.path : null,
     });
     void Storage.setItem("leonsh:session", payload).catch(() => {});
   }
@@ -424,7 +429,7 @@ export class LeoStore {
 
   async saveActive(): Promise<boolean> {
     const currentPath = this.state().filePath;
-    if (!currentPath || !currentPath.includes("/")) {
+    if (!isFilePath(currentPath)) {
       return this.saveAsWithDialog();
     }
     const decision = await this.checkExternalChanges("beforeSave");
@@ -490,7 +495,8 @@ export class LeoStore {
         return "reloaded";
       }
       if (res.action === "overwrite") {
-        this.engine.acknowledgeExternalChanges();
+        // The save that follows writes the outline over the files that changed.
+        this.engine.overwriteExternalChanges();
         return "proceed";
       }
       return "cancel";

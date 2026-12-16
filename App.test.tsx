@@ -223,7 +223,7 @@ function storedSettings(app: Awaited<ReturnType<typeof open>>) {
     values?: Record<string, unknown>;
     shortcuts?: Record<string, string[]>;
     themeOverrides?: { light: Record<string, string>; dark: Record<string, string> };
-    customThemes?: { id: string; name: string }[];
+    customThemes?: { id: string; name: string; light: Record<string, string>; dark: Record<string, string> }[];
   };
 }
 
@@ -363,4 +363,103 @@ test("settings: a pasted theme is added, and the settings travel as JSON", async
   await app.type("id:body-editor", "g.es('wraps:' + c.config.getBool('body_pane_wraps') + ' size:' + c.config.getInt('editor_font_size'))");
   await app.press("id:btn-run-script");
   await app.waitFor("text:wraps:true size:13");
+});
+
+test("settings: themes of any name are kept apart, and one side is the whole theme", async () => {
+  const app = await openMac();
+  await app.press("id:btn-settings");
+
+  // Two names that leave nothing to make an id of are still two themes.
+  await app.type("id:theme-text", ":root{--background:#fdf6e3}");
+  await app.type("id:theme-name", "护眼");
+  await app.press("id:theme-add");
+  await app.waitUntil(() => storedSettings(app).customThemes?.length === 1);
+  await app.clear("id:theme-text");
+  await app.type("id:theme-text", ".dark{--background:#101010}");
+  await app.clear("id:theme-name");
+  await app.type("id:theme-name", "暖白");
+  await app.press("id:theme-add");
+  await app.waitUntil(() => storedSettings(app).customThemes?.length === 2);
+  const themes = storedSettings(app).customThemes ?? [];
+  expect(themes.map((t) => [t.id, t.name])).toEqual([
+    ["custom-theme", "护眼"],
+    ["custom-theme-2", "暖白"],
+  ]);
+  // A theme with one side shows it in both appearances.
+  expect(themes[0].dark).toEqual({ background: "#fdf6e3" });
+  expect(themes[1].light).toEqual({ background: "#101010" });
+  await app.press("id:theme-custom-theme");
+  await app.press("id:scheme-dark");
+  await app.waitUntil(() => app.viewStyle("id:workbench")?.backgroundColor === "#fdf6e3ff");
+  // Added again under its name, a theme replaces itself.
+  await app.clear("id:theme-text");
+  await app.type("id:theme-text", ":root{--background:#eeeeee}");
+  await app.clear("id:theme-name");
+  await app.type("id:theme-name", "护眼");
+  await app.press("id:theme-add");
+  await app.waitUntil(() => app.viewStyle("id:workbench")?.backgroundColor === "#eeeeeeff");
+  expect(storedSettings(app).customThemes?.map((t) => t.id)).toEqual(["custom-theme-2", "custom-theme"]);
+}, 90_000); // In a real window the typing takes its time.
+
+test("settings: an emptied field stays empty, and what was typed is taken when the window closes", async () => {
+  const app = await openMac();
+  await app.press("id:btn-settings");
+  // The accent field can be emptied, and left empty it takes the accent away.
+  await app.press("id:accent-blue");
+  expect(storedSettings(app).values?.accent_color).toBe("#2563eb");
+  await app.clear("id:accent-hex");
+  await app.type("id:accent-hex", "#1");
+  await app.clear("id:accent-hex");
+  expect(app.value("id:accent-hex")).toBe("");
+  await app.press("id:settings-page-editor");
+  await app.waitUntil(() => storedSettings(app).values?.accent_color === undefined);
+
+  // What was typed into a field is taken when the window closes, Return or not.
+  await app.type("id:set-editor_font_family", "Menlo");
+  await app.window("settings").pressClose();
+  await app.waitUntil(() => storedSettings(app).values?.editor_font_family === "Menlo");
+});
+
+test("settings: JSON that is not settings is refused, and keys the system keeps are named", async () => {
+  const app = await openMac({ [SETTINGS_KEY]: JSON.stringify({ version: 1, values: { editor_font_size: 16 } }) });
+  await app.press("id:btn-settings");
+  await app.press("id:settings-page-json");
+  await app.clear("id:settings-json");
+  await app.type("id:settings-json", '{"values":"abc"}');
+  await app.press("id:json-apply");
+  await app.waitFor('text:"values" is a JSON object.');
+  expect(storedSettings(app).values).toEqual({ editor_font_size: 16 });
+  await app.clear("id:settings-json");
+  await app.type("id:settings-json", '{"values":{"tab_width":2},"shortcuts":{"showShortcuts":["f1","mod+m"]}}');
+  await app.press("id:json-apply");
+  await app.waitFor("text:Applied. Cannot be shortcuts, not bound: mod+m (showShortcuts)");
+  expect(storedSettings(app).values).toEqual({ tab_width: 2 });
+});
+
+test("save: Overwrite writes the outline over a file that changed outside", async () => {
+  const app = await openMac();
+  const dir = `target/ui-test-overwrite-${Date.now()}`;
+  await app.type("id:minibuffer-input", "new-outline\n");
+  await app.keyboard.press("f2");
+  await app.type("id:inline-headline-input", "@clean note.txt\n");
+  await app.type("id:body-editor", "ours");
+  await app.type("id:minibuffer-input", `save-as ${dir}/t.leo\n`);
+  await app.waitFor("text:saved: t.leo");
+
+  // Something else writes the file (a script's g.writeFile is not the outline writing it).
+  await app.press("id:btn-insert");
+  await app.type("id:inline-headline-input", "writer\n");
+  await app.type("id:body-editor", "g.writeFile('note.txt', 'theirs, and longer\\n'); g.es('written outside');");
+  await app.press("id:btn-run-script");
+  await app.waitFor("text:written outside");
+
+  app.onDialog((dialog) => ((dialog.title ?? "").includes("changed on disk") ? "Overwrite" : null));
+  await app.keyboard.press("mod+s");
+  await app.waitUntil(() => app.dialogs().length === 1);
+
+  await app.press("id:btn-insert");
+  await app.type("id:inline-headline-input", "reader\n");
+  await app.type("id:body-editor", "g.es('file:' + g.readFile('note.txt').trim());");
+  await app.press("id:btn-run-script");
+  await app.waitFor("text:file:ours");
 });

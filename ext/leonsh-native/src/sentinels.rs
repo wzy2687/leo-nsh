@@ -1329,38 +1329,54 @@ pub fn propagate(old: &Composed, new_public: &str, ctx: &FileContext) -> String 
         }
     };
 
+    // The lines of @first directives stand before @+leo and those of @last after @-leo, outside
+    // every node. They are taken by place: the file's first lines are its @first lines and its
+    // last lines its @last lines, as many as the outline has directives. Whatever else was
+    // added at either end goes into the nodes, so no line of the file is left out.
+    let n = a.len();
+    let first = old.lines.iter().take_while(|l| !l.sentinel).count().min(n);
+    let last = old.lines.iter().rev().take_while(|l| !l.sentinel).count().min(n - first);
+    let first_now = first.min(b.len());
+    let last_now = last.min(b.len() - first_now);
+    let (a_mid, b_mid) = (&a[first..n - last], &b[first_now..b.len() - last_now]);
+
+    for i in 0..first {
+        put_sentinels(&mut out, i);
+        if let Some(line) = b.get(i).filter(|_| i < first_now) {
+            out.push_str(line);
+        }
+    }
     // The leading sentinels come first, so that lines added at the top land in the root.
-    put_sentinels(&mut out, 0);
-    let skip_first = !sentinels.is_empty();
+    put_sentinels(&mut out, first);
     let sentinels_at = |out: &mut String, i: usize| {
-        if !(skip_first && i == 0) {
+        if i != first {
             put_sentinels(out, i);
         }
     };
 
-    let diff = TextDiff::from_slices(&a, &b);
+    let diff = TextDiff::from_slices(a_mid, b_mid);
     for op in diff.ops() {
         match *op {
             DiffOp::Equal { old_index, len, .. } => {
                 for i in old_index..old_index + len {
-                    sentinels_at(&mut out, i);
-                    put_plain(&mut out, a[i]);
+                    sentinels_at(&mut out, first + i);
+                    put_plain(&mut out, a_mid[i]);
                 }
             }
             DiffOp::Delete { old_index, old_len, .. } => {
                 for i in old_index..old_index + old_len {
-                    sentinels_at(&mut out, i);
+                    sentinels_at(&mut out, first + i);
                 }
             }
             DiffOp::Insert { new_index, new_len, .. } => {
-                for line in &b[new_index..new_index + new_len] {
+                for line in &b_mid[new_index..new_index + new_len] {
                     put_plain(&mut out, line);
                 }
             }
             DiffOp::Replace { old_index, old_len, new_index, new_len } => {
-                let mut new_lines = b[new_index..new_index + new_len].iter();
+                let mut new_lines = b_mid[new_index..new_index + new_len].iter();
                 for i in old_index..old_index + old_len {
-                    sentinels_at(&mut out, i);
+                    sentinels_at(&mut out, first + i);
                     if let Some(line) = new_lines.next() {
                         put_plain(&mut out, line);
                     }
@@ -1369,6 +1385,13 @@ pub fn propagate(old: &Composed, new_public: &str, ctx: &FileContext) -> String 
                     put_plain(&mut out, line);
                 }
             }
+        }
+    }
+    // The sentinels that close the file (up to @-leo), then the @last lines.
+    for i in (n - last)..n {
+        sentinels_at(&mut out, i);
+        if let Some(line) = b.get(b.len() - last_now + (i - (n - last))).filter(|_| i - (n - last) < last_now) {
+            out.push_str(line);
         }
     }
     for s in trailing {
@@ -1549,5 +1572,50 @@ class K:
         assert_eq!(o2.nodes["r.3"].body, "def g():\n    pass\n");
         // What the outline now writes is what is on disk.
         assert_eq!(compose(&o2, "r.1", &ctx, true).public_text(), edited);
+    }
+
+    #[test]
+    fn propagate_keeps_every_line_added_around_first_and_last_lines() {
+        let o = outline_with(
+            &[
+                ("r.1", "@clean run.py", "@first #!/usr/bin/env python3\n@language python\nimport os\n@others\n@last # EOF\n", &["r.2"]),
+                ("r.2", "a", "def a():\n    return 1\n", &[]),
+            ],
+            &["r.1"],
+        );
+        let ctx = python();
+        let old = compose(&o, "r.1", &ctx, true);
+        let written = "#!/usr/bin/env python3\nimport os\ndef a():\n    return 1\n# EOF\n";
+        assert_eq!(old.public_text(), written);
+        let update = |edited: &str| {
+            let mut o2 = o.clone();
+            apply(&mut o2, "r.1", parse(&propagate(&old, edited, &ctx), "r.1").unwrap());
+            // Whatever was done to the file, the outline writes that file.
+            assert_eq!(compose(&o2, "r.1", &ctx, true).public_text(), edited, "{edited}");
+            o2
+        };
+
+        // Untouched, and a change in the middle.
+        assert_eq!(update(written).nodes["r.1"].body, o.nodes["r.1"].body);
+        let o2 = update("#!/usr/bin/env python3\nimport os\ndef a():\n    return 2\n# EOF\n");
+        assert_eq!(o2.nodes["r.2"].body, "def a():\n    return 2\n");
+        assert_eq!(o2.nodes["r.1"].body, o.nodes["r.1"].body);
+
+        // The first and the last line themselves changed.
+        let o2 = update("#!/usr/bin/python\nimport os\ndef a():\n    return 1\n# The end\n");
+        assert_eq!(o2.nodes["r.1"].body, "@first #!/usr/bin/python\n@language python\nimport os\n@others\n@last # The end\n");
+
+        // A line above the first line: it is the first line now, and the old one is kept.
+        let o2 = update("# coding: utf-8\n#!/usr/bin/env python3\nimport os\ndef a():\n    return 1\n# EOF\n");
+        assert_eq!(o2.nodes["r.1"].body, "@first # coding: utf-8\n@language python\n#!/usr/bin/env python3\nimport os\n@others\n@last # EOF\n");
+
+        // A line below the last line: it is the last line now, and the old one is kept.
+        let o2 = update("#!/usr/bin/env python3\nimport os\ndef a():\n    return 1\n# EOF\nmain()\n");
+        assert_eq!(o2.nodes["r.1"].body, "@first #!/usr/bin/env python3\n@language python\nimport os\n@others\n@last main()\n");
+        assert_eq!(o2.nodes["r.2"].body, "def a():\n    return 1\n# EOF\n");
+
+        // Nearly everything deleted.
+        update("#!/usr/bin/env python3\n# EOF\n");
+        update("#!/usr/bin/env python3\n");
     }
 }

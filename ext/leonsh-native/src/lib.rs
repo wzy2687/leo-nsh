@@ -300,7 +300,10 @@ impl LeoEngine {
     pub fn run_python_script(&mut self, gnx: String) -> String {
         match self.ws.run_python_script(&gnx) {
             Ok(_) => String::new(),
-            Err(e) => e,
+            Err(e) => {
+                self.ws.log_err(&e);
+                e
+            }
         }
     }
 
@@ -334,6 +337,11 @@ impl LeoEngine {
     /// Acknowledges current disk timestamps so ignored external changes do not re-prompt.
     pub fn acknowledge_external_changes(&mut self) {
         self.ws.acknowledge_external_changes();
+    }
+
+    /// The user chose Overwrite: the next save writes the outline over the files that changed outside.
+    pub fn overwrite_external_changes(&mut self) {
+        self.ws.overwrite_external_changes();
     }
 
     /// Restores recent file paths from persisted client storage (JSON array of path strings).

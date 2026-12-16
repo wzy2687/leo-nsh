@@ -248,6 +248,10 @@ function BodyEditor(props: { shown: Shown }) {
     if (selections) editor?.setSelections(selections);
     if (focus) editor?.focus();
   });
+  // The find bar and the commands do not go on talking to an editor that is gone.
+  cleanup(() => {
+    if (liveEditor === editor) liveEditor = undefined;
+  });
 
   effect(() => {
     const match = store.reveal();

@@ -266,6 +266,7 @@ export function parseThemeText(text: string): { light: ThemeVars; dark: ThemeVar
   }
   // One side alone is a whole theme: the other appearance shows the same colors.
   if (Object.keys(light).length === 0) light = { ...dark };
+  if (Object.keys(dark).length === 0) dark = { ...light };
   return { light, dark };
 }
 

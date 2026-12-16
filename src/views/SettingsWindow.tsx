@@ -20,6 +20,7 @@ import {
   isCustomShortcut,
   keysOf,
   keystrokeLabel,
+  keystrokeProblem,
   keystrokeOf,
   setShortcutRecorder,
   shortcutGroups,
@@ -45,6 +46,23 @@ export function showSettings(at?: Page) {
   if (at) page.set(at);
   query.set("");
   store.settingsOpen.set(true);
+}
+
+/**
+ * Text fields take what was typed when they are left or Return is pressed. Closing the window
+ * does neither, so the fields that hold something not yet taken are asked for it then.
+ */
+const untaken = new Set<() => void>();
+function takeUntaken() {
+  for (const take of [...untaken]) take();
+}
+/** For a field's component: `commit` runs when the window closes and when the field goes away. */
+function commitOnLeave(commit: () => void) {
+  untaken.add(commit);
+  cleanup(() => {
+    commit();
+    untaken.delete(commit);
+  });
 }
 
 const fieldClass = "h-7 rounded-md border border-input bg-background px-2 text-xs text-foreground focus-visible:border-ring";
@@ -146,6 +164,7 @@ function TextControl(props: { def: SettingDef }) {
     draft.set(null);
     settings.set(def.key, text.trim());
   };
+  commitOnLeave(commit);
   return (
     <Input
       testID={`set-${def.key}`}
@@ -333,21 +352,31 @@ function ThemeCard(props: { theme: ThemeDef }) {
 }
 
 function AccentPicker() {
-  const draft = signal("");
+  // What is being typed; null while the field shows the setting. (An emptied field is "": it
+  // stays empty, and leaving it so takes the accent away.)
+  const draft = signal<string | null>(null);
   const current = () => String(settings.userValue("accent_color"));
   const take = (text: string) => {
     const t = text.trim();
     const hex = t === "" || t.startsWith("#") ? t : `#${t}`;
     if (hex === "" || isHexColor(hex)) {
       settings.set("accent_color", hex);
-      draft.set("");
+      draft.set(null);
     }
   };
+  const choose = (color: string) => {
+    draft.set(null);
+    settings.set("accent_color", color);
+  };
+  commitOnLeave(() => {
+    const text = draft();
+    if (text !== null) take(text);
+  });
   return (
     <View class="flex-row flex-wrap items-center gap-2 px-3 py-2.5">
       <Button
         testID="accent-none"
-        onPress={() => settings.set("accent_color", "")}
+        onPress={() => choose("")}
         accessibilityLabel="The theme's own accent"
         class={buttonClass}
         classList={{ "border-primary": current() === "" }}
@@ -358,7 +387,7 @@ function AccentPicker() {
         {(preset) => (
           <Button
             testID={`accent-${preset().name.toLowerCase()}`}
-            onPress={() => settings.set("accent_color", preset().color)}
+            onPress={() => choose(preset().color)}
             accessibilityLabel={`${preset().name} accent`}
             tooltip={<Hint text={preset().name} />}
             class="size-6 items-center justify-center rounded-full border-2 border-transparent focus-visible:outline-2 focus-visible:outline-ring"
@@ -370,11 +399,12 @@ function AccentPicker() {
       </Each>
       <Input
         testID="accent-hex"
-        value={draft() !== "" ? draft() : current()}
+        value={draft() ?? current()}
         onChange={({ value }) => draft.set(value)}
-        onSubmit={() => take(draft() !== "" ? draft() : current())}
+        onSubmit={() => take(draft() ?? current())}
         onBlur={() => {
-          if (draft() !== "") take(draft());
+          const text = draft();
+          if (text !== null) take(text);
         }}
         accessibilityLabel="Accent color as hex"
         placeholder="#rrggbb"
@@ -536,10 +566,9 @@ function takeKeystroke(name: ShortcutName, keystroke: string | null) {
     recordNote.set({ name, text: `${keystrokeLabel(keystroke)} types text: use it with ⌘, ⌃ or ⌥, or use a function key.` });
     return;
   }
-  try {
-    keystrokeLabel(keystroke);
-  } catch {
-    recordNote.set({ name, text: `${keystroke} cannot be a shortcut.` });
+  const problem = keystrokeProblem(keystroke);
+  if (problem) {
+    recordNote.set({ name, text: problem });
     return;
   }
   const others = commandsOn(keystroke, name);
@@ -682,9 +711,18 @@ function JsonPage() {
           testID="json-apply"
           label="Apply"
           onPress={() => {
-            const problem = settings.importJson(draft);
-            if (problem.startsWith("Not valid") || problem.startsWith("Settings are")) note.set(problem);
-            else reload(problem || "Applied.");
+            const done = settings.importJson(draft);
+            if (!done.taken) {
+              note.set(done.note);
+              return;
+            }
+            // Shortcuts written by hand may name keys that cannot be bound: say which.
+            const unbound: string[] = [];
+            for (const [name, keys] of Object.entries(settings.shortcutOverrides())) {
+              for (const key of keys ?? []) if (keystrokeProblem(key)) unbound.push(`${key} (${name})`);
+            }
+            const said = [done.note || "Applied.", unbound.length > 0 ? `Cannot be shortcuts, not bound: ${unbound.join(", ")}` : ""];
+            reload(said.filter(Boolean).join(" "));
           }}
         />
         <TextButton
@@ -793,6 +831,7 @@ export function SettingsWindow() {
       parent="main"
       open={store.settingsOpen()}
       onOpenChange={({ open }) => {
+        if (!open) takeUntaken();
         store.settingsOpen.set(open);
         if (!open) recording.set(null);
       }}

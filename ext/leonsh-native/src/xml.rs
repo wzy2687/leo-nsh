@@ -256,26 +256,10 @@ fn escape_attr(s: &str, out: &mut String) {
 /// The value of an `@string stylesheet = ...` setting, which Leo writes as an
 /// `<?xml-stylesheet ... ?>` line.
 fn stylesheet_setting(outline: &Outline) -> Option<String> {
-    for gnx in &outline.root_children {
-        let mut stack = vec![gnx.as_str()];
-        let mut seen = HashSet::new();
-        while let Some(g) = stack.pop() {
-            if !seen.insert(g) {
-                continue;
-            }
-            let Some(n) = outline.nodes.get(g) else { continue };
-            if let Some(rest) = n.headline.trim().strip_prefix("@string stylesheet") {
-                if let Some(value) = rest.trim_start().strip_prefix('=') {
-                    let value = value.trim();
-                    if !value.is_empty() {
-                        return Some(value.to_string());
-                    }
-                }
-            }
-            stack.extend(n.children.iter().map(|s| s.as_str()));
-        }
-    }
-    None
+    // Leo's c.config.getString('stylesheet'): a setting, so only under @settings.
+    let settings = outline.own_settings();
+    let value = settings.values.get("stylesheet")?.value.trim();
+    if value.is_empty() { None } else { Some(value.to_string()) }
 }
 
 /// Serializes an [`Outline`] to Leo's `.leo` XML (`file_format="2"`), every node included.
@@ -320,7 +304,10 @@ pub fn write_leo_xml_thin(outline: &Outline, thin_roots: &HashSet<String>) -> Re
             out.push('"');
         }
         out.push('>');
-        escape_text(&node.body, &mut out);
+        // A file node whose tree its file holds: only the attributes are kept here.
+        if !thin_roots.contains(gnx) {
+            escape_text(&node.body, &mut out);
+        }
         out.push_str("</t>\n");
     }
     out.push_str("</tnodes>\n</leo_file>\n");
@@ -369,7 +356,9 @@ fn write_vnode<'a>(
     escape_text(&node.headline, out);
     out.push_str("</vh>");
     let thin = thin_roots.contains(gnx);
-    if !thin {
+    // Leo writes no <t> for such a file node. One that came with attributes of its own on its
+    // <t> keeps the element, without the text, so that they are not lost.
+    if !thin || !node.tua.is_empty() {
         with_body.push(gnx);
     }
     if thin || node.children.is_empty() {
@@ -436,5 +425,33 @@ mod tests {
             assert_eq!(rv.body, orig_v.body);
             assert_eq!(rv.children, orig_v.children);
         }
+    }
+
+    #[test]
+    fn a_thin_file_node_keeps_the_attributes_of_its_t_element_and_the_stylesheet_is_a_setting() {
+        let mut o = Outline::new_empty();
+        o.set_headline(&[0], "@file a.py".into()).unwrap();
+        o.set_body(&[0], "@others\n".into()).unwrap();
+        o.insert_child(&[0], "kid").unwrap();
+        let root = o.gnx_at(&[0]).unwrap().to_string();
+        let thin: HashSet<String> = [root.clone()].into_iter().collect();
+
+        // As Leo writes it: no <t> for the file node.
+        let plain = write_leo_xml_thin(&o, &thin).unwrap();
+        assert!(!plain.contains(&format!("<t tx=\"{root}\"")), "{plain}");
+
+        o.nodes.get_mut(&root).unwrap().tua.insert("note".into(), "kept".into());
+        let text = write_leo_xml_thin(&o, &thin).unwrap();
+        assert!(text.contains(&format!("<t tx=\"{root}\" note=\"kept\"></t>")), "{text}");
+        assert!(!text.contains("kid"), "{text}");
+        assert_eq!(parse_leo_xml(&text).unwrap().nodes[&root].tua["note"], "kept");
+
+        // A node that only looks like the setting is not one; under @settings it is.
+        let mut o = Outline::new_empty();
+        o.set_headline(&[0], "@string stylesheet = not.xsl".into()).unwrap();
+        assert!(!write_leo_xml(&o).unwrap().contains("xml-stylesheet"));
+        o.insert_node(&[0], "@settings").unwrap();
+        o.insert_child(&[1], "@string stylesheet = ekr_test.xsl type=\"text/xsl\"").unwrap();
+        assert!(write_leo_xml(&o).unwrap().contains("<?xml-stylesheet ekr_test.xsl type=\"text/xsl\" ?>\n"));
     }
 }

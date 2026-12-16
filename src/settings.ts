@@ -384,7 +384,13 @@ export const settings = {
     if (!title) return "Give the theme a name.";
     const parsed = parseThemeText(text);
     if (typeof parsed === "string") return parsed;
-    const id = `custom-${title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "theme"}`;
+    // A theme added again under its name replaces itself; another name never takes its place,
+    // whatever is left of the names when they are made into ids (nothing, of a name in Chinese).
+    const themes = stored().customThemes;
+    const same = themes.find((t) => t.name === title);
+    const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "theme";
+    let id = same?.id ?? `custom-${slug}`;
+    for (let n = 2; !same && themes.some((t) => t.id === id); n++) id = `custom-${slug}-${n}`;
     const problem = show({ cssVars: parsed });
     if (problem) {
       show(currentTheme());
@@ -412,20 +418,25 @@ export const settings = {
     return JSON.stringify(stored(), null, 2);
   },
 
-  /** Takes settings from JSON in place of the current ones. Gives the problem, or "" when taken. */
-  importJson(text: string): string {
+  /** Takes settings from JSON in place of the current ones: whether they were taken, and what to say about it. */
+  importJson(text: string): { taken: boolean; note: string } {
     let raw: unknown;
     try {
       raw = JSON.parse(text);
     } catch (e) {
-      return `Not valid JSON: ${e instanceof Error ? e.message : String(e)}`;
+      return { taken: false, note: `Not valid JSON: ${e instanceof Error ? e.message : String(e)}` };
     }
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return "Settings are a JSON object.";
+    const isMap = (v: unknown) => v !== null && typeof v === "object" && !Array.isArray(v);
+    if (!isMap(raw)) return { taken: false, note: "Settings are a JSON object." };
     const src = raw as Record<string, unknown>;
+    for (const part of ["values", "shortcuts", "themeOverrides"]) {
+      if (src[part] !== undefined && !isMap(src[part])) return { taken: false, note: `"${part}" is a JSON object.` };
+    }
+    if (src.customThemes !== undefined && !Array.isArray(src.customThemes)) return { taken: false, note: '"customThemes" is a JSON array.' };
     const unknown = Object.keys((src.values ?? {}) as object).filter((k) => !BY_CANONICAL.has(canonicalName(k)));
     stored.set(normalize(raw));
     persist();
-    return unknown.length > 0 ? `Taken. Not settings, left out: ${unknown.join(", ")}` : "";
+    return { taken: true, note: unknown.length > 0 ? `Taken. Not settings, left out: ${unknown.join(", ")}` : "" };
   },
 
   async load() {
