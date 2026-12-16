@@ -470,3 +470,64 @@ test("save: Overwrite writes the outline over a file that changed outside", asyn
   await app.press("id:btn-run-script");
   await app.waitFor("text:file:ours");
 });
+
+test("rename: a headline that is being typed is kept when something else is done", async () => {
+  const app = await openDesktop();
+  await app.press("id:btn-insert");
+  await app.type("id:inline-headline-input", "First Title");
+  // Another node is made while the first one's headline is still being typed.
+  await app.keyboard.press("mod+i");
+  await app.type("id:inline-headline-input", "Second Title");
+  // And a command is run from the toolbar.
+  await app.press("id:btn-clone");
+  expect(app.texts()).toContain("First Title");
+  expect(app.count("Second Title")).toBe(2);
+});
+
+test("close: outlines that are not saved are asked about before the window or the app goes", async () => {
+  const app = await openMac();
+  await app.press("id:btn-insert");
+  await app.type("id:inline-headline-input", "Unsaved Work\n");
+  const asked: string[] = [];
+  let answer = "Cancel";
+  app.onDialog((dialog) => {
+    asked.push(dialog.title ?? "");
+    return answer;
+  });
+
+  // The close button asks, and Cancel leaves the window and the work as they are.
+  await app.window("main").pressClose();
+  await app.waitUntil(() => asked.length === 1);
+  expect(asked[0]).toContain("Save changes");
+  expect(app.window("main").state()).not.toBeNull();
+  expect(app.texts()).toContain("Unsaved Work");
+
+  // Quit asks too (a headless run can ask to quit; a real window is quit by the system).
+  const canAskToQuit = await app.quitRequest().then(
+    () => true,
+    () => false,
+  );
+  if (canAskToQuit) {
+    await app.waitUntil(() => asked.length === 2);
+    expect(app.quit()).toBe(false);
+    answer = "Don't Save";
+    await app.quitRequest();
+    await app.waitUntil(() => app.quit());
+  } else {
+    answer = "Don't Save";
+    await app.window("main").pressClose();
+    await app.waitUntil(() => app.window("main").state() === null);
+  }
+});
+
+test("close: an outline with nothing to save closes without a question", async () => {
+  const app = await openMac();
+  const asked: string[] = [];
+  app.onDialog((dialog) => {
+    asked.push(dialog.title ?? "");
+    return "Cancel";
+  });
+  await app.window("main").pressClose();
+  await app.waitUntil(() => app.window("main").state() === null);
+  expect(asked).toEqual([]);
+});

@@ -83,6 +83,9 @@ export class LeoStore {
   readonly leoCommands: Signal<LeoCommandDto[]>;
   readonly lowerTab = signal<"log" | "nav" | "find" | "preview">("log");
   readonly editingId = signal<string | null>(null);
+  /** The text of the headline that is being typed: its editor sets this while it is there. */
+  renameDraft: (() => string) | null = null;
+  private leaving: Promise<boolean> | null = null;
   readonly outlineFocusRequests = signal(0);
   readonly bodyFocusRequests = signal(0);
   readonly activePane = signal<"outline" | "body">("outline");
@@ -310,9 +313,7 @@ export class LeoStore {
   }
 
   select(id: string) {
-    if (this.editingId() && this.editingId() !== id) {
-      this.editingId.set(null);
-    }
+    if (this.editingId() !== id) this.takeRename();
     this.engine.select(id);
     this.refresh();
   }
@@ -332,6 +333,22 @@ export class LeoStore {
     this.editingId.set(target);
   }
 
+  /**
+   * Takes the headline that is being typed, as Return would: before anything else is done to
+   * the outline. (What comes next may take the editor away, or move another node to the place
+   * the editor is at, and the text would be lost or given to that node.)
+   */
+  takeRename() {
+    const id = this.editingId();
+    if (id === null) return;
+    const draft = this.renameDraft?.();
+    this.editingId.set(null);
+    if (draft !== undefined && draft !== this.nodes()[id]?.label) {
+      this.engine.setHeadline(id, draft);
+      this.refresh();
+    }
+  }
+
   endRename(id: string, nextHeadline: string | null, refocusOutline = false) {
     if (this.editingId() !== id) return;
     this.editingId.set(null);
@@ -347,6 +364,7 @@ export class LeoStore {
   run(command: string) {
     const trimmed = command.trim();
     if (!trimmed) return;
+    this.takeRename();
     const clean = trimmed.replace(/^[-!]/, "");
     if (clean === "execute-script") {
       this.runScript();
@@ -385,6 +403,7 @@ export class LeoStore {
   }
 
   insertNode(startEditing = true) {
+    this.takeRename();
     this.engine.runCommand("insert-node");
     this.refresh();
     if (startEditing) {
@@ -394,6 +413,7 @@ export class LeoStore {
   }
 
   insertChildNode(startEditing = true) {
+    this.takeRename();
     this.engine.runCommand("insert-child");
     this.refresh();
     if (startEditing) {
@@ -403,18 +423,20 @@ export class LeoStore {
   }
 
   newFile() {
+    this.takeRename();
     this.engine.newOutline();
     this.refresh(true);
   }
 
   openFile(path: string) {
+    this.takeRename();
     this.engine.openFile(path);
     this.refresh(true);
     this.persistSession();
   }
 
   switchFile(id: number) {
-    this.editingId.set(null);
+    this.takeRename();
     this.engine.switchFile(id);
     this.refresh(true);
     this.persistSession();
@@ -428,6 +450,7 @@ export class LeoStore {
   }
 
   async saveActive(): Promise<boolean> {
+    this.takeRename();
     const currentPath = this.state().filePath;
     if (!isFilePath(currentPath)) {
       return this.saveAsWithDialog();
@@ -515,7 +538,43 @@ export class LeoStore {
     return err === "";
   }
 
+  /**
+   * Asks about every outline with changes that are not saved, before the app or its window
+   * goes. True: they are saved or given up, and it may go.
+   */
+  confirmLeaving(): Promise<boolean> {
+    // One round of questions at a time, whoever asks (the window's close button, Quit).
+    this.leaving ??= this.askAboutUnsaved().finally(() => {
+      this.leaving = null;
+    });
+    return this.leaving;
+  }
+
+  private async askAboutUnsaved(): Promise<boolean> {
+    this.takeRename();
+    for (const file of this.files().filter((f) => f.changed)) {
+      const res = await AlertDialog.show({
+        title: `Save changes to "${displayName(file.path)}" before closing?`,
+        description: "Your changes will be lost if you don't save them.",
+        actions: [
+          { id: "save", label: "Save", role: "default" },
+          { id: "discard", label: "Don't Save", role: "destructive" },
+          { id: "cancel", label: "Cancel", role: "cancel" },
+        ],
+      });
+      if (!res.action || res.action === "cancel") return false;
+      if (res.action === "save") {
+        this.engine.switchFile(file.id);
+        this.refresh(true);
+        if (!(await this.saveActive())) return false;
+      }
+    }
+    return true;
+  }
+
   async closeWithPrompt(file: OpenFileDto) {
+    this.takeRename();
+    file = this.files().find((f) => f.id === file.id) ?? file;
     if (file.changed) {
       const name = displayName(file.path);
       const res = await AlertDialog.show({
@@ -615,6 +674,7 @@ export class LeoStore {
    * and any error, go to the log.
    */
   runScript(gnx = "") {
+    this.takeRename();
     this.engine.runScript(gnx);
     this.lowerTab.set("log");
     this.refresh(true);
@@ -667,6 +727,7 @@ export class LeoStore {
   }
 
   navGoTo(entry: NavEntryDto) {
+    this.takeRename();
     this.navActiveKey.set(entry.key);
     this.engine.revealAndSelect(entry.pos_id);
     this.refresh();
@@ -696,6 +757,7 @@ export class LeoStore {
   }
 
   outlineFind(direction: "next" | "previous") {
+    this.takeRename();
     if (!this.findText()) return;
     const raw = this.engine.findStepJson(this.buildSearchOptsJson(), direction === "next");
     const hit = JSON.parse(raw) as SearchHitDto | null;
@@ -715,6 +777,7 @@ export class LeoStore {
   }
 
   outlineReplace(thenFind: boolean) {
+    this.takeRename();
     if (!this.findText()) return;
     const raw = this.engine.replaceOneJson(this.buildSearchOptsJson(), this.changeText(), thenFind);
     const res = JSON.parse(raw) as { replaced: boolean; next: SearchHitDto | null };
@@ -729,6 +792,7 @@ export class LeoStore {
   }
 
   outlineReplaceAll() {
+    this.takeRename();
     if (!this.findText()) return;
     const count = this.engine.replaceAllJson(this.buildSearchOptsJson(), this.changeText());
     this.refresh(true);
@@ -736,6 +800,7 @@ export class LeoStore {
   }
 
   outlineCloneFind() {
+    this.takeRename();
     if (!this.findText().trim()) return;
     const err = this.engine.cloneFindJson(this.buildSearchOptsJson());
     this.refresh();

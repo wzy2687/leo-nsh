@@ -780,6 +780,36 @@ impl Outline {
         Ok(self.selected.clone())
     }
 
+    /// The nodes on the way to `pos`, each as its gnx and which of its siblings of that gnx it is
+    /// (0 but for a node that stands more than once in one list): a way to name a place that
+    /// still holds after nodes before it come and go. `follow_trail` finds the place again.
+    pub fn trail_of(&self, pos: &[usize]) -> Option<Vec<(String, usize)>> {
+        let mut trail = Vec::with_capacity(pos.len());
+        let mut list: &[String] = &self.root_children;
+        for &i in pos {
+            let gnx = list.get(i)?;
+            let nth = list[..i].iter().filter(|g| *g == gnx).count();
+            trail.push((gnx.clone(), nth));
+            list = &self.nodes.get(gnx)?.children;
+        }
+        Some(trail)
+    }
+
+    /// Where the place that `trail_of` named is now; `None` when a node on the way is gone.
+    pub fn follow_trail(&self, trail: &[(String, usize)]) -> Option<PosPath> {
+        let mut path = Vec::with_capacity(trail.len());
+        let mut list: &[String] = &self.root_children;
+        for (gnx, nth) in trail {
+            let mut same = list.iter().enumerate().filter(|(_, g)| *g == gnx).map(|(i, _)| i);
+            let first = same.next()?;
+            // One of several equal siblings may have gone: the last of them stands in for it.
+            let i = same.take(*nth).last().unwrap_or(first);
+            path.push(i);
+            list = &self.nodes.get(gnx)?.children;
+        }
+        Some(path)
+    }
+
     /// Takes the node at `pos` out of its parent and puts it at `index` among the children of
     /// `new_parent` (an empty path: the top level). Returns where it now is.
     fn relocate(&mut self, pos: &[usize], new_parent: &[usize], index: usize) -> Result<PosPath, String> {
@@ -793,20 +823,26 @@ impl Outline {
         if !same_parent && self.would_create_cycle(new_parent, &gnx) {
             return Err("Cannot move: would create cycle".to_string());
         }
-        self.children_list_mut(&old_parent).ok_or("Invalid parent")?.remove(old_idx);
-        // Taking the node out shifts what came after it in the same list.
-        let mut parent = new_parent.to_vec();
-        let mut index = index;
-        if same_parent {
-            if index > old_idx {
-                index -= 1;
-            }
-        } else if parent.len() > old_parent.len()
-            && parent.starts_with(&old_parent)
-            && parent[old_parent.len()] > old_idx
-        {
-            parent[old_parent.len()] -= 1;
+        if !new_parent.is_empty() && self.gnx_at(new_parent).is_none() {
+            return Err("Invalid new parent".to_string());
         }
+        // Taking the node out shifts what came after it in its list. A clone of the old parent
+        // shows that same list, so every step of the way to the new parent that goes through
+        // the list is put right, wherever it is in the outline, and so is the index when the
+        // node stays in the list. (`None`: the list of the top level.)
+        let owner = |o: &Self, parent: &[usize]| if parent.is_empty() { None } else { o.gnx_at(parent).map(str::to_string) };
+        let left = owner(self, &old_parent);
+        let mut parent = new_parent.to_vec();
+        for depth in 0..parent.len() {
+            if owner(self, &new_parent[..depth]) == left && parent[depth] > old_idx {
+                parent[depth] -= 1;
+            }
+        }
+        let mut index = index;
+        if owner(self, new_parent) == left && index > old_idx {
+            index -= 1;
+        }
+        self.children_list_mut(&old_parent).ok_or("Invalid parent")?.remove(old_idx);
         let list = self.children_list_mut(&parent).ok_or("Invalid new parent")?;
         let index = index.min(list.len());
         list.insert(index, gnx);
@@ -2101,5 +2137,53 @@ mod tests {
         assert_eq!(moved, vec![0, 1]);
         o.dehoist();
         assert_eq!(o.move_left(&[0, 0]).unwrap(), vec![1]);
+    }
+
+    #[test]
+    fn a_node_moves_up_into_another_clone_of_its_parent() {
+        // P holds X and Y, Y holds Z; P stands twice. The line above the second P's X is Z, in
+        // the first P: X goes below Z, out of the list that both P's show.
+        let mut o = Outline::new_empty();
+        o.set_headline(&[0], "P".into()).unwrap();
+        o.insert_child(&[0], "X").unwrap();
+        let y = o.insert_child(&[0], "Y").unwrap();
+        o.insert_child(&y, "Z").unwrap();
+        o.clone_node(&[0]).unwrap();
+        o.expand_all();
+        let heads = |o: &Outline, pos: &[usize]| -> Vec<String> {
+            o.node_at(pos).unwrap().children.iter().map(|g| o.nodes[g].headline.clone()).collect()
+        };
+        assert_eq!(heads(&o, &[1]), ["X", "Y"]);
+
+        let moved = o.move_up(&[1, 0]).unwrap();
+        assert_eq!(moved, vec![0, 0, 1]);
+        assert_eq!(o.node_at(&moved).unwrap().headline, "X");
+        assert_eq!(heads(&o, &[0]), ["Y"]);
+        assert_eq!(heads(&o, &[1]), ["Y"]);
+        assert_eq!(heads(&o, &[0, 0]), ["Z", "X"]);
+        assert_eq!(o.selected, moved);
+
+        // And down again: the next line is the second P, which is open, so X is its first
+        // child (Leo's rule), and with that the first child of both.
+        let back = o.move_down(&moved).unwrap();
+        assert_eq!(back, vec![1, 0]);
+        assert_eq!(o.node_at(&back).unwrap().headline, "X");
+        assert_eq!(heads(&o, &[0]), ["X", "Y"]);
+        assert_eq!(heads(&o, &[0, 1]), ["Z"]);
+    }
+
+    #[test]
+    fn a_trail_finds_a_place_again_after_nodes_before_it_went() {
+        let mut o = Outline::new_empty();
+        o.set_headline(&[0], "root".into()).unwrap();
+        for h in ["A", "B", "C"] {
+            o.insert_child(&[0], h).unwrap();
+        }
+        let c = o.trail_of(&[0, 2]).unwrap();
+        let a = o.trail_of(&[0, 0]).unwrap();
+        o.delete_node(&[0, 0]).unwrap();
+        assert_eq!(o.follow_trail(&c), Some(vec![0, 1]));
+        assert_eq!(o.follow_trail(&a), None);
+        assert_eq!(o.trail_of(&[0, 7]), None);
     }
 }

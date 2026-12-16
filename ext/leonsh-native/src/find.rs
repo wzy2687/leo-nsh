@@ -214,10 +214,23 @@ pub fn find_step(
             } else {
                 (idx + hits.len() - 1) % hits.len()
             }
-        } else if forward {
-            0
         } else {
-            hits.len() - 1
+            // The last hit is one no more (it was replaced, or the text changed): the search
+            // goes on from where it was, not from the top of the outline.
+            let order: std::collections::HashMap<String, usize> = scoped_positions(outline, opts.scope)
+                .into_iter()
+                .enumerate()
+                .map(|(i, (path, _))| (encode_pos(&path), i))
+                .collect();
+            let place = |pos_id: &str, line: usize, column: usize| order.get(pos_id).map(|o| (*o, line, column));
+            let was = parse_hit_key(prev_key).and_then(|(pos_id, line, column)| place(&pos_id, line, column));
+            let at = |h: &SearchHit| place(&h.pos_id, h.line, h.column);
+            match (was, forward) {
+                (Some(was), true) => hits.iter().position(|h| at(h) >= Some(was)).unwrap_or(0),
+                (Some(was), false) => hits.iter().rposition(|h| at(h) < Some(was)).unwrap_or(hits.len() - 1),
+                (None, true) => 0,
+                (None, false) => hits.len() - 1,
+            }
         }
     } else if let Some(idx) = hits.iter().position(|h| h.pos_id == cur_pos) {
         idx
@@ -240,50 +253,115 @@ pub fn find_step(
     Some(hit)
 }
 
-/// Replaces the first match in the currently selected node (headline or body) and returns true if changed.
+/// The parts of the key that names a hit: the position, the line (0: the headline) and the column.
+pub fn parse_hit_key(key: &str) -> Option<(String, usize, usize)> {
+    let mut parts = key.rsplitn(3, ':');
+    let column = parts.next()?.parse().ok()?;
+    let line = parts.next()?.parse().ok()?;
+    Some((parts.next()?.to_string(), line, column))
+}
+
+/// `text` with the match that starts at character `column` replaced; `None` when no match
+/// starts there (`column` `None`: the first match of the text).
+fn replace_match(re: &Regex, opts: &SearchOptions, text: &str, column: Option<usize>, replacement: &str) -> Option<String> {
+    let caps = match column {
+        None => re.captures(text)?,
+        Some(column) => {
+            let start = text.char_indices().nth(column).map(|(i, _)| i).unwrap_or(text.len());
+            // Searched from there in the whole text, so that `^`, `\b` and the like still hold.
+            let caps = re.captures_at(text, start)?;
+            if caps.get(0)?.start() != start {
+                return None;
+            }
+            caps
+        }
+    };
+    let m = caps.get(0)?;
+    let mut out = String::with_capacity(text.len() + replacement.len());
+    out.push_str(&text[..m.start()]);
+    if opts.regexp {
+        caps.expand(replacement, &mut out);
+    } else {
+        out.push_str(replacement);
+    }
+    out.push_str(&text[m.end()..]);
+    Some(out)
+}
+
+/// Replaces one match in the selected node and returns true if it did. `last_hit_key` names the
+/// hit that Find stopped at: when that is in the selected node and still a match, it is the one
+/// replaced. Without it (nothing was found yet, or the hit is elsewhere or gone), the first match
+/// of the node is: of its headline, then of its body, line by line as Find goes.
 pub fn replace_one_in_selected(
     outline: &mut Outline,
     opts: &SearchOptions,
     replacement: &str,
+    last_hit_key: Option<&str>,
 ) -> bool {
     let Some(re) = build_matcher(opts) else {
         return false;
     };
+    let selected = encode_pos(&outline.selected);
     let Some(gnx) = outline.gnx_at(&outline.selected).map(|s| s.to_string()) else {
         return false;
     };
     let Some(node) = outline.nodes.get_mut(&gnx) else {
         return false;
     };
-    if opts.search_headline && re.is_match(&node.headline) {
-        let new_h = if opts.regexp {
-            re.replace(&node.headline, replacement).into_owned()
-        } else {
-            re.replace(&node.headline, regex::NoExpand(replacement)).into_owned()
-        };
-        node.headline = new_h;
-        node.dirty = true;
-        if opts.mark_changes {
-            node.marked = true;
+    let found = last_hit_key
+        .and_then(parse_hit_key)
+        .filter(|(pos_id, _, _)| *pos_id == selected)
+        .map(|(_, line, column)| (line, column));
+
+    // One line of the body with a match replaced (`column` as in `replace_match`).
+    let in_body_line = |body: &str, line: usize, column: Option<usize>| -> Option<String> {
+        let mut out = String::with_capacity(body.len() + replacement.len());
+        let mut done = false;
+        for (idx, whole) in body.split_inclusive('\n').enumerate() {
+            if idx + 1 == line {
+                let text = whole.strip_suffix('\n').unwrap_or(whole);
+                let text = text.strip_suffix('\r').unwrap_or(text);
+                out.push_str(&replace_match(&re, opts, text, column, replacement)?);
+                out.push_str(&whole[text.len()..]);
+                done = true;
+            } else {
+                out.push_str(whole);
+            }
         }
-        outline.changed = true;
-        return true;
-    }
-    if opts.search_body && re.is_match(&node.body) {
-        let new_b = if opts.regexp {
-            re.replace(&node.body, replacement).into_owned()
-        } else {
-            re.replace(&node.body, regex::NoExpand(replacement)).into_owned()
-        };
-        node.body = new_b;
-        node.dirty = true;
-        if opts.mark_changes {
-            node.marked = true;
+        done.then_some(out)
+    };
+
+    let mut new_headline = None;
+    let mut new_body = None;
+    match found {
+        Some((0, column)) if opts.search_headline => {
+            new_headline = replace_match(&re, opts, &node.headline, Some(column), replacement);
         }
-        outline.changed = true;
-        return true;
+        Some((line, column)) if line > 0 && opts.search_body => {
+            new_body = in_body_line(&node.body, line, Some(column));
+        }
+        _ => {}
     }
-    false
+    if new_headline.is_none() && new_body.is_none() {
+        if opts.search_headline {
+            new_headline = replace_match(&re, opts, &node.headline, None, replacement);
+        }
+        if new_headline.is_none() && opts.search_body {
+            let first = node.body.lines().position(|l| re.is_match(l));
+            new_body = first.and_then(|idx| in_body_line(&node.body, idx + 1, None));
+        }
+    }
+    match (new_headline, new_body) {
+        (Some(h), _) => node.headline = h,
+        (None, Some(b)) => node.body = b,
+        (None, None) => return false,
+    }
+    node.dirty = true;
+    if opts.mark_changes {
+        node.marked = true;
+    }
+    outline.changed = true;
+    true
 }
 
 /// Replaces all occurrences across unique VNodes in scope (clones are never double-replaced).
@@ -573,5 +651,68 @@ mod tests {
         let n = replace_all(&mut o, &opts, "id-$1");
         assert_eq!(n, 2);
         assert_eq!(o.node_at(&[0]).unwrap().body, "id-12 and id-34");
+    }
+
+    fn plain(query: &str) -> SearchOptions {
+        SearchOptions {
+            query: query.into(),
+            case_sensitive: false,
+            whole_word: false,
+            regexp: false,
+            search_headline: true,
+            search_body: true,
+            scope: 0,
+            mark_finds: false,
+            mark_changes: false,
+        }
+    }
+
+    #[test]
+    fn replace_changes_the_match_that_find_stopped_at() {
+        let mut o = Outline::new_empty();
+        o.set_headline(&[0], "foo head".into()).unwrap();
+        o.set_body(&[0], "foo one\n中文 x foo two\nfoo three\n".into()).unwrap();
+        let opts = plain("foo");
+        let key = |h: &SearchHit| format!("{}:{}:{}", h.pos_id, h.line, h.column);
+
+        // Find three times: the headline, line 1, then line 2 (after text that is not ASCII).
+        let mut last = None;
+        for _ in 0..3 {
+            let hit = find_step(&mut o, &opts, true, last.as_deref()).unwrap();
+            last = Some(key(&hit));
+        }
+        assert_eq!(last.as_deref(), Some("0:2:5"));
+        assert!(replace_one_in_selected(&mut o, &opts, "BAR", last.as_deref()));
+        assert_eq!(o.node_at(&[0]).unwrap().headline, "foo head");
+        assert_eq!(o.node_at(&[0]).unwrap().body, "foo one\n中文 x BAR two\nfoo three\n");
+
+        // The search goes on from there, not from the top.
+        let next = find_step(&mut o, &opts, true, last.as_deref()).unwrap();
+        assert_eq!((next.line, next.column), (3, 0));
+
+        // With no hit to go by, the first match of the node is the one: its headline.
+        assert!(replace_one_in_selected(&mut o, &opts, "BAR", None));
+        assert_eq!(o.node_at(&[0]).unwrap().headline, "BAR head");
+        // A hit that is one no more is not gone by either.
+        assert!(replace_one_in_selected(&mut o, &opts, "BAR", Some("0:2:5")));
+        assert_eq!(o.node_at(&[0]).unwrap().body, "BAR one\n中文 x BAR two\nfoo three\n");
+    }
+
+    #[test]
+    fn replace_at_a_hit_keeps_what_a_pattern_says_about_the_text_around_it() {
+        let mut o = Outline::new_empty();
+        o.set_body(&[0], "cat concat cat\r\nlast cat".into()).unwrap();
+        let mut opts = plain(r"\bc(at)\b");
+        opts.regexp = true;
+        opts.search_headline = false;
+        // A match at column 7 would be inside "concat": there is none, so the first one is taken.
+        assert!(replace_one_in_selected(&mut o, &opts, "b$1", Some("0:1:7")));
+        assert_eq!(o.node_at(&[0]).unwrap().body, "bat concat cat\r\nlast cat");
+        assert!(replace_one_in_selected(&mut o, &opts, "b$1", Some("0:1:11")));
+        assert_eq!(o.node_at(&[0]).unwrap().body, "bat concat bat\r\nlast cat");
+        // The last line has no line end: none is added.
+        assert!(replace_one_in_selected(&mut o, &opts, "b$1", Some("0:2:5")));
+        assert_eq!(o.node_at(&[0]).unwrap().body, "bat concat bat\r\nlast bat");
+        assert!(!replace_one_in_selected(&mut o, &opts, "b$1", None));
     }
 }

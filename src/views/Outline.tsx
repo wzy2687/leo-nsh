@@ -22,6 +22,12 @@ async function rowAt(point: Point) {
 
 function HeadlineEditor(props: { id: string; headline: string }) {
   const draft = signal(props.headline);
+  // The store takes what is typed before it does anything else to the outline.
+  const read = () => draft();
+  store.renameDraft = read;
+  cleanup(() => {
+    if (store.renameDraft === read) store.renameDraft = null;
+  });
   keymap.bind("escape", () => store.endRename(props.id, null, true), { when: "always" });
   return (
     <Input

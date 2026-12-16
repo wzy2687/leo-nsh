@@ -709,7 +709,10 @@ impl Workspace {
                                 doc.file_stamps.insert(p, st);
                             }
                             doc.outline.repair_positions();
-                            doc.remember_file_texts(None);
+                            // Only this file is now what the outline has. The other files keep
+                            // what was recorded for them, so that a change the outline holds
+                            // for one of them (a node moved into it, say) is still written.
+                            doc.remember_file_texts(Some(&pos));
                         }
                         reloaded += 1;
                     }
@@ -1343,15 +1346,15 @@ class _Pos:
     def insertAfter(self, headline="New Node"):
         _tmp_seq[0] += 1
         tmp_gnx = f"__tmp_{_tmp_seq[0]}__"
-        ops.append({"op": "insert_after", "pos": self._pos, "headline": str(headline), "tmpGnx": tmp_gnx})
+        ops.append({"op": "insert_after", "pos": self._pos, "gnx": self.gnx, "headline": str(headline), "tmpGnx": tmp_gnx})
         np = _Pos({"gnx": tmp_gnx, "pos": self._pos + "_after", "h": str(headline), "b": "", "marked": False})
         _positions.append(np)
         return np
     def clone(self):
-        ops.append({"op": "clone", "pos": self._pos})
+        ops.append({"op": "clone", "pos": self._pos, "gnx": self.gnx})
         return self.copy()
     def doDelete(self):
-        ops.append({"op": "delete", "pos": self._pos})
+        ops.append({"op": "delete", "pos": self._pos, "gnx": self.gnx})
 
 _positions = [_Pos(d) for d in data["positions"]]
 _sel = next((x for x in _positions if x.gnx == data["selectedGnx"]), _positions[0] if _positions else None)
@@ -1438,8 +1441,33 @@ print(json.dumps({"logs": logs, "mutations": mutations, "ops": ops, "error": err
         // Apply tree mutation ops queued by the Python script first (mapping temp GNXs to real GNXs)
         let mut tmp_gnx_map: HashMap<String, String> = HashMap::new();
         if let Some(ops) = parsed.get("ops").and_then(|v| v.as_array()) {
+            // The script saw the outline as it was before it ran, and names nodes by where they
+            // were then. Each operation moves the nodes after it, so every place the script
+            // names is kept as the nodes on the way to it, and found again when its turn comes.
+            let mut trails: HashMap<String, Vec<(String, usize)>> = HashMap::new();
+            if let Some(doc) = self.active_doc() {
+                for op in ops {
+                    if let Some(pos) = op.get("pos").and_then(|v| v.as_str()) {
+                        if let Some(trail) = decode_pos(pos).and_then(|path| doc.outline.trail_of(&path)) {
+                            trails.insert(pos.to_string(), trail);
+                        }
+                    }
+                }
+            }
             for op in ops {
                 let kind = op.get("op").and_then(|v| v.as_str()).unwrap_or("");
+                // Where the node of this operation is now: a node the script made is known by
+                // its gnx, any other by its trail. `None`: it is gone (an earlier operation
+                // deleted it or a node above it), and the operation is skipped.
+                let now_at: Option<String> = {
+                    let raw_gnx = op.get("gnx").and_then(|v| v.as_str()).unwrap_or("");
+                    let raw_pos = op.get("pos").and_then(|v| v.as_str()).unwrap_or("");
+                    self.active_doc().and_then(|doc| match tmp_gnx_map.get(raw_gnx) {
+                        Some(real) => doc.outline.find_position_of_gnx(real),
+                        None => trails.get(raw_pos).and_then(|trail| doc.outline.follow_trail(trail)),
+                    })
+                    .map(|path| encode_pos(&path))
+                };
                 match kind {
                     "insert_child" => {
                         let raw_parent = op.get("parentGnx").and_then(|v| v.as_str()).unwrap_or("");
@@ -1461,7 +1489,7 @@ print(json.dumps({"logs": logs, "mutations": mutations, "ops": ops, "error": err
                         }
                     }
                     "insert_after" => {
-                        let pos = op.get("pos").and_then(|v| v.as_str()).unwrap_or("");
+                        let Some(pos) = now_at.as_deref() else { continue };
                         let headline = op.get("headline").and_then(|v| v.as_str()).unwrap_or("New Node");
                         if let Ok(new_pos_id) = self.insert_after_at(pos, headline) {
                             if let Some(tmp_g) = op.get("tmpGnx").and_then(|v| v.as_str()) {
@@ -1474,11 +1502,11 @@ print(json.dumps({"logs": logs, "mutations": mutations, "ops": ops, "error": err
                         }
                     }
                     "clone" => {
-                        let pos = op.get("pos").and_then(|v| v.as_str()).unwrap_or("");
+                        let Some(pos) = now_at.as_deref() else { continue };
                         let _ = self.clone_at(pos);
                     }
                     "delete" => {
-                        let pos = op.get("pos").and_then(|v| v.as_str()).unwrap_or("");
+                        let Some(pos) = now_at.as_deref() else { continue };
                         let _ = self.delete_at(pos);
                     }
                     "select" => {
@@ -1578,7 +1606,8 @@ print(json.dumps({"logs": logs, "mutations": mutations, "ops": ops, "error": err
             return (false, None);
         };
         doc.undo.record(&doc.outline, "Replace", None);
-        let replaced = find::replace_one_in_selected(&mut doc.outline, opts, replacement);
+        let found = doc.last_find_key.clone();
+        let replaced = find::replace_one_in_selected(&mut doc.outline, opts, replacement, found.as_deref());
         let next = if then_find {
             let last = doc.last_find_key.clone();
             let h = find::find_step(&mut doc.outline, opts, true, last.as_deref());
@@ -2379,5 +2408,86 @@ mod tests {
         assert!(ws.active_doc().unwrap().undo.can_undo());
         ws.run_command("undo").unwrap();
         assert_eq!(ws.active_doc().unwrap().outline.root_children.len(), 1);
+    }
+
+    #[test]
+    fn reloading_one_file_leaves_the_others_to_be_written() {
+        let dir = std::env::temp_dir().join(format!("leo_nsh_reload_others_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut ws = Workspace::new();
+        ws.new_outline();
+        {
+            let o = &mut ws.active_doc_mut().unwrap().outline;
+            o.set_headline(&[0], "@file a.py".into()).unwrap();
+            o.insert_node(&[0], "@file b.py").unwrap();
+            let n = o.insert_node(&[1], "N").unwrap();
+            o.set_body(&n, "n = 1\n".into()).unwrap();
+            for (at, child, code) in [(0, "a1", "x = 1\n"), (1, "b1", "y = 1\n")] {
+                o.set_body(&[at], "@language python\n@others\n".into()).unwrap();
+                let c = o.insert_child(&[at], child).unwrap();
+                o.set_body(&c, code.into()).unwrap();
+            }
+        }
+        let leo = dir.join("t.leo");
+        ws.save_active(Some(leo.to_str().unwrap())).unwrap();
+
+        // N moves into b.py; nothing is saved yet. Then a.py changes outside and is read again.
+        ws.select("2");
+        ws.run_command("move-outline-right").unwrap();
+        let a = std::fs::read_to_string(dir.join("a.py")).unwrap();
+        std::fs::write(dir.join("a.py"), a.replace("x = 1", "x = 2222  # outside")).unwrap();
+        assert_eq!(ws.check_external_changes().external_changed.len(), 1);
+        assert_eq!(ws.reload_external_changes().unwrap(), 1);
+        assert_eq!(ws.active_doc().unwrap().outline.node_at(&[0, 0]).unwrap().body, "x = 2222  # outside\n");
+
+        // The save writes b.py with N in it, and the outline that is opened next has N.
+        ws.save_active(None).unwrap();
+        assert!(std::fs::read_to_string(dir.join("b.py")).unwrap().contains("n = 1"));
+        let mut again = Workspace::new();
+        again.open_file(leo.to_str().unwrap()).unwrap();
+        let o = &again.active_doc().unwrap().outline;
+        assert_eq!(o.node_at(&[1, 1]).map(|n| n.headline.as_str()), Some("N"));
+        assert_eq!(o.node_at(&[0, 0]).unwrap().body, "x = 2222  # outside\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_python_script_names_nodes_that_its_earlier_steps_moved() {
+        if std::process::Command::new("python3").arg("--version").output().map(|o| !o.status.success()).unwrap_or(true) {
+            return; // No Python here: nothing to run the script with.
+        }
+        let heads = |ws: &Workspace| -> Vec<String> {
+            let o = &ws.active_doc().unwrap().outline;
+            o.node_at(&[0]).unwrap().children.iter().map(|g| o.nodes[g].headline.clone()).collect()
+        };
+        let fresh = |script: &str| -> Workspace {
+            let mut ws = Workspace::new();
+            ws.new_outline();
+            let o = &mut ws.active_doc_mut().unwrap().outline;
+            for h in ["A", "B", "C", "D"] {
+                o.insert_child(&[0], h).unwrap();
+            }
+            o.set_body(&[0], format!("@language python\n{script}")).unwrap();
+            ws.select("0");
+            ws
+        };
+
+        // The first two children go: B is still B after A went.
+        let mut ws = fresh("for ch in list(p.children())[:2]:\n    ch.doDelete()\n");
+        ws.run_script("").unwrap();
+        assert_eq!(heads(&ws), ["C", "D"]);
+
+        // A node goes in after A, then one after C: C is still C.
+        let mut ws = fresh("kids = list(p.children())\nkids[0].insertAfter('A2')\nkids[2].insertAfter('C2')\n");
+        ws.run_script("").unwrap();
+        assert_eq!(heads(&ws), ["A", "A2", "B", "C", "C2", "D"]);
+
+        // A node the script made is one it can go on from; a node that went is left alone.
+        let mut ws = fresh(
+            "kids = list(p.children())\nn = kids[3].insertAfter('E')\nn.insertAfter('F')\nkids[1].doDelete()\nkids[1].doDelete()\nkids[1].insertAfter('never')\n",
+        );
+        ws.run_script("").unwrap();
+        assert_eq!(heads(&ws), ["A", "C", "D", "E", "F"]);
     }
 }
