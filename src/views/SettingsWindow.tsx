@@ -276,7 +276,10 @@ function SchemeButton(props: { value: string; title: string }) {
   return (
     <Button
       testID={`scheme-${props.value}`}
-      onPress={() => settings.set("color_scheme", props.value)}
+      onPress={() => {
+        takeUntaken();
+        settings.set("color_scheme", props.value);
+      }}
       accessibilityLabel={`${props.title} appearance`}
       accessibilityDescription={on() ? "Chosen" : undefined}
       class="h-7 flex-1 items-center justify-center rounded transition-colors hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring"
@@ -416,6 +419,7 @@ function AccentPicker() {
 
 function ColorRow(props: { name: string; does: string; first: boolean }) {
   const draft = signal<string | null>(null);
+  let draftScheme: "light" | "dark" = shownScheme();
   const problem = signal("");
   const mine = () => settings.themeOverrides()[shownScheme()][props.name];
   const shown = () => token(props.name as keyof Tokens) as string;
@@ -425,7 +429,7 @@ function ColorRow(props: { name: string; does: string; first: boolean }) {
     draft.set(null);
     const t = text.trim();
     const value = /^[0-9a-f]{3,8}$/i.test(t) ? `#${t}` : t;
-    problem.set(settings.setThemeColor(shownScheme(), props.name, value === "" ? null : value));
+    problem.set(settings.setThemeColor(draftScheme, props.name, value === "" ? null : value));
   };
   commitOnLeave(commit);
   return (
@@ -440,7 +444,10 @@ function ColorRow(props: { name: string; does: string; first: boolean }) {
       <Input
         testID={`color-${props.name}`}
         value={draft() ?? mine() ?? ""}
-        onChange={({ value }) => draft.set(value)}
+        onChange={({ value }) => {
+          if (draft() === null) draftScheme = shownScheme();
+          draft.set(value);
+        }}
         onSubmit={commit}
         onBlur={commit}
         accessibilityLabel={`${props.name} color`}
