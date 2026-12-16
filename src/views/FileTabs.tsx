@@ -1,4 +1,4 @@
-import { Text, View } from "nsh";
+import { Scroll, Text, View } from "nsh";
 import { Button, Tab, Tabs } from "nsh/base";
 import close from "../../assets/icons/close.svg";
 import { displayName, store } from "../store";
@@ -33,11 +33,13 @@ function FileTab(props: { file: OpenFileDto }) {
 export function FileTabs() {
   return (
     <If when={store.files().length > 0}>
-      <Tabs accessibilityLabel="Open outlines" class="h-8 flex-row border-b border-border bg-muted/40">
-        <Each of={store.files()} key={(file) => file.id}>
-          {(file) => <FileTab file={file()} />}
-        </Each>
-      </Tabs>
+      <Scroll horizontal scrollbar={false} class="h-8 border-b border-border bg-muted/40" contentClass="flex-row">
+        <Tabs accessibilityLabel="Open outlines" class="h-8 flex-row">
+          <Each of={store.files()} key={(file) => file.id}>
+            {(file) => <FileTab file={file()} />}
+          </Each>
+        </Tabs>
+      </Scroll>
     </If>
   );
 }
