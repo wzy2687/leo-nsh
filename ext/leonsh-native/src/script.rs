@@ -320,7 +320,13 @@ fn run_shell(command: &str, dir: &Path, seconds: f64) -> Result<String, String> 
     let (out, out_done) = reader(child.stdout.take());
     let (err, err_done) = reader(child.stderr.take());
 
-    let deadline = (seconds > 0.0).then(|| Instant::now() + Duration::from_secs_f64(seconds));
+    let deadline = if seconds.is_finite() && seconds > 0.0 {
+        Duration::try_from_secs_f64(seconds)
+            .ok()
+            .and_then(|d| Instant::now().checked_add(d))
+    } else {
+        None
+    };
     let mut timed_out = false;
     let status = loop {
         match child.try_wait() {
@@ -412,7 +418,12 @@ fn host_op(ws: &mut Workspace, op: &str, a: &str, b: &str, c: &str) -> Result<St
         }
         "shell" => {
             // `b`: the seconds to wait (0: as long as it takes).
-            let seconds = b.trim().parse::<f64>().ok().filter(|s| *s >= 0.0).unwrap_or(SHELL_SECONDS);
+            let seconds = b
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|s| s.is_finite() && *s >= 0.0)
+                .unwrap_or(SHELL_SECONDS);
             return run_shell(a, &outline_dir(ws), seconds);
         }
         "command" => {
@@ -931,7 +942,10 @@ mod tests {
              const read = g.shell('cat');\n\
              g.es('cat', read.code, JSON.stringify(read.stdout));\n\
              const slow = g.shell('echo first; sleep 30', 0.3);\n\
-             g.es('slow', slow.code, slow.timedOut, slow.stdout.trim(), slow.stderr.includes('stopped'));\n",
+             g.es('slow', slow.code, slow.timedOut, slow.stdout.trim(), slow.stderr.includes('stopped'));\n\
+             const inf = g.shell('echo inf', Infinity);\n\
+             const huge = g.shell('echo huge', 1e300);\n\
+             g.es('extreme', inf.code, inf.stdout.trim(), huge.code, huge.stdout.trim());\n",
         );
         let started = std::time::Instant::now();
         ws.run_script("").unwrap();
@@ -940,6 +954,7 @@ mod tests {
         assert!(logs.contains(&"log:3 out err false".to_string()), "{logs:?}");
         assert!(logs.contains(&"log:cat 0 \"\"".to_string()), "{logs:?}");
         assert!(logs.contains(&"log:slow -1 true first true".to_string()), "{logs:?}");
+        assert!(logs.contains(&"log:extreme 0 inf 0 huge".to_string()), "{logs:?}");
     }
 
     #[test]
