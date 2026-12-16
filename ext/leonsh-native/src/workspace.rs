@@ -131,6 +131,12 @@ pub struct OpenDoc {
     /// or written. A node whose text no longer matches has changed, whatever kind of edit it was
     /// (typing, moving, deleting, undo), and its file is written on the next save.
     pub file_sigs: HashMap<PathBuf, u64>,
+    /// Attributes a `.leojs` file had for nodes that are not in the outline (their external
+    /// file is missing): kept, and written again.
+    pub later_uas: leojs::LaterUas,
+    /// The outline was read from JSON: a save to the same file writes JSON again, whatever
+    /// the file is called.
+    pub read_as_json: bool,
 }
 
 pub(crate) fn text_hash(text: &str) -> u64 {
@@ -156,6 +162,8 @@ impl OpenDoc {
             last_find_key: None,
             file_stamps: HashMap::new(),
             file_sigs: HashMap::new(),
+            later_uas: leojs::LaterUas::new(),
+            read_as_json: false,
         }
     }
 
@@ -289,6 +297,23 @@ fn keeps_own_tree(outline: &Outline, pos: &[usize], file: &Path, settings: Optio
         _ => false,
     };
     !same
+}
+
+/// An outline from the text of its file: JSON (`.leojs`) by its name or by what it holds, else
+/// XML. With it: the attributes the file has for nodes that are not in it, and whether it was JSON.
+fn parse_outline(content: &str, path: &str) -> Result<(Outline, leojs::LaterUas, bool), String> {
+    if leojs::is_leojs_path(path) || content.trim_start().starts_with('{') {
+        let (outline, later) = leojs::parse_leojs_keeping(content)?;
+        Ok((outline, later, true))
+    } else {
+        Ok((xml::parse_leo_xml(content)?, leojs::LaterUas::new(), false))
+    }
+}
+
+/// What the log says of a file node whose file is not there (Leo: "can not open").
+fn not_found_note(outline: &Outline, pos: &[usize], file: &Path) -> String {
+    let headline = outline.node_at(pos).map(|n| n.headline.as_str()).unwrap_or_default();
+    format!("not found: {} ({headline}). Its node has only what the outline file holds; saving the node writes the file again.", file.display())
 }
 
 /// How long a Python script may run before it is stopped. The program waits for the script
@@ -476,11 +501,7 @@ impl Workspace {
         }
 
         let start = std::time::Instant::now();
-        let mut parsed = if leojs::is_leojs_path(path) || xml_content.trim_start().starts_with('{') {
-            leojs::parse_leojs(xml_content)?
-        } else {
-            xml::parse_leo_xml(xml_content)?
-        };
+        let (mut parsed, mut later_uas, read_as_json) = parse_outline(xml_content, path)?;
         if !path.is_empty() {
             parsed.file_path = Some(path.to_string());
         }
@@ -500,6 +521,7 @@ impl Workspace {
         let mut ext_read_count = 0usize;
         let mut ext_errors: Vec<String> = Vec::new();
         let mut kept_trees: Vec<(PosPath, PathBuf)> = Vec::new();
+        let mut missing_files: Vec<String> = Vec::new();
         if !path.is_empty() {
             let targets = atfile::external_file_targets(&parsed);
             let settings = parsed.parse_settings();
@@ -518,8 +540,11 @@ impl Workspace {
                         }
                         Err(e) => ext_errors.push(e),
                     }
+                } else {
+                    missing_files.push(not_found_note(&parsed, &pos, &target_path));
                 }
             }
+            leojs::give_uas(&mut parsed, &mut later_uas);
             parsed.garbage_collect();
             parsed.repair_positions();
             parsed.changed = false;
@@ -538,6 +563,8 @@ impl Workspace {
         let id = self.alloc_doc_id();
         let mut doc = OpenDoc::new(id, display.clone(), parsed);
         doc.file_stamps = file_stamps;
+        doc.later_uas = later_uas;
+        doc.read_as_json = read_as_json;
         if !path.is_empty() {
             doc.remember_file_texts(None);
         }
@@ -558,10 +585,21 @@ impl Workspace {
         for err in ext_errors.into_iter().take(5) {
             self.log_err(err);
         }
+        self.log_missing_files(missing_files);
         for note in kept_notes {
             self.log_err(note);
         }
         Ok(id)
+    }
+
+    fn log_missing_files(&mut self, notes: Vec<String>) {
+        let more = notes.len().saturating_sub(5);
+        for note in notes.into_iter().take(5) {
+            self.log_err(note);
+        }
+        if more > 0 {
+            self.log_err(format!("… and {more} more external file(s) not found"));
+        }
     }
 
     pub fn open_file(&mut self, path: &str) -> Result<u32, String> {
@@ -618,8 +656,10 @@ impl Workspace {
             return Err("No file path specified".to_string());
         };
 
-        // Ensure relative @file/@clean/@edit paths resolve against the target .leo path
-        doc.outline.file_path = Some(target.clone());
+        // Ensure relative @file/@clean/@edit paths resolve against the target .leo path.
+        // Until the outline file itself is written the outline is still where it was: a save
+        // that fails (a folder that cannot be written) leaves it there, see below.
+        let path_before = doc.outline.file_path.replace(target.clone());
 
         // Write the external files that changed since they were read or written (any kind of
         // change: text, structure, undo). A file whose tree cannot be written whole is not
@@ -668,17 +708,34 @@ impl Workspace {
         }
 
         let thin = doc.thin_roots();
-        let serialized = if leojs::is_leojs_path(&target) {
-            leojs::write_leojs_thin(&doc.outline, &thin)?
-        } else {
-            xml::write_leo_xml_thin(&doc.outline, &thin)?
-        };
-        if let Some(parent) = std::path::Path::new(&target).parent() {
-            if !parent.as_os_str().is_empty() {
-                let _ = std::fs::create_dir_all(parent);
+        // Nodes that have come since the outline was read (a file that was missing then) get
+        // the attributes that were kept for them.
+        leojs::give_uas(&mut doc.outline, &mut doc.later_uas);
+        // JSON for a name that says so, and for the file the outline was read from as JSON
+        // whatever its name: it does not turn into XML under the same name.
+        let as_json = leojs::is_json_name(&target) || (doc.read_as_json && path_before.as_deref() == Some(target.as_str()));
+        let wrote = (|| {
+            let serialized = if as_json {
+                leojs::write_leojs_with(&doc.outline, &thin, &doc.later_uas)?
+            } else {
+                xml::write_leo_xml_thin(&doc.outline, &thin)?
+            };
+            if let Some(parent) = std::path::Path::new(&target).parent() {
+                if !parent.as_os_str().is_empty() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
             }
+            std::fs::write(&target, serialized).map_err(|e| format!("Failed to write {target}: {e}"))
+        })();
+        if let Err(e) = wrote {
+            // The outline is not at `target`: the next plain save goes where it went before.
+            doc.outline.file_path = path_before;
+            for e in write_errors {
+                self.log_err(e);
+            }
+            return Err(e);
         }
-        std::fs::write(&target, serialized).map_err(|e| format!("Failed to write {target}: {e}"))?;
+        doc.read_as_json = as_json;
         let leo_p = PathBuf::from(&target);
         if let Some(st) = FileStamp::of(&leo_p) {
             doc.file_stamps.insert(leo_p, st);
@@ -830,11 +887,7 @@ impl Workspace {
             .and_then(|d| d.outline.file_path.clone())
             .ok_or("Outline has not been saved to disk yet")?;
         let content = atfile::read_text(Path::new(&path)).map_err(|e| format!("Failed to read {path}: {e}"))?;
-        let mut parsed = if leojs::is_leojs_path(&path) || content.trim_start().starts_with('{') {
-            leojs::parse_leojs(&content)?
-        } else {
-            xml::parse_leo_xml(&content)?
-        };
+        let (mut parsed, mut later_uas, read_as_json) = parse_outline(&content, &path)?;
         parsed.file_path = Some(path.clone());
         self.dress(&mut parsed);
 
@@ -845,6 +898,7 @@ impl Workspace {
         }
         let mut ext_count = 0usize;
         let mut kept_trees: Vec<(PosPath, PathBuf)> = Vec::new();
+        let mut missing_files: Vec<String> = Vec::new();
         for (pos, target_path) in atfile::external_file_targets(&parsed) {
             if target_path.exists() {
                 if keeps_own_tree(&parsed, &pos, &target_path, None) {
@@ -857,8 +911,11 @@ impl Workspace {
                     }
                     ext_count += 1;
                 }
+            } else {
+                missing_files.push(not_found_note(&parsed, &pos, &target_path));
             }
         }
+        leojs::give_uas(&mut parsed, &mut later_uas);
         parsed.garbage_collect();
         parsed.repair_positions();
         parsed.changed = false;
@@ -869,6 +926,8 @@ impl Workspace {
             doc.outline = parsed;
             doc.file_stamps = stamps;
             doc.file_sigs.clear();
+            doc.later_uas = later_uas;
+            doc.read_as_json = read_as_json;
             doc.remember_file_texts(None);
             revert_notes = doc.keep_own_trees(&kept_trees);
             doc.undo.clear();
@@ -876,6 +935,7 @@ impl Workspace {
             doc.record_visit();
         }
         self.log_out(format!("reverted: {path} ({ext_count} external file(s) synced)"));
+        self.log_missing_files(missing_files);
         for note in revert_notes {
             self.log_err(note);
         }
@@ -1263,7 +1323,42 @@ impl Workspace {
         }
     }
 
+    /// What the Preview shows for the node `gnx` (the selected node when empty): the text its
+    /// tree composes. A node of an `@auto-md` tree shows the Markdown its file gets for it: its
+    /// heading, its text and the sections below it.
     pub fn compose_by_gnx(&self, gnx: &str) -> String {
+        let Some(doc) = self.active_doc() else {
+            return String::new();
+        };
+        let pos = if gnx.is_empty() {
+            Some(doc.outline.selected.clone())
+        } else {
+            doc.outline.find_position_of_gnx(gnx)
+        };
+        if let Some(pos) = pos {
+            // The nearest file node at or above the node says whether this is Markdown.
+            for depth in (1..=pos.len()).rev() {
+                let Some(node) = doc.outline.node_at(&pos[..depth]) else { break };
+                let Some((kind, rel_path)) = node.at_file_directive() else { continue };
+                let lower = rel_path.to_lowercase();
+                let is_md = matches!(kind, "@auto-md" | "@auto-markdown")
+                    || (kind == "@auto" && (lower.ends_with(".md") || lower.ends_with(".markdown")));
+                if !is_md {
+                    break;
+                }
+                return match doc.outline.gnx_at(&pos) {
+                    Some(root) if depth == pos.len() => crate::importer::compose_auto_markdown(&doc.outline, root),
+                    Some(section) => crate::importer::compose_markdown_section(&doc.outline, section, pos.len() - depth),
+                    None => String::new(),
+                };
+            }
+        }
+        self.script_text(gnx)
+    }
+
+    /// The text of the node `gnx` (the selected node when empty) as a script: its tree with
+    /// `@others` and section references put in.
+    pub fn script_text(&self, gnx: &str) -> String {
         let Some(doc) = self.active_doc() else {
             return String::new();
         };
@@ -1275,16 +1370,6 @@ impl Workspace {
         } else {
             gnx
         };
-        if let Some(node) = doc.outline.nodes.get(target) {
-            if let Some((kind, rel_path)) = node.at_file_directive() {
-                let lower = rel_path.to_lowercase();
-                let is_md = matches!(kind, "@auto-md" | "@auto-markdown")
-                    || (kind == "@auto" && (lower.ends_with(".md") || lower.ends_with(".markdown")));
-                if is_md {
-                    return crate::importer::compose_auto_markdown(&doc.outline, target);
-                }
-            }
-        }
         // A script is JavaScript or TypeScript unless it says it is Python, so that is how
         // its doc parts are written as comments.
         let pos = doc.outline.find_position_of_gnx(target).unwrap_or_default();
@@ -1301,7 +1386,7 @@ impl Workspace {
     /// TypeScript, in the engine built into this program. A node that says `@language python`
     /// is handed to a `python3` on this machine instead, if there is one.
     pub fn run_script(&mut self, gnx: &str) -> Result<(), String> {
-        let code = self.compose_by_gnx(gnx);
+        let code = self.script_text(gnx);
         if code.trim().is_empty() {
             self.log_info("Execute script: node is empty.");
             return Ok(());
@@ -1367,19 +1452,21 @@ impl Workspace {
     /// Executes a composed script using the local `python3` interpreter with a lightweight Leo `(g, c, p)` shim.
     /// Captures `g.es(...)` / `print(...)` into the Log pane and applies any `p.h`/`p.b` edits back to the outline.
     pub fn run_python_script(&mut self, gnx: &str) -> Result<Vec<String>, String> {
-        let code = self.compose_by_gnx(gnx);
+        let code = self.script_text(gnx);
         if code.trim().is_empty() {
             return Ok(Vec::new());
         }
 
         // Snapshot minimal outline state for Python's `c` and `p` objects
-        let (selected_gnx, file_path, nodes_json) = {
+        let (selected_gnx, selected_pos, file_path, nodes_json) = {
             let doc = self.active_doc().ok_or("No active outline")?;
             let sel_gnx = doc
                 .outline
                 .gnx_at(&doc.outline.selected)
                 .unwrap_or("")
                 .to_string();
+            // A clone is in several places: `p` is the one that is selected, not the first.
+            let sel_pos = encode_pos(&doc.outline.selected);
             let fp = doc.effective_path();
             let all_pos: Vec<serde_json::Value> = doc
                 .outline
@@ -1396,12 +1483,13 @@ impl Workspace {
                     }))
                 })
                 .collect();
-            (sel_gnx, fp, serde_json::Value::Array(all_pos))
+            (sel_gnx, sel_pos, fp, serde_json::Value::Array(all_pos))
         };
 
         let payload = serde_json::json!({
             "code": code,
             "selectedGnx": selected_gnx,
+            "selectedPos": selected_pos,
             "filePath": file_path,
             "positions": nodes_json,
         })
@@ -1492,7 +1580,9 @@ class _Pos:
         ops.append({"op": "delete", "pos": self._pos, "gnx": self.gnx})
 
 _positions = [_Pos(d) for d in data["positions"]]
-_sel = next((x for x in _positions if x.gnx == data["selectedGnx"]), _positions[0] if _positions else None)
+_sel = next((x for x in _positions if x._pos == data.get("selectedPos") and x.gnx == data["selectedGnx"]), None)
+if _sel is None:
+    _sel = next((x for x in _positions if x.gnx == data["selectedGnx"]), _positions[0] if _positions else None)
 
 class _Cmdr:
     def __init__(self):
@@ -1572,6 +1662,7 @@ print(json.dumps({"logs": logs, "mutations": mutations, "ops": ops, "error": err
         }
         let mut mutated = false;
 
+        let mut save_asked = false;
         // Apply tree mutation ops queued by the Python script first (mapping temp GNXs to real GNXs)
         let mut tmp_gnx_map: HashMap<String, String> = HashMap::new();
         let hoist = self.active_doc().map(|d| (d.id, d.outline.hoist_marks()));
@@ -1662,7 +1753,9 @@ print(json.dumps({"logs": logs, "mutations": mutations, "ops": ops, "error": err
                         let _ = self.goto_gnx(real_g);
                     }
                     "save" => {
-                        let _ = self.save_active(None);
+                        // After everything the script did is in the outline (its changes of
+                        // text come below): a save here would write the outline without them.
+                        save_asked = true;
                     }
                     _ => {}
                 }
@@ -1723,6 +1816,12 @@ print(json.dumps({"logs": logs, "mutations": mutations, "ops": ops, "error": err
                 } else {
                     doc.undo.rollback_if_unchanged(cp, &doc.outline);
                 }
+            }
+        }
+
+        if save_asked {
+            if let Err(e) = self.save_active(None) {
+                self.log_err(format!("c.save(): {e}"));
             }
         }
 
@@ -2987,5 +3086,195 @@ mod tests {
         ws.close_file(id_a);
         assert!(ws.save_doc(id_a, Some(target_a.to_str().unwrap())).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("leo_nsh_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// `@file m.py` with one child `m1`, as the one outline of a new workspace.
+    fn file_tree() -> Workspace {
+        let mut ws = Workspace::new();
+        ws.new_outline();
+        let o = &mut ws.active_doc_mut().unwrap().outline;
+        o.set_headline(&[0], "@file m.py".into()).unwrap();
+        o.set_body(&[0], "@language python\n@others\n".into()).unwrap();
+        let c = o.insert_child(&[0], "m1").unwrap();
+        o.set_body(&c, "v = 1\n".into()).unwrap();
+        ws
+    }
+
+    fn has_python() -> bool {
+        std::process::Command::new("python3").arg("--version").output().map(|o| o.status.success()).unwrap_or(false)
+    }
+
+    #[test]
+    fn the_attributes_of_the_nodes_of_a_file_tree_are_kept_in_leojs_and_in_leo() {
+        let dir = scratch("tree_uas");
+        let mut ws = file_tree();
+        let child = {
+            let o = &mut ws.active_doc_mut().unwrap().outline;
+            let child = o.gnx_at(&[0, 0]).unwrap().to_string();
+            o.nodes.get_mut(&child).unwrap().tua.insert("str_note".into(), "on the child".into());
+            child
+        };
+        let child_note = |ws: &Workspace| ws.active_doc().unwrap().outline.node_at(&[0, 0]).unwrap().tua.get("str_note").cloned();
+
+        // .leojs: the tree is not in the file, the attribute is; read again, the node has it,
+        // and a second save (the tree and its file agree) still writes it.
+        let leojs_path = dir.join("p.leojs");
+        ws.save_active(Some(leojs_path.to_str().unwrap())).unwrap();
+        ws.save_active(None).unwrap();
+        let text = std::fs::read_to_string(&leojs_path).unwrap();
+        assert!(!text.contains("\"m1\"") && text.contains("on the child"), "{text}");
+        let mut again = Workspace::new();
+        again.open_file(leojs_path.to_str().unwrap()).unwrap();
+        assert_eq!(child_note(&again).as_deref(), Some("on the child"));
+        again.save_active(None).unwrap();
+        assert!(std::fs::read_to_string(&leojs_path).unwrap().contains("on the child"));
+
+        // The same file as Leo writes it (the attributes of every node, by gnx) is read the same.
+        let file: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(file["uas"][&child]["str_note"], "on the child");
+
+        // .leo: Leo keeps them on the <v> element of the tree's root, by the node's place.
+        let leo_path = dir.join("p.leo");
+        again.save_active(Some(leo_path.to_str().unwrap())).unwrap();
+        let xml_text = std::fs::read_to_string(&leo_path).unwrap();
+        let hex = xml_text.split("descendentVnodeUnknownAttributes=\"").nth(1).and_then(|t| t.split('"').next()).expect(&xml_text);
+        assert_eq!(crate::ua::unpickle_hex(hex).unwrap(), serde_json::json!({"0.0": {"str_note": "on the child"}}));
+        assert!(!xml_text.contains("<vh>m1</vh>"), "{xml_text}");
+        // From there to .leojs again, the node still has it.
+        let mut from_leo = Workspace::new();
+        from_leo.open_file(leo_path.to_str().unwrap()).unwrap();
+        let back = dir.join("back.leojs");
+        from_leo.save_active(Some(back.to_str().unwrap())).unwrap();
+        let file: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&back).unwrap()).unwrap();
+        assert_eq!(file["uas"][&child]["str_note"], "on the child");
+
+        // The external file is gone: the node is not there, its attributes stay in the file.
+        std::fs::remove_file(dir.join("m.py")).unwrap();
+        let mut gone = Workspace::new();
+        gone.open_file(leojs_path.to_str().unwrap()).unwrap();
+        assert!(gone.logs.iter().any(|l| l.kind == "error" && l.text.starts_with("not found:") && l.text.contains("m.py")), "{:?}", gone.logs.iter().map(|l| &l.text).collect::<Vec<_>>());
+        gone.active_doc_mut().unwrap().outline.insert_node(&[0], "other").unwrap();
+        gone.save_active(None).unwrap();
+        assert!(std::fs::read_to_string(&leojs_path).unwrap().contains("on the child"));
+        assert!(!dir.join("m.py").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_save_that_fails_leaves_the_outline_where_it_was() {
+        let dir = scratch("failed_save");
+        let mut ws = file_tree();
+        ws.active_doc_mut().unwrap().outline.set_headline(&[0], "@clean m.py".into()).unwrap();
+        let good = dir.join("good.leo");
+        ws.save_active(Some(good.to_str().unwrap())).unwrap();
+
+        // A place that cannot be written: below a file.
+        std::fs::write(dir.join("a-file"), "x").unwrap();
+        ws.active_doc_mut().unwrap().outline.set_body(&[0, 0], "v = 2\n".into()).unwrap();
+        assert!(ws.save_active(Some(dir.join("a-file/x.leo").to_str().unwrap())).is_err());
+        let doc = ws.active_doc().unwrap();
+        assert_eq!(doc.outline.file_path.as_deref(), good.to_str());
+        assert_eq!(doc.display_name, "good.leo");
+        assert!(doc.outline.changed);
+
+        // The plain save that follows goes to the file the outline is in.
+        ws.save_active(None).unwrap();
+        assert!(std::fs::read_to_string(dir.join("m.py")).unwrap().contains("v = 2"));
+        assert!(!ws.active_doc().unwrap().outline.changed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_outline_read_as_json_is_saved_as_json_whatever_the_file_is_called() {
+        let dir = scratch("json_name");
+        let mut ws = file_tree();
+        ws.active_doc_mut().unwrap().outline.set_headline(&[0], "plain".into()).unwrap();
+        let leojs_path = dir.join("p.leojs");
+        ws.save_active(Some(leojs_path.to_str().unwrap())).unwrap();
+        for name in ["p.json", "p.outline"] {
+            let other = dir.join(name);
+            std::fs::copy(&leojs_path, &other).unwrap();
+            let mut again = Workspace::new();
+            again.open_file(other.to_str().unwrap()).unwrap();
+            again.active_doc_mut().unwrap().outline.set_body(&[0, 0], "v = 2\n".into()).unwrap();
+            again.save_active(None).unwrap();
+            let text = std::fs::read_to_string(&other).unwrap();
+            assert!(text.trim_start().starts_with('{') && text.contains("v = 2"), "{name}: {text}");
+            // Saved under a name that says XML, it is XML; and from then on it stays XML.
+            let leo = dir.join(format!("{name}.leo"));
+            again.save_active(Some(leo.to_str().unwrap())).unwrap();
+            again.save_active(None).unwrap();
+            assert!(std::fs::read_to_string(&leo).unwrap().starts_with("<?xml"), "{name}");
+        }
+        // A new outline saved as .json is JSON too.
+        let mut fresh = file_tree();
+        fresh.active_doc_mut().unwrap().outline.set_headline(&[0], "plain".into()).unwrap();
+        let named = dir.join("new.json");
+        fresh.save_active(Some(named.to_str().unwrap())).unwrap();
+        assert!(std::fs::read_to_string(&named).unwrap().trim_start().starts_with('{'));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_python_script_saves_what_it_changed_and_runs_in_the_selected_place_of_a_clone() {
+        if !has_python() {
+            return;
+        }
+        // c.save() writes the text the script set, not only the nodes it made.
+        let dir = scratch("py_save");
+        let mut ws = Workspace::new();
+        ws.new_outline();
+        ws.select("0");
+        let file = dir.join("s.leo");
+        ws.save_active(Some(file.to_str().unwrap())).unwrap();
+        ws.active_doc_mut().unwrap().outline.set_body(&[0], "@language python\nn = p.insertAsLastChild('made')\nn.b = 'its ' + 'body'\nc.save()\n".into()).unwrap();
+        ws.run_script("").unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("<vh>made</vh>") && text.contains(">its body</t>"), "{text}");
+        assert!(!ws.active_doc().unwrap().outline.changed);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // `p` is the place that is selected: the second of two clones.
+        let mut ws = Workspace::new();
+        ws.new_outline();
+        {
+            let o = &mut ws.active_doc_mut().unwrap().outline;
+            o.set_headline(&[0], "top".into()).unwrap();
+            let x = o.insert_child(&[0], "x").unwrap();
+            o.clone_node(&x).unwrap();
+            o.insert_child(&[0], "y").unwrap();
+        }
+        ws.select("0/1");
+        ws.active_doc_mut().unwrap().outline.set_body(&[0, 1], "@language python\np.insertAfter('after the second')\n".into()).unwrap();
+        ws.run_script("").unwrap();
+        let o = &ws.active_doc().unwrap().outline;
+        let heads: Vec<&str> = o.node_at(&[0]).unwrap().children.iter().map(|g| o.nodes[g].headline.as_str()).collect();
+        assert_eq!(heads, ["x", "x", "after the second", "y"]);
+    }
+
+    #[test]
+    fn the_preview_of_a_section_of_an_auto_markdown_tree_has_its_heading_and_what_is_below() {
+        let mut ws = Workspace::new();
+        ws.new_outline();
+        {
+            let o = &mut ws.active_doc_mut().unwrap().outline;
+            o.set_headline(&[0], "@auto-md guide.md".into()).unwrap();
+            let g = o.gnx_at(&[0]).unwrap().to_string();
+            crate::importer::import_markdown_into(o, &g, "Intro\n\n# One\n\ntext one\n\n## Sub\n\nsub text\n\n# Two\n\ntext two\n");
+        }
+        ws.select("0/0");
+        assert_eq!(ws.compose_by_gnx(""), "# One\n\ntext one\n\n## Sub\n\nsub text\n\n");
+        ws.select("0/0/0");
+        assert_eq!(ws.compose_by_gnx(""), "## Sub\n\nsub text\n\n");
+        // As a script, a node is its own text: Markdown is not put in.
+        ws.select("0/0");
+        assert!(!ws.script_text("").contains("## Sub"));
     }
 }

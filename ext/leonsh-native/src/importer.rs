@@ -123,6 +123,14 @@ pub fn compose_auto_markdown(outline: &Outline, root_gnx: &str) -> String {
     out
 }
 
+/// The Markdown of one node of an `@auto-md` tree, `level` levels below the tree's root: its
+/// heading, its text and the sections below it, as they are in the file.
+pub fn compose_markdown_section(outline: &Outline, gnx: &str, level: usize) -> String {
+    let mut out = String::new();
+    emit_md_node(outline, gnx, level.max(1), &mut out);
+    out
+}
+
 fn emit_md_node(outline: &Outline, gnx: &str, level: usize, out: &mut String) {
     let Some(node) = outline.nodes.get(gnx) else {
         return;

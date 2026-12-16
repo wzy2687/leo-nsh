@@ -428,7 +428,18 @@ test("settings: an emptied field stays empty, and what was typed is taken when t
   await app.press("id:scheme-dark");
   await app.waitUntil(() => storedSettings(app).themeOverrides?.light?.background === "#fafafa");
   expect(storedSettings(app).themeOverrides?.dark?.background).toBeUndefined();
+
+  // The appearance can also change while the field still has the keys (the system goes dark):
+  // the field is not left, nothing takes what was typed, and when the window closes it still
+  // belongs to the appearance it was typed in. (A press leaves the field first, so the press
+  // above takes the color before the appearance changes.)
+  await app.press("id:scheme-system");
+  await app.setColorScheme("light");
+  await app.type("id:color-foreground", "#111111");
+  await app.setColorScheme("dark");
   await app.window("settings").pressClose();
+  await app.waitUntil(() => storedSettings(app).themeOverrides?.light?.foreground === "#111111");
+  expect(storedSettings(app).themeOverrides?.dark?.foreground).toBeUndefined();
 });
 
 test("settings: JSON that is not settings is refused, and keys the system keeps are named", async () => {
@@ -534,6 +545,22 @@ test("close: an outline with nothing to save closes without a question", async (
   await app.window("main").pressClose();
   await app.waitUntil(() => app.window("main").state() === null);
   expect(asked).toEqual([]);
+});
+
+test("tabs: with many outlines open, the one that is shown has its tab in sight", async () => {
+  const app = await openMac();
+  const tab = (name: string) => app.layout(`text:${name} >> nth=0`);
+  for (let i = 0; i < 20; i++) await app.press("id:btn-new");
+  // Twenty-one tabs do not fit in 1200 points: the bar scrolled to the newest.
+  await app.waitUntil(() => tab("untitled-20.leo")?.clipped === false);
+  expect(tab("demo.leo")?.clipped).toBe(true);
+
+  // Scrolled away by hand, and another outline chosen: its tab comes into sight.
+  await app.scroll("text:untitled-20.leo >> nth=0", -5000);
+  expect(tab("untitled-20.leo")?.clipped).toBe(true);
+  await app.press("text:demo.leo >> nth=0");
+  await app.press("id:btn-new");
+  await app.waitUntil(() => tab("untitled-21.leo")?.clipped === false);
 });
 
 test("nav: a result goes to its node, also after the outline changed or another one is shown", async () => {

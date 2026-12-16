@@ -114,6 +114,11 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// The hex of the value's pickle: the form of an attribute in a `.leo` file.
+pub fn pickle_hex(value: &Value) -> String {
+    hex(&pickle(value))
+}
+
 /// The value as Python's `pickle.dumps(value, protocol=1)` writes it (Leo's `fc.pickle`).
 pub fn pickle(value: &Value) -> Vec<u8> {
     let mut out = Vec::new();

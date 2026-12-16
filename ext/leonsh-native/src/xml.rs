@@ -324,6 +324,58 @@ pub fn write_leo_xml_thin(outline: &Outline, thin_roots: &HashSet<String>) -> Re
     Ok(out)
 }
 
+const DESCENDENT_V: &str = "descendentVnodeUnknownAttributes";
+
+/// Leo keeps the attributes of the nodes of an `@file` tree, which the `.leo` file does not
+/// hold, on the `<v>` element of the tree's root: one pickled dict, from the place of each
+/// node under the root ("0.2.1": the second child of the third child) to its attributes
+/// (`fc.putDescendentVnodeUas`). `None`: no node below `root` has attributes of its own here,
+/// and the root's element is written as it was read.
+fn below_thin(outline: &Outline, root: &crate::model::VNode) -> Option<String> {
+    use serde_json::{Map, Value};
+    fn walk(outline: &Outline, node: &crate::model::VNode, place: &str, seen: &mut HashSet<String>, found: &mut Vec<(String, Value)>, depth: usize) {
+        if depth > 500 {
+            return;
+        }
+        for (i, gnx) in node.children.iter().enumerate() {
+            let Some(child) = outline.nodes.get(gnx) else { continue };
+            if !seen.insert(gnx.clone()) {
+                continue;
+            }
+            let here = format!("{place}.{i}");
+            if let Some(attrs) = crate::ua::to_json(&child.tua) {
+                found.push((here.clone(), attrs));
+            }
+            walk(outline, child, &here, seen, found, depth + 1);
+        }
+    }
+    let mut found = Vec::new();
+    walk(outline, root, "0", &mut HashSet::new(), &mut found, 0);
+    if found.is_empty() {
+        return None;
+    }
+    // What Leo wrote there and this program cannot read (values that are no plain data) is
+    // left alone rather than written again without them.
+    let was = match root.ua.get(DESCENDENT_V) {
+        Some(hex) => Some(crate::ua::unpickle_hex(hex)?),
+        None => None,
+    };
+    let mut all = match &was {
+        Some(Value::Object(map)) => map.clone(),
+        _ => Map::new(),
+    };
+    for (place, attrs) in found {
+        let Value::Object(attrs) = attrs else { continue };
+        match all.entry(place).or_insert_with(|| Value::Object(Map::new())) {
+            Value::Object(entry) => entry.extend(attrs),
+            other => *other = Value::Object(attrs),
+        }
+    }
+    let all = Value::Object(all);
+    // Nothing new: the text Leo wrote stays, byte for byte.
+    (was.as_ref() != Some(&all)).then(|| crate::ua::pickle_hex(&all))
+}
+
 fn write_vnode<'a>(
     out: &mut String,
     outline: &'a Outline,
@@ -350,7 +402,21 @@ fn write_vnode<'a>(
     if !flags.is_empty() {
         out.push_str(&format!(" a=\"{flags}\""));
     }
-    for (k, v) in &node.ua {
+    // The attributes of the nodes below a thin root go on its <v> element (see `below_thin`).
+    let with_below = if thin_roots.contains(gnx) { below_thin(outline, node) } else { None };
+    let own;
+    let attrs = match with_below {
+        Some(hex) => {
+            own = {
+                let mut all = node.ua.clone();
+                all.insert(DESCENDENT_V.to_string(), hex);
+                all
+            };
+            &own
+        }
+        None => &node.ua,
+    };
+    for (k, v) in attrs {
         out.push(' ');
         out.push_str(k);
         out.push_str("=\"");

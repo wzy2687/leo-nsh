@@ -457,11 +457,13 @@ export class LeoStore {
     if (!isFilePath(currentPath)) {
       return this.saveAsWithDialog();
     }
+    const docId = this.state().activeFileId;
     const decision = await this.checkExternalChanges("beforeSave");
     if (decision !== "proceed") {
       return false;
     }
-    const err = this.engine.saveFile(currentPath);
+    // By its id, as Save As does: the outline the save was asked for, whichever one is shown.
+    const err = docId === null ? this.engine.saveFile(currentPath) : this.engine.saveFileById(docId, currentPath);
     this.refresh();
     this.persistSession();
     return err === "";
@@ -475,6 +477,15 @@ export class LeoStore {
     if (!changes.leoChanged && totalExt === 0) return "proceed";
 
     this.checkingExternal = true;
+    // The question is about the outline that is shown now. If another one is shown by the time
+    // it is answered, the answer is not carried out on that one.
+    const askedFor = this.state().activeFileId;
+    const moved = () => {
+      if (this.state().activeFileId === askedFor) return false;
+      this.engine.appendLog("info", "Another outline is shown now: nothing was reloaded or written.");
+      this.refresh();
+      return true;
+    };
     try {
       const changedPaths: string[] = [];
       if (changes.leoChanged && changes.leoPath) changedPaths.push(changes.leoPath);
@@ -496,6 +507,7 @@ export class LeoStore {
             { id: "ignore", label: "Ignore", role: "cancel" },
           ],
         });
+        if (moved()) return "cancel";
         if (res.action === "reload") {
           this.engine.reloadExternalChanges();
           this.refresh(true);
@@ -514,6 +526,7 @@ export class LeoStore {
           { id: "cancel", label: "Cancel", role: "cancel" },
         ],
       });
+      if (moved()) return "cancel";
       if (res.action === "reload") {
         this.engine.reloadExternalChanges();
         this.refresh(true);

@@ -1,4 +1,4 @@
-import { Scroll, Text, View } from "nsh";
+import { effect, Scroll, Text, View, type ViewRef } from "nsh";
 import { Button, Tab, Tabs } from "nsh/base";
 import close from "../../assets/icons/close.svg";
 import { displayName, store } from "../store";
@@ -7,8 +7,15 @@ import { Icon } from "../ui/Icon";
 
 function FileTab(props: { file: OpenFileDto }) {
   const name = () => displayName(props.file.path);
+  let tab: ViewRef | undefined;
+  // The bar scrolls when there are many outlines: the one that is shown has its tab in sight,
+  // also when it was opened just now or chosen from somewhere else (the recent files, a script).
+  effect(() => {
+    if (props.file.active) tab?.reveal({ horizontal: "nearest", animated: false });
+  });
   return (
     <Tab
+      ref={tab}
       selected={props.file.active}
       onPress={() => store.switchFile(props.file.id)}
       accessibilityLabel={name()}

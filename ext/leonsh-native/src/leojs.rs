@@ -31,8 +31,32 @@ struct LeoJsFile {
     uas: BTreeMap<String, serde_json::Value>,
 }
 
+/// The attributes a `.leojs` file has for nodes that are not in it: the nodes of an `@file`
+/// tree, which come from the external file. By gnx, each in the form a `.leo` file writes.
+pub type LaterUas = BTreeMap<String, BTreeMap<String, String>>;
+
 /// Parses a `.leojs` JSON string into an [`Outline`].
 pub fn parse_leojs(json_str: &str) -> Result<Outline, String> {
+    parse_leojs_keeping(json_str).map(|(outline, _)| outline)
+}
+
+/// Gives the nodes that are in the outline by now their attributes from `later`, and takes
+/// those out of it. What stays is for nodes that are (still) not there.
+pub fn give_uas(outline: &mut Outline, later: &mut LaterUas) {
+    later.retain(|gnx, attrs| match outline.nodes.get_mut(gnx) {
+        Some(node) => {
+            for (key, value) in attrs.iter() {
+                node.tua.entry(key.clone()).or_insert_with(|| value.clone());
+            }
+            false
+        }
+        None => true,
+    });
+}
+
+/// As `parse_leojs`, and with it the attributes of the nodes the file does not hold (Leo
+/// writes the attributes of every node, also of those whose text is in an external file).
+pub fn parse_leojs_keeping(json_str: &str) -> Result<(Outline, LaterUas), String> {
     let file: LeoJsFile =
         serde_json::from_str(json_str).map_err(|e| format!("Invalid .leojs JSON: {e}"))?;
 
@@ -49,9 +73,15 @@ pub fn parse_leojs(json_str: &str) -> Result<Outline, String> {
             n.body = body;
         }
     }
+    let mut later = LaterUas::new();
     for (gnx, entry) in &file.uas {
-        if let Some(n) = nodes.get_mut(gnx) {
-            n.tua = crate::ua::from_json(entry);
+        let attrs = crate::ua::from_json(entry);
+        match nodes.get_mut(gnx) {
+            Some(n) => n.tua = attrs,
+            None if !attrs.is_empty() => {
+                later.insert(gnx.clone(), attrs);
+            }
+            None => {}
         }
     }
 
@@ -64,7 +94,7 @@ pub fn parse_leojs(json_str: &str) -> Result<Outline, String> {
     outline.changed = false;
     outline.logs.clear();
     outline.ensure_non_empty();
-    Ok(outline)
+    Ok((outline, later))
 }
 
 fn insert_leojs_vnode(vn: LeoJsVNode, nodes: &mut HashMap<String, VNode>) -> String {
@@ -94,6 +124,12 @@ pub fn write_leojs(outline: &Outline) -> Result<String, String> {
 /// Serializes an [`Outline`] to standard Leo `.leojs` JSON, omitting the body and descendants
 /// of synced `@file` / `@thin` / `@edit` roots in `thin_roots` (matching `write_leo_xml_thin`).
 pub fn write_leojs_thin(outline: &Outline, thin_roots: &HashSet<String>) -> Result<String, String> {
+    write_leojs_with(outline, thin_roots, &LaterUas::new())
+}
+
+/// As `write_leojs_thin`. `later`: the attributes the file had for nodes that are not in the
+/// outline (see `LaterUas`); they are written again, so that reading and saving loses none.
+pub fn write_leojs_with(outline: &Outline, thin_roots: &HashSet<String>, later: &LaterUas) -> Result<String, String> {
     let mut written: HashSet<String> = HashSet::new();
     let mut vnodes = Vec::with_capacity(outline.root_children.len());
     for gnx in &outline.root_children {
@@ -116,8 +152,22 @@ pub fn write_leojs_thin(outline: &Outline, thin_roots: &HashSet<String>) -> Resu
 
     // A node's attributes are on its <t> element in a .leo file, and for a node of an @file
     // tree on its <v> element: both are the node's uAs, and .leojs has one place for them.
+    // The nodes below a thin root are not in the file, but their attributes are: the external
+    // file has no place for them, and Leo writes the attributes of every node here.
+    let mut with_attrs: Vec<&str> = written.iter().map(|g| g.as_str()).collect();
+    let mut below: Vec<&str> = thin_roots.iter().filter(|g| written.contains(*g)).map(|g| g.as_str()).collect();
+    let mut seen: HashSet<&str> = written.iter().map(|g| g.as_str()).collect();
+    while let Some(gnx) = below.pop() {
+        let Some(n) = outline.nodes.get(gnx) else { continue };
+        for child in &n.children {
+            if seen.insert(child.as_str()) {
+                with_attrs.push(child.as_str());
+                below.push(child.as_str());
+            }
+        }
+    }
     let mut uas = BTreeMap::new();
-    for gnx in &written {
+    for gnx in with_attrs {
         let Some(n) = outline.nodes.get(gnx) else { continue };
         // Not what Leo keeps on a <v> element for its own use (`FastRead.nativeVnodeAttributes`):
         // that is about the .leo file, not about the node.
@@ -126,7 +176,14 @@ pub fn write_leojs_thin(outline: &Outline, thin_roots: &HashSet<String>) -> Resu
         attrs.retain(|key, _| !NATIVE.contains(&key.as_str()));
         attrs.extend(n.tua.clone());
         if let Some(entry) = crate::ua::to_json(&attrs) {
-            uas.insert(gnx.clone(), entry);
+            uas.insert(gnx.to_string(), entry);
+        }
+    }
+    for (gnx, attrs) in later {
+        if !outline.nodes.contains_key(gnx) {
+            if let Some(entry) = crate::ua::to_json(attrs) {
+                uas.insert(gnx.clone(), entry);
+            }
         }
     }
     // Leo also writes, on a node's <v> element, the attributes of the nodes below it that the
@@ -217,6 +274,13 @@ fn build_leojs_vnode(
 
 pub fn is_leojs_path(path: &str) -> bool {
     path.trim().to_lowercase().ends_with(".leojs")
+}
+
+/// A name that says the file is JSON: `.leojs`, and `.json` (a `.json` file holding XML could
+/// be read by nothing but this program).
+pub fn is_json_name(path: &str) -> bool {
+    let lower = path.trim().to_lowercase();
+    lower.ends_with(".leojs") || lower.ends_with(".json")
 }
 
 #[cfg(test)]

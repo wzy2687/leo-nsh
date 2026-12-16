@@ -31,6 +31,9 @@ Outlines and external files go both ways between Leo NSH and Leo (Python):
 - When the `.leo` file holds the tree of an `@file` node (because its file could not be written) and the file on disk says something else, opening the outline keeps the tree and says so; the same two commands settle it.
 - `.leo` files with Windows line ends, external files that start with a byte order mark, and `@file` nodes in `cweb` are read as Leo reads them.
 - A node's user attributes (uAs) are kept, and go between `.leo` and `.leojs`: plain values (text, numbers, lists, dicts) as JSON in `uas`, anything else as the hex the `.leo` file had, under `leonsh_pickled`.
+- The attributes of the nodes of an `@file` tree, which the outline file does not hold, are kept where Leo keeps them: in `uas` by gnx in `.leojs`, on the tree's root (`descendentVnodeUnknownAttributes`) in `.leo`.
+- An outline is saved in the format it was read in: a file that holds JSON stays JSON whatever it is called, and a name that ends in `.leojs` or `.json` is written as JSON.
+- An external file that is not there when its outline is opened is named in the log.
 - `@auto-md` writes back the file it read: a heading's level is its depth in the outline, with Leo's `placeholder level N` nodes where the file skips a level. `import-file` makes a node for the file where it is (`@clean sub/x.py`; Markdown as `@auto-md`).
 
 Not carried over from Leo: Python scripts and plugins (below), `@shadow`, `@asis`, and Leo's settings files beyond the `@settings` tree of the outline itself. `@auto` uses simpler importers than Leo's.
