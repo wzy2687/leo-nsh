@@ -1,5 +1,6 @@
 {
   "name": "LeoNSH",
+  "icon": "assets/leo-nsh-app.png",
   "id": "com.example.leonsh",
   "version": "1.0.0",
   "build": 1,
