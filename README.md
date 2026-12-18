@@ -1,6 +1,8 @@
 # Leo NSH
 
-A native Rust + [NSH (Native Shell)](https://github.com/longbridge/nsh) rewrite of **Leo Editor**'s core outline, literate programming, and editing workflow.
+Leo NSH takes its design from **[Leo Editor](https://github.com/leo-editor/leo-editor)**, created by Edward K. Ream and developed by the Leo community. This independent Rust implementation brings Leo’s outlines, cloned nodes, and literate programming workflow to a native desktop app.
+
+Thank you to the **[NSH (Native Shell)](https://github.com/longbridge/nsh)** team for the native UI framework behind Leo NSH, including the outline tree, code editor, and desktop menus.
 
 ## Architecture
 
@@ -119,3 +121,10 @@ nsh check
 | Find & Clone-Find | `Cmd/Ctrl + F` |
 | Execute Script (JS/TS) | `Cmd/Ctrl + B` |
 | Open / Save `.leo` | `Cmd/Ctrl + O` / `Cmd/Ctrl + S` |
+
+## Third-party licenses
+
+- **Leo Editor** ([MIT](third-party-licenses/Leo-Editor-LICENSE.txt)) — The external-file code in [`sentinels.rs`](ext/leonsh-native/src/sentinels.rs) follows Leo’s implementation. The language tables in [`langs.rs`](ext/leonsh-native/src/langs.rs) were generated from Leo’s data.
+- **NSH 0.9.0** ([Apache-2.0](third-party-licenses/NSH-LICENSE-APACHE.txt)) — Leo NSH uses the NSH runtime and native UI components.
+
+When distributing Leo NSH, include the [third-party license files](third-party-licenses/) with the application.
