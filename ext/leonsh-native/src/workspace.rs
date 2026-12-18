@@ -453,8 +453,7 @@ impl Workspace {
             defaults.take(name, value);
         }
         self.defaults = defaults;
-        let fresh_id = default_user_id();
-        let id = self.leo_id().unwrap_or(fresh_id);
+        let id = self.leo_id().unwrap_or_else(default_user_id);
         for doc in &mut self.docs {
             doc.outline.defaults = self.defaults.clone();
             doc.outline.gnx_gen.user_id = id.clone();
@@ -477,8 +476,8 @@ impl Workspace {
         let name = format!("untitled-{}.leo", self.untitled_seq);
         self.untitled_seq += 1;
         let id = self.alloc_doc_id();
-        let mut outline = Outline::new_empty();
-        self.dress(&mut outline);
+        let user_id = self.leo_id().unwrap_or_else(default_user_id);
+        let outline = Outline::new_empty_with_settings(user_id, self.defaults.clone());
         let doc = OpenDoc::new(id, name.clone(), outline);
         self.docs.push(doc);
         self.active_id = Some(id);
@@ -2457,6 +2456,31 @@ print(json.dumps({"logs": logs, "mutations": mutations, "ops": ops, "error": err
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn leo_id_applies_to_the_first_node_and_never_rewrites_existing_gnxs() {
+        let mut ws = Workspace::new();
+        ws.set_user_settings(&BTreeMap::from([("leo_id".into(), "firstUser".into())]));
+        ws.new_outline();
+        let outline = &mut ws.active_doc_mut().unwrap().outline;
+        let root = outline.gnx_at(&[0]).unwrap().to_owned();
+        assert!(root.starts_with("firstUser."), "{root}");
+        let child = outline.insert_child(&[0], "child").unwrap();
+        let original = outline.gnx_at(&child).unwrap().to_owned();
+        assert!(original.starts_with("firstUser."));
+        let cloned = outline.clone_node(&child).unwrap();
+        let before = xml::write_leo_xml(outline).unwrap();
+
+        ws.set_user_settings(&BTreeMap::from([("leo_id".into(), "secondUser".into())]));
+        assert_eq!(xml::write_leo_xml(&ws.active_doc().unwrap().outline).unwrap(), before);
+        ws.open_xml(&before, "").unwrap();
+        let reopened = &mut ws.active_doc_mut().unwrap().outline;
+        assert_eq!(reopened.gnx_at(&[0]).unwrap(), root);
+        assert_eq!(reopened.gnx_at(&child).unwrap(), original);
+        assert_eq!(reopened.gnx_at(&cloned).unwrap(), original);
+        let next = reopened.insert_child(&[0], "new child").unwrap();
+        assert!(reopened.gnx_at(&next).unwrap().starts_with("secondUser."));
+    }
 
     #[test]
     fn workspace_multi_tabs_and_clipboard() {

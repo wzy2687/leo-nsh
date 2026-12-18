@@ -331,7 +331,11 @@ impl Default for Outline {
 impl Outline {
     /// Creates an empty outline with a single root node (enforcing Leo's non-empty invariant).
     pub fn new_empty() -> Self {
-        let mut gnx_gen = GnxGenerator::new(default_user_id());
+        Self::new_empty_with_settings(default_user_id(), OutlineSettings::default())
+    }
+
+    pub(crate) fn new_empty_with_settings(user_id: String, defaults: OutlineSettings) -> Self {
+        let mut gnx_gen = GnxGenerator::new(user_id);
         let mut nodes = NodeMap::new();
         let gnx = gnx_gen.next(&nodes);
         nodes.insert(gnx.clone(), VNode::new(gnx.clone(), "New Outline", ""));
@@ -345,7 +349,7 @@ impl Outline {
             file_path: None,
             changed: false,
             logs: vec!["Created new outline.".to_string()],
-            defaults: OutlineSettings::default(),
+            defaults,
         }
     }
 
