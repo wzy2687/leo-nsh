@@ -33,12 +33,12 @@ pub struct NativeDialogs;
 impl NativeDialogs {
     /// Opens a native OS file picker for `.leo` outlines; returns path or empty string if cancelled.
     pub async fn choose_open_file() -> String {
-        dialogs::choose_open_leo_file().unwrap_or_default()
+        dialogs::choose_open_leo_file().await.unwrap_or_default()
     }
 
     /// Opens a native OS save dialog for `.leo` outlines; returns path or empty string if cancelled.
     pub async fn choose_save_file(suggested_name: String) -> String {
-        dialogs::choose_save_leo_file(&suggested_name).unwrap_or_default()
+        dialogs::choose_save_leo_file(&suggested_name).await.unwrap_or_default()
     }
 }
 

@@ -1,13 +1,22 @@
 //! Cross-platform native Open/Save `.leo` file dialogs executed safely off the UI thread.
 //! - macOS: `/usr/bin/osascript` (avoids AppKit main-thread deadlock from worker threads)
-//! - Windows: PowerShell WinForms `OpenFileDialog` / `SaveFileDialog`
+//! - Windows: native Common Item Dialogs via `rfd`
 //! - Linux: `zenity` with `kdialog` fallback
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::process::Command;
+
+#[cfg(windows)]
+fn outline_dialog(title: &str) -> rfd::AsyncFileDialog {
+    rfd::AsyncFileDialog::new()
+        .set_title(title)
+        .add_filter("Leo outlines (*.leo;*.leojs)", &["leo", "leojs"])
+        .add_filter("All files (*.*)", &["*"])
+}
 
 /// Opens a native OS dialog to pick an existing `.leo` outline file.
 /// Returns `None` if cancelled or unsupported.
-pub fn choose_open_leo_file() -> Option<String> {
+pub async fn choose_open_leo_file() -> Option<String> {
     #[cfg(target_os = "macos")]
     {
         let out = Command::new("/usr/bin/osascript")
@@ -26,22 +35,8 @@ pub fn choose_open_leo_file() -> Option<String> {
 
     #[cfg(target_os = "windows")]
     {
-        let script = r#"
-Add-Type -AssemblyName System.Windows.Forms
-$dlg = New-Object System.Windows.Forms.OpenFileDialog
-$dlg.Title = 'Open a Leo outline'
-$dlg.Filter = 'Leo outlines (*.leo;*.leojs)|*.leo;*.leojs|All files (*.*)|*.*'
-if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $dlg.FileName }
-"#;
-        let out = Command::new("powershell")
-            .args(["-NoProfile", "-STA", "-Command", script])
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if path.is_empty() { None } else { Some(path) }
+        let file = outline_dialog("Open a Leo outline").pick_file().await?;
+        file.path().to_str().map(str::to_owned)
     }
 
     #[cfg(target_os = "linux")]
@@ -80,7 +75,7 @@ if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Outpu
 }
 
 /// Opens a native OS dialog to pick a save path for a `.leo` outline file.
-pub fn choose_save_leo_file(suggested_name: &str) -> Option<String> {
+pub async fn choose_save_leo_file(suggested_name: &str) -> Option<String> {
     let safe_name = if suggested_name.trim().is_empty() {
         "untitled.leo"
     } else {
@@ -112,31 +107,28 @@ pub fn choose_save_leo_file(suggested_name: &str) -> Option<String> {
 
     #[cfg(target_os = "windows")]
     {
-        let escaped = safe_name.replace('\'', "''");
-        let script = format!(
-            r#"
-Add-Type -AssemblyName System.Windows.Forms
-$dlg = New-Object System.Windows.Forms.SaveFileDialog
-$dlg.Title = 'Save the outline as'
-$dlg.FileName = '{escaped}'
-$dlg.Filter = 'Leo outlines (*.leo;*.leojs)|*.leo;*.leojs|All files (*.*)|*.*'
-$dlg.DefaultExt = 'leo'
-if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ Write-Output $dlg.FileName }}
-"#
-        );
-        let out = Command::new("powershell")
-            .args(["-NoProfile", "-STA", "-Command", &script])
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let mut path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if path.is_empty() {
-            return None;
-        }
-        if !path.ends_with(".leo") && !path.ends_with(".leojs") {
+        let file = outline_dialog("Save the outline as")
+            .set_file_name(safe_name)
+            .save_file()
+            .await?;
+        let mut path = file.path().to_str()?.to_owned();
+        // The "All files" filter can bypass the dialog's default extension.
+        if !file.path().extension().is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("leo") || ext.eq_ignore_ascii_case("leojs")
+        }) {
             path.push_str(".leo");
+            // The dialog only checked the original name for an overwrite.
+            if std::path::Path::new(&path).exists()
+                && rfd::AsyncMessageDialog::new()
+                    .set_title("Save the outline as")
+                    .set_description(format!("{path} already exists. Replace it?"))
+                    .set_buttons(rfd::MessageButtons::YesNo)
+                    .show()
+                    .await
+                    != rfd::MessageDialogResult::Yes
+            {
+                return None;
+            }
         }
         Some(path)
     }
