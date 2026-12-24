@@ -14,6 +14,62 @@ fn outline_dialog(title: &str) -> rfd::AsyncFileDialog {
         .add_filter("All files (*.*)", &["*"])
 }
 
+/// The file an outline is saved in for the name the Save dialog gave: `.leo` is added to a name
+/// that ends in neither `.leo` nor `.leojs`. The dialog asked about replacing the file of the name
+/// it was given, not of this one: when the name with `.leo` is a file that is there, `replace`
+/// asks, and without a yes nothing is saved.
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn outline_save_path(chosen: String, replace: impl FnOnce(&str) -> bool) -> Option<String> {
+    if chosen.ends_with(".leo") || chosen.ends_with(".leojs") {
+        return Some(chosen);
+    }
+    let path = format!("{chosen}.leo");
+    if std::path::Path::new(&path).exists() && !replace(&path) {
+        return None;
+    }
+    Some(path)
+}
+
+/// Asks whether the file `path` is to be replaced. Only "Replace" is a yes: Cancel, Escape, a
+/// dialog that could not be shown or went away unanswered are not.
+#[cfg(target_os = "macos")]
+fn confirm_replace(path: &str) -> bool {
+    let name = std::path::Path::new(path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string());
+    // The name and the path are arguments of the script, not part of its text.
+    let out = Command::new("/usr/bin/osascript")
+        .args([
+            "-e",
+            "on run argv",
+            "-e",
+            r#"button returned of (display alert ("\"" & item 1 of argv & "\" already exists. Do you want to replace it?") message ("Replacing it overwrites the file that is there now:" & return & item 2 of argv) as warning buttons {"Cancel", "Replace"} default button "Cancel" cancel button "Cancel")"#,
+            "-e",
+            "end run",
+            "--",
+            &name,
+            path,
+        ])
+        .output();
+    matches!(out, Ok(o) if o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "Replace")
+}
+
+/// Asks whether the file `path` is to be replaced (zenity: yes is exit code 0).
+#[cfg(target_os = "linux")]
+fn confirm_replace(path: &str) -> bool {
+    Command::new("zenity")
+        .args([
+            "--question",
+            "--no-markup",
+            "--title=Save the outline as",
+            &format!("--text={path} already exists. Replace it?"),
+        ])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
 /// Opens a native OS dialog to pick an existing `.leo` outline file.
 /// Returns `None` if cancelled or unsupported.
 pub async fn choose_open_leo_file() -> Option<String> {
@@ -95,14 +151,11 @@ pub async fn choose_save_leo_file(suggested_name: &str) -> Option<String> {
         if !out.status.success() {
             return None;
         }
-        let mut path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
         if path.is_empty() {
             return None;
         }
-        if !path.ends_with(".leo") && !path.ends_with(".leojs") {
-            path.push_str(".leo");
-        }
-        Some(path)
+        outline_save_path(path, confirm_replace)
     }
 
     #[cfg(target_os = "windows")]
@@ -146,12 +199,9 @@ pub async fn choose_save_leo_file(suggested_name: &str) -> Option<String> {
             .output()
         {
             if out.status.success() {
-                let mut path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
                 if !path.is_empty() {
-                    if !path.ends_with(".leo") && !path.ends_with(".leojs") {
-                        path.push_str(".leo");
-                    }
-                    return Some(path);
+                    return outline_save_path(path, confirm_replace);
                 }
             }
             return None;
@@ -162,5 +212,37 @@ pub async fn choose_save_leo_file(suggested_name: &str) -> Option<String> {
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::outline_save_path;
+
+    #[test]
+    fn a_name_that_gets_leo_added_does_not_replace_a_file_unasked() {
+        let dir = std::env::temp_dir().join(format!("leo_nsh_save_name_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let at = |name: &str| dir.join(name).to_str().unwrap().to_string();
+        std::fs::write(dir.join("notes.leo"), "the outline that is there").unwrap();
+        std::fs::write(dir.join("full.leo"), "x").unwrap();
+        std::fs::write(dir.join("full.leojs"), "{}").unwrap();
+
+        // "notes" becomes "notes.leo", which is there: asked, and only a yes saves.
+        let mut asked = Vec::new();
+        assert_eq!(outline_save_path(at("notes"), |p| { asked.push(p.to_string()); false }), None);
+        assert_eq!(outline_save_path(at("notes"), |p| { asked.push(p.to_string()); true }), Some(at("notes.leo")));
+        assert_eq!(asked, [at("notes.leo"), at("notes.leo")]);
+        // Any other name that gets `.leo` added is asked about the same way.
+        std::fs::write(dir.join("data.json.leo"), "x").unwrap();
+        assert_eq!(outline_save_path(at("data.json"), |_| false), None);
+
+        // Nothing is there under the new name: not asked.
+        assert_eq!(outline_save_path(at("new"), |_| panic!("asked")), Some(at("new.leo")));
+        // A name the dialog was given whole: the dialog asked about it already.
+        assert_eq!(outline_save_path(at("full.leo"), |_| panic!("asked")), Some(at("full.leo")));
+        assert_eq!(outline_save_path(at("full.leojs"), |_| panic!("asked")), Some(at("full.leojs")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
