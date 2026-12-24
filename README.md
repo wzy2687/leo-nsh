@@ -96,6 +96,8 @@ Not there: Leo's own `myLeoSettings.leo` is not read, and the colors of syntax h
 
 ## Usage
 
+Use the [NSH 0.10.1 CLI](https://github.com/longbridge/nsh/releases/tag/v0.10.1) to match the Rust dependencies in `ext/leonsh-native`.
+
 ```sh
 # Launch native desktop app (macOS AppKit / Windows Win32 / Linux GTK) with hot reload
 nsh dev
@@ -126,6 +128,6 @@ nsh check
 ## Third-party licenses
 
 - **Leo Editor** ([MIT](third-party-licenses/Leo-Editor-LICENSE.txt)) — The external-file code in [`sentinels.rs`](ext/leonsh-native/src/sentinels.rs) follows Leo’s implementation. The language tables in [`langs.rs`](ext/leonsh-native/src/langs.rs) were generated from Leo’s data.
-- **NSH 0.9.0** ([Apache-2.0](third-party-licenses/NSH-LICENSE-APACHE.txt)) — Leo NSH uses the NSH runtime and native UI components.
+- **NSH 0.10.1** ([Apache-2.0](third-party-licenses/NSH-LICENSE-APACHE.txt)) — Leo NSH uses the NSH runtime and native UI components.
 
 When distributing Leo NSH, include the [third-party license files](third-party-licenses/) with the application.
