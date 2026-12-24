@@ -127,7 +127,7 @@ nsh check
 
 ## Third-party licenses
 
-- **Leo Editor** ([MIT](third-party-licenses/Leo-Editor-LICENSE.txt)) — The external-file code in [`sentinels.rs`](ext/leonsh-native/src/sentinels.rs) follows Leo’s implementation. The language tables in [`langs.rs`](ext/leonsh-native/src/langs.rs) were generated from Leo’s data.
+- **Leo Editor** ([MIT](third-party-licenses/Leo-Editor-LICENSE.txt)) — The external-file code in [`sentinels.rs`](ext/leonsh-native/src/sentinels.rs) follows Leo’s implementation. The language tables in [`langs.rs`](ext/leonsh-native/src/langs.rs) were generated from Leo’s data. The lion of the app icon ([`assets/app-icon.png`](assets/app-icon.png)) is Leo’s macOS icon, `leo/Icons/leoapp_macos.png`, set on the rounded square of Apple’s icon grid with the letters “nsh” drawn below it.
 - **NSH 0.10.1** ([Apache-2.0](third-party-licenses/NSH-LICENSE-APACHE.txt)) — Leo NSH uses the NSH runtime and native UI components.
 
 When distributing Leo NSH, include the [third-party license files](third-party-licenses/) with the application.
