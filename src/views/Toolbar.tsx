@@ -10,6 +10,7 @@ import clone from "../../assets/icons/clone.svg";
 import filePlus from "../../assets/icons/file-plus.svg";
 import folderOpen from "../../assets/icons/folder-open.svg";
 import keyboard from "../../assets/icons/keyboard.svg";
+import panelRight from "../../assets/icons/panel-right.svg";
 import play from "../../assets/icons/play.svg";
 import plus from "../../assets/icons/plus.svg";
 import redo from "../../assets/icons/redo.svg";
@@ -120,6 +121,17 @@ export function Toolbar() {
       <Separator />
       <IconButton testID="btn-run-script" icon={play} label="Run node as script" shortcut={shortcutLabel("runScript")} disabled={noNode()} onPress={() => store.runScript()} />
       <View class="flex-1" />
+      <Button
+        testID="btn-preview"
+        accessibilityLabel={store.previewOpen() ? "Hide preview" : "Show preview"}
+        selected={store.previewOpen()}
+        onPress={() => store.togglePreview()}
+        class="group h-7 flex-row items-center gap-1.5 rounded-md px-2 transition-colors hover:bg-accent selected:bg-accent focus-visible:outline-2 focus-visible:outline-ring"
+      >
+        <Icon src={panelRight} tone={store.previewOpen() ? "primary" : "default"} />
+        <Text class="text-xs font-medium text-foreground group-selected:text-primary">Preview</Text>
+      </Button>
+      <Separator />
       <IconButton testID="btn-settings" icon={gear} label="Settings" shortcut={shortcutLabel("showSettings")} onPress={() => store.settingsOpen.set(true)} />
       <IconButton testID="btn-shortcuts" icon={keyboard} label="Keyboard shortcuts" shortcut={shortcutLabel("showShortcuts")} onPress={() => store.shortcutsOpen.set(true)} />
     </BaseToolbar>

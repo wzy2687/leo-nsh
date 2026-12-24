@@ -80,7 +80,8 @@ export class LeoStore {
   readonly engine: LeoEngine;
   readonly state: Signal<WorkspaceStateDto>;
   readonly leoCommands: Signal<LeoCommandDto[]>;
-  readonly lowerTab = signal<"log" | "nav" | "find" | "preview">("log");
+  readonly lowerTab = signal<"log" | "nav" | "find">("log");
+  readonly previewOpen = signal(false);
   readonly editingId = signal<string | null>(null);
   /** The text of the headline that is being typed: its editor sets this while it is there. */
   renameDraft: (() => string) | null = null;
@@ -93,7 +94,6 @@ export class LeoStore {
   readonly bodyCaret = signal<BodyCaret | null>({ line: 1, column: 1, carets: 1 });
   readonly reveal = signal<RevealMatch | null>(null);
   readonly commandHistory = signal<string[]>([]);
-  readonly composedPreview = signal("");
 
   // Nav tab state
   readonly navText = signal("");
@@ -293,9 +293,10 @@ export class LeoStore {
     // The Nav tab's results are of the outline they were found in: another one has none of them.
     const active = next.files.find((f) => f.active)?.id ?? null;
     if (this.navFile !== null && this.navFile !== active) this.clearNav();
-    if (this.lowerTab() === "preview") {
-      this.composedPreview.set(this.engine.composeScript(""));
-    }
+  }
+
+  togglePreview() {
+    this.previewOpen.update((open) => !open);
   }
 
   currentBodyText(): string {
@@ -309,9 +310,6 @@ export class LeoStore {
     const next = JSON.parse(this.engine.stateJson()) as WorkspaceStateDto;
     settings.setOutlineSettings(next.outlineSettings ?? {});
     this.state.set(next);
-    if (this.lowerTab() === "preview") {
-      this.composedPreview.set(this.engine.composeScript(""));
-    }
   }
 
   select(id: string) {

@@ -1,16 +1,18 @@
 import { View } from "nsh";
 import { ResizablePanel, ResizablePanelGroup } from "nsh/base";
+import { store } from "../store";
 import { BodyPane } from "./BodyPane";
 import { FileTabs } from "./FileTabs";
 import { LowerPane } from "./LowerPane";
 import { Minibuffer, StatusBar } from "./Minibuffer";
 import { Outline } from "./Outline";
+import { PreviewView } from "./PreviewView";
 import { ScriptButtons } from "./ScriptButtons";
 import { SettingsWindow } from "./SettingsWindow";
 import { ShortcutsWindow } from "./ShortcutsWindow";
 import { Toolbar } from "./Toolbar";
 
-/** Classic Leo layout: Outline over Log/Nav/Find on the left, full-height Body on the right, Minibuffer & StatusBar below. */
+/** Outline and tools on the left, editor and optional live preview on the right. */
 export function Workbench() {
   return (
     <View testID="workbench" class="flex-1 bg-background">
@@ -29,7 +31,16 @@ export function Workbench() {
           </ResizablePanelGroup>
         </ResizablePanel>
         <ResizablePanel minSize={320}>
-          <BodyPane />
+          <ResizablePanelGroup class="flex-1" handleClass="bg-border group-hover:bg-primary" handleAccessibilityLabel="Resize editor and preview">
+            <ResizablePanel minSize={240}>
+              <BodyPane />
+            </ResizablePanel>
+            <ResizablePanel minSize={240} visible={store.previewOpen()}>
+              <If when={store.previewOpen()}>
+                <PreviewView />
+              </If>
+            </ResizablePanel>
+          </ResizablePanelGroup>
         </ResizablePanel>
       </ResizablePanelGroup>
       <Minibuffer />

@@ -204,16 +204,60 @@ test("discovers @chapters and switches via chapter-select", async () => {
   expect(app.texts()).toContain("Welcome to Leo NSH");
 });
 
-test("preview tab renders Markdown headings and switches to Composed Code", async () => {
+test("preview opens beside the editor independently of the lower tabs and gives the space back", async () => {
   const app = await openDesktop();
-
-  await app.press("id:tab-preview");
+  const fullWidth = app.layout("id:body-editor")!.width;
+  const body = app.value("id:body-editor");
+  expect(app.count("id:preview-pane")).toBe(0);
+  await app.press("id:tab-nav");
+  await app.press("id:btn-preview");
+  const editor = app.layout("id:body-editor")!;
+  const preview = app.layout("id:preview-pane")!;
+  expect(preview.x >= editor.x + editor.width - 1).toBe(true);
+  expect(preview.width > 0 && editor.width < fullWidth).toBe(true);
+  await app.drag("label:Resize editor and preview", { x: -60 });
+  expect(app.layout("id:preview-pane")!.width > preview.width).toBe(true);
+  expect(app.count("id:nav-input")).toBe(1);
   expect(app.texts()).toContain("Rendered");
   expect(app.texts()).toContain("Composed Code");
   expect(app.texts()).toContain("Leo NSH — Native Rust + NSH Rewrite of Leo Editor");
 
+  await app.press("id:tab-find");
   await app.press("id:btn-preview-composed");
-  expect(app.texts()).toContain("# Leo NSH — Native Rust + NSH Rewrite of Leo Editor");
+  expect(app.value("id:preview-code")).toMatch("# Leo NSH — Native Rust + NSH Rewrite of Leo Editor");
+  await app.press("id:btn-close-preview");
+  expect(app.count("id:preview-pane")).toBe(0);
+  expect(app.layout("id:body-editor")!.width).toBe(fullWidth);
+  expect(app.value("id:body-editor")).toBe(body);
+  expect(app.count("id:outline-find-input")).toBe(1);
+});
+
+test("preview follows edits, toggling and changes of outline", async () => {
+  const app = await openDesktop();
+  await app.press("id:btn-new");
+  await app.press("id:btn-preview");
+  await app.type("id:body-editor", "# Live");
+  expect(app.texts()).toContain("Live");
+  await app.type("id:body-editor", " heading");
+  expect(app.texts()).toContain("Live heading");
+  await app.press("id:btn-preview");
+  expect(app.count("id:preview-pane")).toBe(0);
+  expect(app.value("id:body-editor")).toBe("# Live heading");
+  await app.press("id:btn-preview");
+  expect(app.texts()).toContain("Live heading");
+  await app.press("demo.leo");
+  expect(app.texts()).not.toContain("Live heading");
+  expect(app.texts()).toContain("Leo NSH — Native Rust + NSH Rewrite of Leo Editor");
+});
+
+test("preview controls remain reachable at the minimum window size", async () => {
+  const app = await openDesktop();
+  await app.setViewport(760, 500);
+  await app.press("id:btn-preview");
+  await app.press("id:btn-preview-composed");
+  await app.press("id:btn-preview-rendered");
+  await app.press("id:btn-close-preview");
+  expect(app.count("id:preview-pane")).toBe(0);
 });
 
 const SETTINGS_KEY = "leonsh:settings";

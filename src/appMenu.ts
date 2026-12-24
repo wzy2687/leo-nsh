@@ -201,19 +201,16 @@ function build(): MenuItem[] {
         command("Toggle Outline / Body Focus", "toggleActivePane"),
         command("Outline", "focusOutline"),
         command("Body", "focusBody"),
+        {
+          label: "Preview",
+          checked: store.previewOpen(),
+          disabled: away,
+          onSelect: () => store.togglePreview(),
+        },
         separator,
         { ...command("Log", "focusLog"), checked: tab === "log" },
         { ...command("Nav", "focusNav"), checked: tab === "nav" },
         { ...command("Find", "focusFind"), checked: tab === "find" },
-        {
-          label: "Composed Preview",
-          checked: tab === "preview",
-          disabled: away,
-          onSelect: () => {
-            store.lowerTab.set("preview");
-            store.composedPreview.set(store.engine.composeScript(""));
-          },
-        },
         separator,
         { role: "toggleFullScreen" },
       ],

@@ -16,7 +16,8 @@ Thank you to the **[NSH (Native Shell)](https://github.com/longbridge/nsh)** tea
   - `src/langs.rs`: Leo's tables of languages, comment delimiters and file extensions
   - `src/script.rs`: The script engine (below)
 - **Native UI (`App.tsx`, `src/types.ts`)**:
-  - Three-pane resizable IDE (`ResizablePanelGroup`): virtualized Outline `Tree`, native `Editor` with syntax highlighting/line numbers/folding, and Log / Find & Clone-Find / Composed Preview bottom pane
+  - Resizable workspace with an Outline tree above Log, Nav, and Find on the left and a native editor with syntax highlighting, line numbers, and folding on the right.
+  - Toggle **Preview** in the toolbar or **View → Preview** to open a live pane beside the editor. Drag the divider to resize it. Choose **Rendered** for Markdown or **Composed Code** to see expanded `@others` and section references.
   - Native Command Palette / Minibuffer (`Command` + `Dialog`, `Cmd/Ctrl+Shift+P`)
   - Native desktop application menu (`Menu.setApplicationMenu`) and keymap bindings
   - Scripts in JavaScript or TypeScript (`Cmd/Ctrl+B`), run by an engine inside the Rust core

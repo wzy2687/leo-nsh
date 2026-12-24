@@ -5,11 +5,10 @@ import { store } from "../store";
 import { FindView, focusFindInput } from "./FindView";
 import { LogView } from "./LogView";
 import { focusNavInput, NavView } from "./NavView";
-import { PreviewView } from "./PreviewView";
 
 function PaneTab(props: {
   testID: string;
-  value: "log" | "nav" | "find" | "preview";
+  value: "log" | "nav" | "find";
   label: string;
   shortcut?: ShortcutName;
 }) {
@@ -17,12 +16,7 @@ function PaneTab(props: {
     <Tab
       testID={props.testID}
       selected={store.lowerTab() === props.value}
-      onPress={() => {
-        store.lowerTab.set(props.value);
-        if (props.value === "preview") {
-          store.composedPreview.set(store.engine.composeScript(""));
-        }
-      }}
+      onPress={() => store.lowerTab.set(props.value)}
       accessibilityLabel={props.label}
       accessibilityDescription={props.shortcut ? shortcutLabel(props.shortcut) : null}
       class="group h-7 justify-center px-3 transition-colors hover:bg-accent/60 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
@@ -57,16 +51,13 @@ export function LowerPane() {
         <PaneTab testID="tab-log" value="log" label="Log" shortcut="focusLog" />
         <PaneTab testID="tab-nav" value="nav" label="Nav" shortcut="focusNav" />
         <PaneTab testID="tab-find" value="find" label="Find" shortcut="focusFind" />
-        <PaneTab testID="tab-preview" value="preview" label="Preview" />
       </Tabs>
       {store.lowerTab() === "log" ? (
         <LogView />
       ) : store.lowerTab() === "nav" ? (
         <NavView />
-      ) : store.lowerTab() === "find" ? (
-        <FindView />
       ) : (
-        <PreviewView />
+        <FindView />
       )}
     </View>
   );
