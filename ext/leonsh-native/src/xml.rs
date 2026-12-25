@@ -1,6 +1,6 @@
 //! Lossless `.leo` XML (file_format="2", Leo v5) parser and serializer.
 
-use crate::model::{Outline, VNode};
+use crate::model::{Outline, PosPath, VNode};
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
 use std::collections::{HashMap, HashSet};
@@ -22,12 +22,12 @@ pub fn parse_leo_xml(xml: &str) -> Result<Outline, String> {
 
     let mut nodes: HashMap<String, VNode> = HashMap::new();
     let mut root_children: Vec<String> = Vec::new();
-    let mut expanded_gnxs: HashSet<String> = HashSet::new();
+    let mut expanded_rows = Vec::new();
     let mut tnodes: HashMap<String, String> = HashMap::new();
     let mut t_attrs: HashMap<String, Vec<(String, String)>> = HashMap::new();
 
-    // Stack of open `<v>` elements: (gnx, is_first_definition)
-    let mut v_stack: Vec<(String, bool)> = Vec::new();
+    // The E flag belongs to this occurrence of <v>, including a clone reference.
+    let mut v_stack: Vec<(String, bool, usize)> = Vec::new();
     let mut in_vnodes = false;
     let mut in_tnodes = false;
     let mut in_vh = false;
@@ -45,9 +45,8 @@ pub fn parse_leo_xml(xml: &str) -> Result<Outline, String> {
                     b"vnodes" => in_vnodes = true,
                     b"tnodes" => in_tnodes = true,
                     b"v" if in_vnodes => {
-                        let (gnx, is_first) =
-                            handle_v_open(&e, &mut nodes, &mut root_children, &mut expanded_gnxs, &v_stack)?;
-                        v_stack.push((gnx, is_first));
+                        let entry = handle_v_open(&e, &mut nodes, &mut root_children, &mut expanded_rows, &v_stack)?;
+                        v_stack.push(entry);
                     }
                     b"vh" if in_vnodes => {
                         in_vh = true;
@@ -68,7 +67,7 @@ pub fn parse_leo_xml(xml: &str) -> Result<Outline, String> {
                             &e,
                             &mut nodes,
                             &mut root_children,
-                            &mut expanded_gnxs,
+                            &mut expanded_rows,
                             &v_stack,
                         )?;
                     }
@@ -103,7 +102,7 @@ pub fn parse_leo_xml(xml: &str) -> Result<Outline, String> {
                     b"tnodes" => in_tnodes = false,
                     b"vh" if in_vh => {
                         in_vh = false;
-                        if let Some((gnx, _)) = v_stack.last() {
+                        if let Some((gnx, _, _)) = v_stack.last() {
                             if let Some(node) = nodes.get_mut(gnx) {
                                 node.headline = std::mem::take(&mut current_vh);
                             }
@@ -142,7 +141,7 @@ pub fn parse_leo_xml(xml: &str) -> Result<Outline, String> {
     let mut outline = Outline::new_empty();
     outline.nodes = nodes.into_iter().collect();
     outline.root_children = root_children;
-    outline.expanded_gnxs = expanded_gnxs;
+    outline.expand_rows(expanded_rows);
     outline.selected = vec![0];
     outline.hoist_stack.clear();
     outline.changed = false;
@@ -155,9 +154,9 @@ fn handle_v_open(
     e: &BytesStart<'_>,
     nodes: &mut HashMap<String, VNode>,
     root_children: &mut Vec<String>,
-    expanded_gnxs: &mut HashSet<String>,
-    v_stack: &[(String, bool)],
-) -> Result<(String, bool), String> {
+    expanded_rows: &mut Vec<(PosPath, String)>,
+    v_stack: &[(String, bool, usize)],
+) -> Result<(String, bool, usize), String> {
     let mut gnx = String::new();
     let mut a_attr = String::new();
     let mut ua = Vec::new();
@@ -188,9 +187,6 @@ fn handle_v_open(
         nodes.insert(gnx.clone(), node);
     }
 
-    if a_attr.contains('E') {
-        expanded_gnxs.insert(gnx.clone());
-    }
     if a_attr.contains('M') {
         if let Some(n) = nodes.get_mut(&gnx) {
             n.marked = true;
@@ -200,17 +196,20 @@ fn handle_v_open(
     // Link into parent only if parent is the first definition of that parent VNode
     // (clones in .leo XML don't duplicate children, and even if a legacy file does,
     // we avoid duplicating children on an already-populated parent).
-    if let Some((parent_gnx, parent_is_first)) = v_stack.last() {
-        if *parent_is_first {
-            if let Some(parent) = nodes.get_mut(parent_gnx) {
-                parent.children.push(gnx.clone());
-            }
-        }
-    } else {
-        root_children.push(gnx.clone());
+    let siblings = match v_stack.last() {
+        Some((parent, true, _)) => &mut nodes.get_mut(parent).unwrap().children,
+        Some(_) => return Ok((gnx, false, 0)),
+        None => root_children,
+    };
+    let index = siblings.len();
+    siblings.push(gnx.clone());
+    if a_attr.contains('E') {
+        let mut path: PosPath = v_stack.iter().map(|entry| entry.2).collect();
+        path.push(index);
+        expanded_rows.push((path, gnx.clone()));
     }
 
-    Ok((gnx, is_first))
+    Ok((gnx, is_first, index))
 }
 
 /// Reads the attributes of a `<t>` element: its gnx, and any others (a node's uAs).
@@ -293,8 +292,8 @@ pub fn write_leo_xml_thin(outline: &Outline, thin_roots: &HashSet<String>) -> Re
     out.push_str("<vnodes>\n");
     let mut written: HashSet<String> = HashSet::new();
     let mut with_body: Vec<&str> = Vec::new();
-    for gnx in &outline.root_children {
-        write_vnode(&mut out, outline, gnx, thin_roots, &mut written, &mut with_body, 0);
+    for (i, gnx) in outline.root_children.iter().enumerate() {
+        write_vnode(&mut out, outline, gnx, thin_roots, &mut written, &mut with_body, &mut vec![i]);
     }
     out.push_str("</vnodes>\n");
 
@@ -383,17 +382,17 @@ fn write_vnode<'a>(
     thin_roots: &HashSet<String>,
     written: &mut HashSet<String>,
     with_body: &mut Vec<&'a str>,
-    depth: usize,
+    path: &mut PosPath,
 ) {
     let Some(node) = outline.nodes.get(gnx) else { return };
-    if depth > 500 {
+    if path.len() > 501 {
         return;
     }
     out.push_str("<v t=\"");
     escape_attr(gnx, out);
     out.push('"');
     let mut flags = String::new();
-    if outline.expanded_gnxs.contains(gnx) && !node.children.is_empty() {
+    if !node.children.is_empty() && outline.is_expanded(path) {
         flags.push('E');
     }
     if node.marked {
@@ -442,8 +441,10 @@ fn write_vnode<'a>(
         return;
     }
     out.push('\n');
-    for child in &node.children {
-        write_vnode(out, outline, child, thin_roots, written, with_body, depth + 1);
+    for (i, child) in node.children.iter().enumerate() {
+        path.push(i);
+        write_vnode(out, outline, child, thin_roots, written, with_body, path);
+        path.pop();
     }
     out.push_str("</v>\n");
 }
@@ -451,6 +452,19 @@ fn write_vnode<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn roundtrip_expansion_of_individual_clone_rows() {
+        let mut o = Outline::new_empty();
+        o.insert_child(&[0], "abc").unwrap();
+        o.clone_node(&[0]).unwrap();
+        for expanded in [vec!["1"], vec!["0"], vec!["0", "1"], vec![]] {
+            o.set_expanded_rows(&expanded.iter().map(|id| id.to_string()).collect());
+            let parsed = parse_leo_xml(&write_leo_xml(&o).unwrap()).unwrap();
+            assert_eq!(parsed.build_tree_view().1, expanded);
+            assert_eq!(parsed.gnx_at(&[0, 0]), parsed.gnx_at(&[1, 0]));
+        }
+    }
 
     #[test]
     fn roundtrip_starter_outline_with_clones() {

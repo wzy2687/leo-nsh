@@ -243,11 +243,12 @@ fn keeping_selection<T>(outline: &mut Outline, change: impl FnOnce(&mut Outline)
 fn insert_sibling(o: &mut Outline, pos: &[usize], step: usize, headline: &str) -> Result<PosPath, String> {
     let index = pos[pos.len() - 1] + step;
     if pos.len() > 1 {
-        let parent_open = o.gnx_at(&pos[..pos.len() - 1]).map(|g| o.expanded_gnxs.contains(g));
-        let new = o.insert_child_at(&pos[..pos.len() - 1], index, headline)?;
+        let parent = &pos[..pos.len() - 1];
+        let parent_open = o.is_expanded(parent);
+        let new = o.insert_child_at(parent, index, headline)?;
         // Inserting a child opens its parent; a script's insert should not.
-        if let (Some(false), Some(parent)) = (parent_open, o.gnx_at(&pos[..pos.len() - 1]).map(|g| g.to_string())) {
-            o.expanded_gnxs.remove(&parent);
+        if !parent_open {
+            o.set_expanded(parent, false);
         }
         return Ok(new);
     }
@@ -508,13 +509,9 @@ fn host_op(ws: &mut Workspace, op: &str, a: &str, b: &str, c: &str) -> Result<St
         }
         "dirty" => Ok(flag(o.nodes.get(a).ok_or("no such node")?.dirty)),
         "cloned" => Ok(flag(o.is_clone(a))),
-        "expanded" => Ok(flag(o.expanded_gnxs.contains(a))),
+        "expanded" => Ok(flag(o.is_expanded(&pos_arg(o, a, b)?))),
         "set_expanded" => {
-            if b.is_empty() {
-                o.expanded_gnxs.remove(a);
-            } else {
-                o.expanded_gnxs.insert(a.to_string());
-            }
+            o.set_expanded(&pos_arg(o, a, b)?, !c.is_empty());
             Ok(String::new())
         }
         "children" => {
@@ -656,9 +653,9 @@ const PRELUDE: &str = r#"
     clearMarked() { leo("set_marked", this.gnx, ""); }
     isDirty() { return on(leo("dirty", this.gnx)); }
     isCloned() { return on(leo("cloned", this.gnx)); }
-    isExpanded() { return on(leo("expanded", this.gnx)); }
-    expand() { leo("set_expanded", this.gnx, "1"); }
-    contract() { leo("set_expanded", this.gnx, ""); }
+    isExpanded() { return on(leo("expanded", this._path, this.gnx)); }
+    expand() { leo("set_expanded", this._path, this.gnx, "1"); }
+    contract() { leo("set_expanded", this._path, this.gnx, ""); }
     language() { return leo("language", this._path, this.gnx); }
 
     level() { return this._at().split("/").length - 1; }
@@ -877,6 +874,17 @@ mod tests {
         ws.run_command("undo").unwrap();
         let o = &ws.active_doc().unwrap().outline;
         assert_eq!(o.root_children.len(), 1);
+    }
+
+    #[test]
+    fn scripts_expand_the_requested_clone_only() {
+        let mut ws = ws_with(
+            "p.insertAsLastChild('abc'); const other = p.clone();\n\
+             other.expand(); p.contract(); g.es(p.isExpanded(), other.isExpanded());",
+        );
+        ws.run_script("").unwrap();
+        assert!(logs(&ws).contains(&"log:false true".to_string()));
+        assert_eq!(ws.active_doc().unwrap().outline.build_tree_view().1, ["1"]);
     }
 
     #[test]

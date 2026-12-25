@@ -286,6 +286,13 @@ pub struct SubtreeClip {
     pub nodes: HashMap<String, VNode>,
 }
 
+// A trail names a position even when unrelated siblings are inserted or sorted.
+type Trail = Vec<(String, usize)>;
+
+/// Like Leo's v.expandedPositions, this is view state, not part of a VNode's content.
+/// Only positions that differ from the GNX's default expansion need an entry.
+type ExpansionOverrides = HashMap<String, HashSet<Trail>>;
+
 /// Snapshot of outline state stored in the undo/redo stack.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutlineSnapshot {
@@ -293,6 +300,7 @@ pub struct OutlineSnapshot {
     pub root_children: Vec<String>,
     pub selected: PosPath,
     pub expanded_gnxs: HashSet<String>,
+    expansion_overrides: ExpansionOverrides,
     pub hoist_stack: Vec<PosPath>,
 }
 
@@ -313,6 +321,7 @@ pub struct Outline {
     pub root_children: Vec<String>,
     pub selected: PosPath,
     pub expanded_gnxs: HashSet<String>,
+    expansion_overrides: ExpansionOverrides,
     pub hoist_stack: Vec<PosPath>,
     pub gnx_gen: GnxGenerator,
     pub file_path: Option<String>,
@@ -344,6 +353,7 @@ impl Outline {
             root_children: vec![gnx],
             selected: vec![0],
             expanded_gnxs: HashSet::new(),
+            expansion_overrides: HashMap::new(),
             hoist_stack: Vec::new(),
             gnx_gen,
             file_path: None,
@@ -430,6 +440,7 @@ impl Outline {
             root_children: self.root_children.clone(),
             selected: self.selected.clone(),
             expanded_gnxs: self.expanded_gnxs.clone(),
+            expansion_overrides: self.expansion_overrides.clone(),
             hoist_stack: self.hoist_stack.clone(),
         }
     }
@@ -439,6 +450,7 @@ impl Outline {
         self.root_children = snap.root_children;
         self.selected = snap.selected;
         self.expanded_gnxs = snap.expanded_gnxs;
+        self.expansion_overrides = snap.expansion_overrides;
         self.hoist_stack = snap.hoist_stack;
         self.ensure_non_empty();
         self.changed = true;
@@ -614,6 +626,7 @@ impl Outline {
         }
         self.nodes.retain(|gnx, _| reachable.contains(gnx));
         self.expanded_gnxs.retain(|gnx| reachable.contains(gnx));
+        self.expansion_overrides.retain(|gnx, _| reachable.contains(gnx));
     }
 
     /// Gives the node `old` the gnx `new` everywhere in the outline. Refused when `new` is taken.
@@ -645,6 +658,14 @@ impl Outline {
         if self.expanded_gnxs.remove(old) {
             self.expanded_gnxs.insert(new.to_string());
         }
+        self.remap_expansions(|trail| {
+            for (g, _) in trail {
+                if g == old {
+                    *g = new.to_string();
+                }
+            }
+            true
+        });
         true
     }
 
@@ -720,7 +741,7 @@ impl Outline {
             .map(|n| !n.children.is_empty())
             .unwrap_or(false);
 
-        if (has_children && self.expanded_gnxs.contains(&gnx)) || self.is_hoist_root(pos) {
+        if (has_children && self.row_expanded(pos, &gnx)) || self.is_hoist_root(pos) {
             return self.insert_child_at(pos, 0, headline);
         }
 
@@ -767,7 +788,7 @@ impl Outline {
         let bounded = idx.min(node.children.len());
         node.children.insert(bounded, new_gnx);
         node.dirty = true;
-        self.expanded_gnxs.insert(parent_gnx);
+        self.set_expanded(parent_pos, true);
         let mut new_path = parent_pos.to_vec();
         new_path.push(bounded);
         self.selected = new_path.clone();
@@ -796,6 +817,7 @@ impl Outline {
         }
         let mut new_path = parent_path.to_vec();
         new_path.push(idx);
+        self.new_clone_expansion(&new_path);
         self.selected = new_path.clone();
         self.changed = true;
         Ok(new_path)
@@ -814,11 +836,13 @@ impl Outline {
         if parent_path.is_empty() && self.root_children.len() <= 1 {
             return Err("Cannot delete the only root node".to_string());
         }
+        let old = self.expansion_trail(pos);
         let list = self
             .children_list_mut(&parent_path)
             .ok_or("Invalid parent")?;
         list.remove(idx);
         let remaining = list.len();
+        self.relocate_expansions(old, None);
 
         let next_sel = if remaining == 0 {
             if parent_path.is_empty() {
@@ -869,6 +893,60 @@ impl Outline {
         Some(path)
     }
 
+    fn expansion_trail(&self, pos: &[usize]) -> Option<Trail> {
+        if self.expansion_overrides.is_empty() {
+            return None;
+        }
+        self.trail_of(pos)
+    }
+
+    fn remap_expansions(&mut self, mut keep: impl FnMut(&mut Trail) -> bool) {
+        for mut trail in std::mem::take(&mut self.expansion_overrides).into_values().flatten() {
+            if keep(&mut trail) {
+                let gnx = &trail.last().unwrap().0;
+                self.expansion_overrides.entry(gnx.clone()).or_default().insert(trail);
+            }
+        }
+    }
+
+    /// Move the subtree's view state with it. Only equal-GNX siblings change
+    /// their ordinal in a trail when a link is removed or inserted.
+    fn relocate_expansions(&mut self, old: Option<Trail>, new: Option<Trail>) {
+        if self.expansion_overrides.is_empty() {
+            return;
+        }
+        self.remap_expansions(|trail| {
+            if let Some(old) = &old && trail.starts_with(old) {
+                let Some(new) = &new else { return false };
+                trail.splice(..old.len(), new.iter().cloned());
+                return true;
+            }
+            for (link, inserting) in [(&old, false), (&new, true)] {
+                let Some(((gnx, nth), parent)) = link.as_ref().and_then(|t| t.split_last()) else {
+                    continue;
+                };
+                if !trail.starts_with(parent) {
+                    continue;
+                }
+                let Some((g, i)) = trail.get_mut(parent.len()) else { continue };
+                if g != gnx {
+                    continue;
+                }
+                if inserting && *i >= *nth {
+                    *i += 1;
+                } else if !inserting && *i > *nth {
+                    *i -= 1;
+                }
+            }
+            true
+        });
+    }
+
+    fn new_clone_expansion(&mut self, pos: &[usize]) {
+        self.relocate_expansions(None, self.expansion_trail(pos));
+        self.set_expanded(pos, false);
+    }
+
     /// Takes the node at `pos` out of its parent and puts it at `index` among the children of
     /// `new_parent` (an empty path: the top level). Returns where it now is.
     fn relocate(&mut self, pos: &[usize], new_parent: &[usize], index: usize) -> Result<PosPath, String> {
@@ -901,12 +979,14 @@ impl Outline {
         if owner(self, new_parent) == left && index > old_idx {
             index -= 1;
         }
+        let old = self.expansion_trail(pos);
         self.children_list_mut(&old_parent).ok_or("Invalid parent")?.remove(old_idx);
         let list = self.children_list_mut(&parent).ok_or("Invalid new parent")?;
         let index = index.min(list.len());
         list.insert(index, gnx);
         let mut next = parent;
         next.push(index);
+        self.relocate_expansions(old, self.expansion_trail(&next));
         self.selected = next.clone();
         self.changed = true;
         Ok(next)
@@ -914,7 +994,7 @@ impl Outline {
 
     fn is_open_parent(&self, pos: &[usize]) -> bool {
         match self.gnx_at(pos) {
-            Some(g) => self.expanded_gnxs.contains(g) && self.nodes.get(g).map(|n| !n.children.is_empty()).unwrap_or(false),
+            Some(g) => self.row_expanded(pos, g) && self.nodes.get(g).is_some_and(|n| !n.children.is_empty()),
             None => false,
         }
     }
@@ -982,36 +1062,13 @@ impl Outline {
                 return Err("Cannot move left: the node would leave the hoisted tree".to_string());
             }
         }
-        let gnx = self.gnx_at(pos).ok_or("Invalid position")?.to_string();
-        let parent_path = pos[..pos.len() - 1].to_vec();
-        let grandparent_path = pos[..pos.len() - 2].to_vec();
         let parent_idx = pos[pos.len() - 2];
-        let child_idx = pos[pos.len() - 1];
-
-        if self.would_create_cycle(&grandparent_path, &gnx) {
-            return Err("Cannot move left: would create cycle".to_string());
-        }
-
-        self.children_list_mut(&parent_path)
-            .ok_or("Invalid parent")?
-            .remove(child_idx);
-
-        let gp_list = self
-            .children_list_mut(&grandparent_path)
-            .ok_or("Invalid grandparent")?;
-        let insert_at = (parent_idx + 1).min(gp_list.len());
-        gp_list.insert(insert_at, gnx);
-
-        let mut next = grandparent_path;
-        next.push(insert_at);
-        self.selected = next.clone();
-        self.changed = true;
-        Ok(next)
+        self.relocate(pos, &pos[..pos.len() - 2], parent_idx + 1)
     }
 
-    /// Moves `pos` in one level to become the last child of its previous sibling.
+    /// Make the node the last child of its previous sibling.
     pub fn move_right(&mut self, pos: &[usize]) -> Result<PosPath, String> {
-        let gnx = self.gnx_at(pos).ok_or("Invalid position")?.to_string();
+        self.gnx_at(pos).ok_or("Invalid position")?;
         let idx = pos[pos.len() - 1];
         if self.is_hoist_root(pos) {
             return Err("Cannot move the hoisted node".to_string());
@@ -1019,34 +1076,11 @@ impl Outline {
         if idx == 0 {
             return Err("No previous sibling to move under".to_string());
         }
-        let parent_path = pos[..pos.len() - 1].to_vec();
-        let mut prev_sib_path = parent_path.clone();
-        prev_sib_path.push(idx - 1);
-        let prev_sib_gnx = self
-            .gnx_at(&prev_sib_path)
-            .ok_or("Invalid previous sibling")?
-            .to_string();
-
-        if self.would_create_cycle(&prev_sib_path, &gnx) {
-            return Err("Cannot move right: would create cycle".to_string());
-        }
-
-        self.children_list_mut(&parent_path)
-            .ok_or("Invalid parent")?
-            .remove(idx);
-
-        let prev_node = self
-            .nodes
-            .get_mut(&prev_sib_gnx)
-            .ok_or("Missing previous sibling node")?;
-        let new_child_idx = prev_node.children.len();
-        prev_node.children.push(gnx);
-        self.expanded_gnxs.insert(prev_sib_gnx);
-
-        let mut next = prev_sib_path;
-        next.push(new_child_idx);
-        self.selected = next.clone();
-        self.changed = true;
+        let mut prev_sib_path = pos.to_vec();
+        *prev_sib_path.last_mut().unwrap() -= 1;
+        let index = self.node_at(&prev_sib_path).ok_or("Invalid previous sibling")?.children.len();
+        let next = self.relocate(pos, &prev_sib_path, index)?;
+        self.set_expanded(&prev_sib_path, true);
         Ok(next)
     }
 
@@ -1103,7 +1137,7 @@ impl Outline {
         list.truncate(idx + 1);
         let node = self.nodes.get_mut(&gnx).ok_or("Missing node")?;
         node.children.extend(siblings_after);
-        self.expanded_gnxs.insert(gnx);
+        self.set_expanded(pos, true);
         self.changed = true;
         Ok(())
     }
@@ -1159,7 +1193,48 @@ impl Outline {
         }
     }
 
+    fn row_expanded(&self, pos: &[usize], gnx: &str) -> bool {
+        let default = self.expanded_gnxs.contains(gnx);
+        match self.expansion_overrides.get(gnx) {
+            Some(rows) if self.trail_of(pos).is_some_and(|t| rows.contains(&t)) => !default,
+            _ => default,
+        }
+    }
+
+    pub(crate) fn is_expanded(&self, pos: &[usize]) -> bool {
+        self.gnx_at(pos).is_some_and(|g| self.row_expanded(pos, g))
+    }
+
+    pub(crate) fn set_expanded(&mut self, pos: &[usize], open: bool) {
+        let Some(gnx) = self.gnx_at(pos) else { return };
+        if self.row_expanded(pos, gnx) != open {
+            let cloned = self.is_clone(gnx);
+            self.set_row_expanded(pos, gnx.to_owned(), cloned, open);
+        }
+    }
+
+    fn set_row_expanded(&mut self, pos: &[usize], gnx: String, cloned: bool, open: bool) {
+        if !cloned {
+            self.expansion_overrides.remove(&gnx);
+            if open {
+                self.expanded_gnxs.insert(gnx);
+            } else {
+                self.expanded_gnxs.remove(&gnx);
+            }
+        } else if let Some(trail) = self.trail_of(pos) {
+            if open != self.expanded_gnxs.contains(&gnx) {
+                self.expansion_overrides.entry(gnx).or_default().insert(trail);
+            } else if let Some(rows) = self.expansion_overrides.get_mut(&gnx) {
+                rows.remove(&trail);
+                if rows.is_empty() {
+                    self.expansion_overrides.remove(&gnx);
+                }
+            }
+        }
+    }
+
     pub fn expand_all(&mut self) {
+        self.expansion_overrides.clear();
         for (gnx, node) in &self.nodes {
             if !node.children.is_empty() {
                 self.expanded_gnxs.insert(gnx.clone());
@@ -1168,15 +1243,14 @@ impl Outline {
     }
 
     pub fn collapse_all(&mut self) {
+        self.expansion_overrides.clear();
         self.expanded_gnxs.clear();
     }
 
-    /// Expands all ancestors of `pos` so it is visible in the outline tree.
+    /// Expands only the ancestors along the requested route through the outline.
     pub fn reveal_position(&mut self, pos: &[usize]) {
         for depth in 1..pos.len() {
-            if let Some(gnx) = self.gnx_at(&pos[..depth]) {
-                self.expanded_gnxs.insert(gnx.to_string());
-            }
+            self.set_expanded(&pos[..depth], true);
         }
     }
 
@@ -1353,7 +1427,7 @@ impl Outline {
         }
         let node = self.nodes.get(gnx)?;
         let id = encode_pos(path);
-        let open = self.expanded_gnxs.contains(gnx) && !node.children.is_empty();
+        let open = !node.children.is_empty() && self.row_expanded(path, gnx);
         if open && shown {
             expanded_ids.push(id.clone());
         }
@@ -1387,19 +1461,25 @@ impl Outline {
     /// Takes the tree view's list of open rows: the rows that show are opened or closed to
     /// match it. Nodes inside closed nodes are not in the view, and keep their state.
     pub fn set_expanded_rows(&mut self, open_ids: &HashSet<String>) {
-        // A node that shows in several rows (clones) is open or closed in all of them. The tree
-        // changes one row at a time, so the row that differs from what the node was says what
-        // the user did; the rows that still say what it was say nothing.
-        let mut flipped: HashSet<String> = HashSet::new();
+        let mut changes = Vec::new();
+        let mut closed: Option<PosPath> = None;
         for (path, gnx) in self.visible_positions() {
-            if open_ids.contains(&encode_pos(&path)) != self.expanded_gnxs.contains(&gnx) {
-                flipped.insert(gnx);
+            // A tree can drop all descendant IDs when a branch closes.
+            if closed.as_ref().is_some_and(|p| path.starts_with(p)) {
+                continue;
+            }
+            let open = open_ids.contains(&encode_pos(&path));
+            if open != self.row_expanded(&path, &gnx) {
+                if !open {
+                    closed = Some(path.clone());
+                }
+                changes.push((path, open));
             }
         }
-        for gnx in flipped {
-            if !self.expanded_gnxs.remove(&gnx) {
-                self.expanded_gnxs.insert(gnx);
-            }
+        // Compare all rows against the same pre-click state. Ordinary children of
+        // a cloned parent can appear twice without being clones themselves.
+        for (path, open) in changes {
+            self.set_expanded(&path, open);
         }
     }
 
@@ -1452,7 +1532,7 @@ impl Outline {
         self.parse_settings().body_pane_wraps.unwrap_or(false)
     }
 
-    /// Returns all currently visible positions in pre-order (respecting `expanded_gnxs` & `hoist_stack`).
+    /// Returns the visible positions in pre-order, respecting each row's expansion and the hoist.
     pub fn visible_positions(&self) -> Vec<(PosPath, String)> {
         let mut out = Vec::new();
         if let Some(hoist_path) = self.hoist_stack.last() {
@@ -1482,7 +1562,7 @@ impl Outline {
             return;
         }
         out.push((path.clone(), gnx.to_string()));
-        if self.expanded_gnxs.contains(gnx) {
+        if self.row_expanded(path, gnx) {
             if let Some(node) = self.nodes.get(gnx) {
                 for (i, ch) in node.children.iter().enumerate() {
                     path.push(i);
@@ -1534,40 +1614,36 @@ impl Outline {
         Ok(())
     }
 
+    pub(crate) fn expand_rows(&mut self, rows: impl IntoIterator<Item = (PosPath, String)>) {
+        let clones: HashSet<String> = self.ref_counts_ref().into_iter()
+            .filter(|(_, count)| *count > 1)
+            .map(|(gnx, _)| gnx.to_owned())
+            .collect();
+        for (path, gnx) in rows {
+            let cloned = clones.contains(&gnx);
+            self.set_row_expanded(&path, gnx, cloned, true);
+        }
+    }
+
     pub fn expand_all_subheads(&mut self, pos: &[usize]) {
-        if let Some(root_gnx) = self.gnx_at(pos).map(|s| s.to_string()) {
-            let mut stack = vec![root_gnx];
-            let mut seen = HashSet::new();
-            while let Some(g) = stack.pop() {
-                if !seen.insert(g.clone()) {
-                    continue;
-                }
-                if let Some(n) = self.nodes.get(&g) {
-                    if !n.children.is_empty() {
-                        self.expanded_gnxs.insert(g);
-                        for ch in &n.children {
-                            stack.push(ch.clone());
-                        }
-                    }
-                }
-            }
+        if let Some(gnx) = self.gnx_at(pos) {
+            let mut rows = Vec::new();
+            self.collect_positions(gnx, &mut pos.to_vec(), &mut HashSet::new(), &mut rows);
+            rows.retain(|(_, g)| self.nodes.get(g).is_some_and(|n| !n.children.is_empty()));
+            self.expand_rows(rows);
         }
     }
 
     pub fn contract_all_other_nodes(&mut self, pos: &[usize]) {
-        self.expanded_gnxs.clear();
+        self.collapse_all();
         self.reveal_position(pos);
     }
 
     pub fn expand_to_level(&mut self, max_level: usize) {
-        self.expanded_gnxs.clear();
-        for (path, gnx) in self.all_positions() {
-            if path.len() <= max_level {
-                if self.nodes.get(&gnx).map(|n| !n.children.is_empty()).unwrap_or(false) {
-                    self.expanded_gnxs.insert(gnx);
-                }
-            }
-        }
+        self.collapse_all();
+        let mut rows = self.all_positions();
+        rows.retain(|(path, g)| path.len() <= max_level && self.nodes.get(g).is_some_and(|n| !n.children.is_empty()));
+        self.expand_rows(rows);
     }
 
     pub fn goto_next_visible(&mut self) -> bool {
@@ -1593,11 +1669,9 @@ impl Outline {
     }
 
     pub fn contract_or_go_left(&mut self) -> bool {
-        if let Some(gnx) = self.gnx_at(&self.selected).map(|s| s.to_string()) {
-            let has_ch = self.nodes.get(&gnx).map(|n| !n.children.is_empty()).unwrap_or(false);
-            if has_ch && self.expanded_gnxs.remove(&gnx) {
-                return true;
-            }
+        if self.is_open_parent(&self.selected) {
+            self.set_expanded(&self.selected.clone(), false);
+            return true;
         }
         // Not out of the hoist: the parent of the hoisted node does not show.
         if self.selected.len() > 1 && !self.is_hoist_root(&self.selected) {
@@ -1608,17 +1682,15 @@ impl Outline {
     }
 
     pub fn expand_and_go_right(&mut self) -> bool {
-        if let Some(gnx) = self.gnx_at(&self.selected).map(|s| s.to_string()) {
-            let has_ch = self.nodes.get(&gnx).map(|n| !n.children.is_empty()).unwrap_or(false);
-            if has_ch {
-                if self.expanded_gnxs.insert(gnx) {
-                    return true;
-                }
-                self.selected.push(0);
-                return true;
-            }
+        if !self.node_at(&self.selected).is_some_and(|n| !n.children.is_empty()) {
+            return false;
         }
-        false
+        if self.is_expanded(&self.selected) {
+            self.selected.push(0);
+        } else {
+            self.set_expanded(&self.selected.clone(), true);
+        }
+        true
     }
 
     pub fn goto_first_node(&mut self) {
@@ -1766,12 +1838,11 @@ impl Outline {
             pos[pos.len() - 1] + 1
         };
         if inside {
-            if let Some(gnx) = self.gnx_at(pos).map(str::to_string) {
-                self.expanded_gnxs.insert(gnx);
-            }
+            self.set_expanded(pos, true);
         }
 
-        let pasted_root_gnx = if as_clone && self.nodes.contains_key(&clip.root_gnx) {
+        let live_clone = as_clone && self.nodes.contains_key(&clip.root_gnx);
+        let pasted_root_gnx = if live_clone {
             if self.would_create_cycle(&parent_path, &clip.root_gnx) {
                 return Err("Cannot paste as clone: would create cycle".to_string());
             }
@@ -1811,6 +1882,9 @@ impl Outline {
         list.insert(idx, pasted_root_gnx);
         let mut new_path = parent_path;
         new_path.push(idx);
+        if live_clone {
+            self.new_clone_expansion(&new_path);
+        }
         self.selected = new_path.clone();
         self.changed = true;
         Ok(new_path)
@@ -2164,39 +2238,82 @@ mod tests {
     }
 
     #[test]
-    fn a_clone_that_shows_twice_opens_and_closes_from_either_row() {
+    fn clone_rows_expand_independently_and_share_content() {
         let mut o = Outline::new_empty();
-        o.set_headline(&[0], "A".into()).unwrap();
-        o.insert_child(&[0], "a1").unwrap();
+        let child = o.insert_child(&[0], "abc").unwrap();
         let second = o.clone_node(&[0]).unwrap();
-        let gnx = o.gnx_at(&[0]).unwrap().to_string();
-        o.expanded_gnxs.clear();
-        let rows = |o: &Outline| -> HashSet<String> { o.build_tree_view().1.into_iter().collect() };
+        assert_eq!(o.build_tree_view().1, ["0"]);
+        o.set_expanded_rows(&HashSet::from(["1".into()]));
+        assert_eq!(o.build_tree_view().1, ["1"]);
+        let visible: Vec<_> = o.visible_positions().into_iter().map(|(p, _)| encode_pos(&p)).collect();
+        assert_eq!(visible, ["0", "1", "1/0"]);
+        o.set_body(&child, "shared".into()).unwrap();
+        assert_eq!(o.node_at(&[1, 0]).unwrap().body, "shared");
 
-        // The tree sends the rows that were open and the one the user opened.
-        let mut open = rows(&o);
-        open.insert(encode_pos(&[0]));
-        o.set_expanded_rows(&open);
-        assert!(o.expanded_gnxs.contains(&gnx));
-        // Both rows now show open; closing the second closes the node.
-        let mut open = rows(&o);
-        assert!(open.contains(&encode_pos(&[0])) && open.contains(&encode_pos(&second)));
-        open.remove(&encode_pos(&second));
-        o.set_expanded_rows(&open);
-        assert!(!o.expanded_gnxs.contains(&gnx));
-        // Opening by the second row, closing by the first.
-        let mut open = rows(&o);
-        open.insert(encode_pos(&second));
-        o.set_expanded_rows(&open);
-        assert!(o.expanded_gnxs.contains(&gnx));
-        let mut open = rows(&o);
-        open.remove(&encode_pos(&[0]));
-        o.set_expanded_rows(&open);
-        assert!(!o.expanded_gnxs.contains(&gnx));
-        // Rows that say what the node already is change nothing.
-        let open = rows(&o);
-        o.set_expanded_rows(&open);
-        assert!(!o.expanded_gnxs.contains(&gnx));
+        o.selected = vec![0];
+        assert!(o.expand_and_go_right());
+        assert_eq!(o.build_tree_view().1, ["0", "1"]);
+        o.selected = second;
+        assert!(o.contract_or_go_left());
+        assert_eq!(o.build_tree_view().1, ["0"]);
+        assert!(o.goto_prev_visible());
+        assert_eq!(o.selected, child);
+        o.collapse_all();
+        o.reveal_position(&[1, 0]);
+        assert_eq!(o.build_tree_view().1, ["1"]);
+        o.expand_all();
+        assert_eq!(o.build_tree_view().1, ["0", "1"]);
+        o.contract_all_other_nodes(&child);
+        assert_eq!(o.build_tree_view().1, ["0"]);
+    }
+
+    #[test]
+    fn a_clone_under_another_parent_keeps_its_state_when_hidden() {
+        let mut o = Outline::new_empty();
+        let parent = o.insert_node(&[0], "parent").unwrap();
+        o.insert_child(&[0], "abc").unwrap();
+        let first = o.insert_child(&parent, "first").unwrap();
+        let clip = o.copy_subtree(&[0]).unwrap();
+        let pasted = o.paste_subtree(&first, &clip, true).unwrap();
+        assert_eq!(pasted, vec![1, 1]);
+        assert_eq!(o.build_tree_view().1, ["0", "1"]);
+        o.set_expanded_rows(&HashSet::from(["1".into(), "1/1".into()]));
+        assert_eq!(o.build_tree_view().1, ["1", "1/1"]);
+        o.selected = parent.clone();
+        o.set_expanded_rows(&HashSet::new());
+        assert!(o.build_tree_view().1.is_empty());
+        o.set_expanded(&parent, true);
+        assert_eq!(o.build_tree_view().1, ["1", "1/1"]);
+        o.delete_node(&first).unwrap();
+        assert_eq!(o.build_tree_view().1, ["1", "1/0"]);
+        assert_eq!(o.gnx_at(&[1, 0]), o.gnx_at(&[0]));
+    }
+
+    #[test]
+    fn expansion_follows_clones_through_edits_and_undo() {
+        let mut o = Outline::new_empty();
+        o.insert_child(&[0], "abc").unwrap();
+        o.clone_node(&[0]).unwrap();
+        let snapshot = o.snapshot();
+        o.delete_node(&[0]).unwrap();
+        assert!(o.build_tree_view().1.is_empty());
+        o.restore(snapshot);
+        assert_eq!(o.build_tree_view().1, ["0"]);
+        o.clone_node(&[0]).unwrap();
+        o.set_expanded(&[1], true);
+        assert_eq!(o.build_tree_view().1, ["0", "1"]);
+        o.delete_node(&[0]).unwrap();
+        assert_eq!(o.build_tree_view().1, ["0"]);
+        o.insert_node(&[1], "parent").unwrap();
+        o.move_down(&[1]).unwrap();
+        assert_eq!(o.build_tree_view().1, ["0"]);
+        o.move_right(&[2]).unwrap();
+        assert_eq!(o.build_tree_view().1, ["0", "1"]);
+        o.collapse_all();
+        o.expand_all_subheads(&[1]);
+        assert_eq!(o.build_tree_view().1, ["1", "1/0"]);
+        o.expand_to_level(1);
+        assert_eq!(o.build_tree_view().1, ["0", "1"]);
     }
 
     #[test]

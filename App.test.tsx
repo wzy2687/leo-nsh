@@ -53,6 +53,8 @@ test("clone icons mark both occurrences before the headline but not their shared
   const markers = "id:outline-clone";
   expect(app.count(markers)).toBe(0);
   await app.press("id:btn-clone");
+  expect(app.count("Child row")).toBe(1);
+  await app.press("label:New Outline >> nth=1", { position: { x: 4, y: 8 } });
   expect(app.count("Child row")).toBe(2);
   expect(app.count(markers)).toBe(2);
   expect(app.count("id:outline-body")).toBe(0);
@@ -69,6 +71,29 @@ test("clone icons mark both occurrences before the headline but not their shared
   expect(app.count(markers)).toBe(2);
   await app.press("id:btn-redo");
   expect(app.count(markers)).toBe(0);
+});
+
+test("clone disclosures open and close independently", async () => {
+  const app = await openDesktop();
+  await app.press("id:btn-new");
+  await app.type("id:minibuffer-input", "insert-child abc\n");
+  await app.type("id:minibuffer-input", "contract-or-go-left\n");
+  await app.press("id:btn-clone");
+  const toggle = (index: number) =>
+    app.press(`label:New Outline >> nth=${index}`, { position: { x: 4, y: 8 } });
+  const second = () => app.layout("label:New Outline >> nth=1")!;
+  expect(app.count("abc")).toBe(1);
+  expect(app.layout("text:abc")!.y < second().y).toBe(true);
+  await toggle(1);
+  expect(app.count("abc")).toBe(2);
+  await toggle(0);
+  expect(app.count("abc")).toBe(1);
+  expect(app.layout("text:abc")!.y > second().y).toBe(true);
+  await toggle(1);
+  expect(app.count("abc")).toBe(0);
+  await toggle(0);
+  expect(app.count("abc")).toBe(1);
+  expect(app.layout("text:abc")!.y < second().y).toBe(true);
 });
 
 test("clone and body indicators fit together on both marked nodes", async () => {
