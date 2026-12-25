@@ -25,6 +25,14 @@ Thank you to the **[NSH (Native Shell)](https://github.com/longbridge/nsh)** tea
   - Scripts in JavaScript or TypeScript (`Cmd/Ctrl+B`), run by an engine inside the Rust core
   - Settings (`src/settings.ts`), themes (`src/themes.ts`) and the settings window (`src/views/SettingsWindow.tsx`); shortcuts the user can change (`src/shortcuts.ts`)
 
+## Node tabs and side-by-side editing
+
+Select a node in the outline to open its body in a tab. Selecting it again, including through a clone, reuses that tab. Each open outline keeps its own tabs and split during the session.
+
+Choose **View → Split Editor Right** or use the split button at the end of the node tabs. The current tab moves to the right, leaving a neighboring tab visible on the left. With just one tab, both panes initially show the same node. Select another node to compare them. Drag the divider to resize the panes.
+
+Click either editor to make its node current for the outline, Preview, find and commands. Right-click a tab to move it between groups or close other tabs. **Merge Editor Groups** keeps both groups' tabs. Closing a node tab leaves its edits in the outline. Save the outline to write changes from both sides.
+
 ## Compatibility with Leo
 
 Outlines and external files go both ways between Leo NSH and Leo (Python):

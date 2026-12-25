@@ -53,9 +53,9 @@ test("clone icons mark both occurrences before the headline but not their shared
   const markers = "id:outline-clone";
   expect(app.count(markers)).toBe(0);
   await app.press("id:btn-clone");
-  expect(app.count("Child row")).toBe(1);
+  expect(app.count("id:outline-tree >> text:Child row")).toBe(1);
   await app.press("label:New Outline >> nth=1", { position: { x: 4, y: 8 } });
-  expect(app.count("Child row")).toBe(2);
+  expect(app.count("id:outline-tree >> text:Child row")).toBe(2);
   expect(app.count(markers)).toBe(2);
   expect(app.count("id:outline-body")).toBe(0);
   for (const i of [0, 1]) {
@@ -82,18 +82,18 @@ test("clone disclosures open and close independently", async () => {
   const toggle = (index: number) =>
     app.press(`label:New Outline >> nth=${index}`, { position: { x: 4, y: 8 } });
   const second = () => app.layout("label:New Outline >> nth=1")!;
-  expect(app.count("abc")).toBe(1);
-  expect(app.layout("text:abc")!.y < second().y).toBe(true);
+  expect(app.count("id:outline-tree >> text:abc")).toBe(1);
+  expect(app.layout("id:outline-tree >> text:abc")!.y < second().y).toBe(true);
   await toggle(1);
-  expect(app.count("abc")).toBe(2);
+  expect(app.count("id:outline-tree >> text:abc")).toBe(2);
   await toggle(0);
-  expect(app.count("abc")).toBe(1);
-  expect(app.layout("text:abc")!.y > second().y).toBe(true);
+  expect(app.count("id:outline-tree >> text:abc")).toBe(1);
+  expect(app.layout("id:outline-tree >> text:abc")!.y > second().y).toBe(true);
   await toggle(1);
-  expect(app.count("abc")).toBe(0);
+  expect(app.count("id:outline-tree >> text:abc")).toBe(0);
   await toggle(0);
-  expect(app.count("abc")).toBe(1);
-  expect(app.layout("text:abc")!.y < second().y).toBe(true);
+  expect(app.count("id:outline-tree >> text:abc")).toBe(1);
+  expect(app.layout("id:outline-tree >> text:abc")!.y < second().y).toBe(true);
 });
 
 test("clone and body indicators fit together on both marked nodes", async () => {
@@ -291,7 +291,7 @@ test("discovers @chapters and switches via chapter-select", async () => {
 
   await app.type("id:minibuffer-input", "chapter-select notes\n");
   expect(app.texts()).toContain("notes");
-  expect(app.texts()).not.toContain("Welcome to Leo NSH");
+  expect(app.count("id:outline-tree >> text:Welcome to Leo NSH")).toBe(0);
 
   await app.type("id:minibuffer-input", "chapter-select main\n");
   expect(app.texts()).toContain("Welcome to Leo NSH");
@@ -700,7 +700,7 @@ test("save: to_md expands sections and indents the whole referenced code block",
   await app.type("id:body-editor", "Chapter one");
   await app.type("id:minibuffer-input", "insert-node <<code>>\n");
   await app.paste("id:body-editor", { text: "```c\nvoid main(){\n\n   return;\n}\n```" });
-  await app.press("text:c1");
+  await app.press("id:outline-tree >> text:c1");
   await app.type("id:minibuffer-input", "contract-all\n");
   await app.type("id:minibuffer-input", "insert-node c2\n");
   app.onDialog((dialog) => dialog.message?.includes("abook.md") ? "Trust and Save" : null);
@@ -752,7 +752,7 @@ test("rename: a headline that is being typed is kept when something else is done
   // And a command is run from the toolbar.
   await app.press("id:btn-clone");
   expect(app.texts()).toContain("First Title");
-  expect(app.count("Second Title")).toBe(2);
+  expect(app.count("id:outline-tree >> text:Second Title")).toBe(2);
 });
 
 test("close: outlines that are not saved are asked about before the window or the app goes", async () => {
@@ -917,4 +917,100 @@ test("settings: every command's keys can be recorded, and a theme is read past c
   const theme = storedSettings(app).customThemes?.find((t) => t.id === "custom-commented");
   expect(theme?.light).toEqual({ background: "#112233", foreground: "#f0f0f0" });
   expect(theme?.dark).toEqual({ background: "#000000" });
+});
+
+test("body tabs: split, edit both sides, switch outlines and merge", async () => {
+  const app = await openDesktop();
+  await app.press("id:btn-new");
+  await app.type("id:body-editor", "left");
+  await app.type("id:minibuffer-input", "insert-node Second\n");
+  await app.type("id:body-editor", "right");
+  expect(app.count("id:body-tab-0")).toBe(2);
+  await app.press("label:Edit node New Outline");
+  expect(app.value("id:body-editor")).toBe("left");
+  await app.press("label:Edit node Second");
+  await app.press("id:toggle-editor-split");
+  expect(app.value("id:body-editor-right")).toBe("right");
+  expect(app.value("id:body-editor")).toBe("left");
+  const left = app.layout("id:body-editor")!;
+  expect(left.x + left.width <= app.layout("id:body-editor-right")!.x).toBe(true);
+  await app.type("id:body-editor", "1");
+  expect(app.texts()).toContain("/New Outline");
+  await app.type("id:body-editor-right", "2");
+  expect(app.texts()).toContain("/Second");
+  await app.press("demo.leo");
+  expect(app.count("id:body-editor-right")).toBe(0);
+  await app.press("untitled-1.leo");
+  expect(app.value("id:body-editor")).toBe("left1");
+  expect(app.value("id:body-editor-right")).toBe("right2");
+  await app.press("id:toggle-editor-split");
+  expect(app.count("id:body-editor-right")).toBe(0);
+  expect(app.value("id:body-editor")).toBe("right2");
+  await app.press("label:Close node tab Second");
+  expect(app.value("id:body-editor")).toBe("left1");
+  await app.press("label:Second");
+  expect(app.value("id:body-editor")).toBe("right2");
+});
+
+test("body tabs: a single tab splits into synchronized views, then follows separate nodes", async () => {
+  const app = await openDesktop();
+  await app.press("id:btn-new");
+  await app.press("id:toggle-editor-split");
+  await app.type("id:body-editor-right", "shared");
+  expect(app.value("id:body-editor")).toBe("shared");
+  await app.type("id:minibuffer-input", "insert-child Topic\n");
+  expect(app.count("id:body-tab-1")).toBe(1);
+  await app.type("id:body-editor-right", "child");
+  expect(app.value("id:body-editor")).toBe("shared");
+  await app.press("id:btn-undo");
+  expect(app.value("id:body-editor-right")).toBe("");
+  await app.press("id:btn-redo");
+  expect(app.value("id:body-editor-right")).toBe("child");
+  await app.press("id:btn-delete");
+  expect(app.count("id:body-editor-right")).toBe(0);
+  expect(app.value("id:body-editor")).toBe("shared");
+});
+
+test("body tabs: moved nodes keep their edits, independent directives and saved bodies", async () => {
+  const app = await openDesktop();
+  const command = (cmd: string) => app.type("id:minibuffer-input", cmd + "\n");
+  const path = "target/ui-test-editors-" + Date.now() + "/split.leo";
+  await app.press("id:btn-new");
+  await app.paste("id:body-editor", { text: "@tabwidth -2\nfirst" });
+  await command("insert-node Other");
+  await app.paste("id:body-editor", { text: "@tabwidth -8\nsecond" });
+  await app.press("id:toggle-editor-split");
+  await command("move-outline-up");
+  await app.press("label:Edit node New Outline");
+  expect(app.texts()).toContain("Spaces: 2");
+  await app.type("id:body-editor", " A");
+  await app.press("label:Edit node Other");
+  expect(app.texts()).toContain("Spaces: 8");
+  await app.type("id:body-editor-right", " B");
+  await command("save-as " + path);
+  await app.waitFor("text:saved: split.leo");
+  await command("revert");
+  await app.press("label:Edit node New Outline");
+  expect(app.value("id:body-editor")).toBe("@tabwidth -2\nfirst A");
+  await app.press("label:Edit node Other");
+  expect(app.value("id:body-editor-right")).toBe("@tabwidth -8\nsecond B");
+});
+
+test("body tabs: move between groups and close others without deleting nodes", async () => {
+  const app = await openMac();
+  await app.press("id:btn-new");
+  await app.type("id:minibuffer-input", "insert-node Middle\n");
+  await app.type("id:minibuffer-input", "insert-node End\n");
+  await app.rightClick("label:Edit node End");
+  await app.chooseMenuItem("Split Right");
+  await app.rightClick("label:Edit node Middle");
+  await app.chooseMenuItem("Move to Right Group");
+  expect(app.count("id:body-tab-1")).toBe(2);
+  await app.rightClick("label:Edit node End");
+  await app.chooseMenuItem("Close Other Tabs");
+  expect(app.count("id:body-tab-1")).toBe(1);
+  expect(app.count("id:outline-tree >> text:Middle")).toBe(1);
+  await app.press("id:close-body-tab-1");
+  expect(app.count("id:body-editor-right")).toBe(0);
+  expect(app.texts()).toContain("/New Outline");
 });

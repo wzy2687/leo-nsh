@@ -81,6 +81,53 @@ impl LeoEngine {
         serde_json::to_string(&self.ws.state_dto()).unwrap_or_else(|_| "{}".to_string())
     }
 
+    /// Resolve only open tabs, including nodes hidden under collapsed ancestors.
+    /// Paths can change after a move, so never trust a path without its GNX.
+    pub fn body_tabs_json(&self, positions: String) -> String {
+        let Some(doc) = self.ws.active_doc() else { return "[]".into() };
+        let outline = &doc.outline;
+        let positions: Vec<(String, String)> = serde_json::from_str(&positions).unwrap_or_default();
+        let tabs: Vec<_> = positions.into_iter().filter_map(|(id, gnx)| {
+            let path = decode_pos(&id)
+                .filter(|p| outline.gnx_at(p) == Some(&gnx))
+                .or_else(|| outline.find_position_of_gnx(&gnx))?;
+            let node = outline.node_at(&path)?;
+            Some(serde_json::json!({
+                "id": model::encode_pos(&path), "gnx": gnx, "label": node.headline, "dirty": node.dirty,
+            }))
+        }).collect();
+        serde_json::to_string(&tabs).unwrap_or_else(|_| "[]".into())
+    }
+
+    /// Read the second visible body without selecting it or affecting navigation history.
+    pub fn body_view_json(&self, id: String, gnx: String) -> String {
+        let Some(doc) = self.ws.active_doc() else { return "null".into() };
+        let outline = &doc.outline;
+        let Some(path) = decode_pos(&id).filter(|p| outline.gnx_at(p) == Some(&gnx)) else {
+            return "null".into();
+        };
+        serde_json::json!({
+            "text": outline.nodes[&gnx].body,
+            "language": outline.detect_language(&path),
+            "tabWidth": outline.detect_tabwidth(&path),
+            "wrap": outline.detect_wrap(&path).0,
+        }).to_string()
+    }
+
+    /// A tab outside the current hoist must also become visible in the outline.
+    pub fn select_body_tab(&mut self, id: String, gnx: String) -> bool {
+        if self.ws.reveal_node(&id, &gnx) == "gone" {
+            return false;
+        }
+        if let Some(doc) = self.ws.active_doc_mut() {
+            let o = &mut doc.outline;
+            while o.hoist_stack.last().is_some_and(|root| !o.selected.starts_with(root)) {
+                o.hoist_stack.pop();
+            }
+        }
+        true
+    }
+
     /// Returns the complete Minibuffer command catalog as JSON.
     pub fn commands_json(&self) -> String {
         serde_json::to_string(Workspace::command_catalog()).unwrap_or_else(|_| "[]".to_string())

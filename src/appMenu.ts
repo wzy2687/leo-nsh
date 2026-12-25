@@ -212,6 +212,11 @@ function build(): MenuItem[] {
         command("Body", "focusBody"),
         wordWrapMenuItem(),
         {
+          label: store.bodyTabs.split() ? "Merge Editor Groups" : "Split Editor Right",
+          disabled: noNode,
+          onSelect: () => store.bodyTabs.toggleSplit(),
+        },
+        {
           label: "Preview",
           checked: store.previewOpen(),
           disabled: away,

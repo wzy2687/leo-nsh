@@ -1,6 +1,7 @@
 import { colorScheme, computed, effect, openUrl, signal, type Signal, Storage, untracked } from "nsh";
 import { AlertDialog, type TreeItem } from "nsh/base";
 import { LeoEngine, NativeDialogs } from "leonsh-native";
+import { BodyTabs, type BodySession, type Side } from "./bodyTabs";
 import { settings } from "./settings";
 import type {
   ExternalChangesDto,
@@ -16,12 +17,6 @@ import type {
 export const MAKE_BUTTON = "script-button";
 export const NAV_SCOPES = ["Entire outline", "Subtree only", "Node only"] as const;
 export const FIND_SCOPES = ["Entire outline", "Subtree only", "Node only"] as const;
-
-export interface BodySession {
-  id: number;
-  gnx: string;
-  text: string;
-}
 
 export interface BodyCaret {
   line: number;
@@ -117,10 +112,7 @@ export class LeoStore {
     scope: 0,
   });
 
-  // Body session tracking so editor preserves undo/carets while typing in the same node
-  readonly session = signal<BodySession | null>(null);
-  private sessionSeq = 1;
-  private localBodyText = "";
+  readonly bodyTabs = new BodyTabs(this);
   private checkingExternal = false;
   lastBodyEdit = 0;
 
@@ -209,7 +201,7 @@ export class LeoStore {
     });
     this.logLines = computed(() => this.state().logs);
 
-    this.syncSession(initial, true);
+    this.bodyTabs.sync(initial);
     void this.restoreSession();
   }
 
@@ -284,28 +276,6 @@ export class LeoStore {
     void Storage.setItem("leonsh:session", payload).catch(() => {});
   }
 
-  private syncSession(next: WorkspaceStateDto, forceReset: boolean) {
-    if (!next.selectedId || !next.selectedGnx) {
-      this.session.set(null);
-      this.localBodyText = "";
-      return;
-    }
-    const prev = this.session();
-    if (
-      forceReset ||
-      !prev ||
-      prev.gnx !== next.selectedGnx ||
-      next.selectedBody !== this.localBodyText
-    ) {
-      this.localBodyText = next.selectedBody;
-      this.session.set({
-        id: this.sessionSeq++,
-        gnx: next.selectedGnx,
-        text: next.selectedBody,
-      });
-    }
-  }
-
   refresh(forceBodyReset = false) {
     const next = JSON.parse(this.engine.stateJson()) as WorkspaceStateDto;
     if (next.personalRevision !== this.personalRevision) {
@@ -317,7 +287,7 @@ export class LeoStore {
     }
     settings.setOutlineSettings(next.outlineSettings ?? {});
     this.state.set(next);
-    this.syncSession(next, forceBodyReset);
+    this.bodyTabs.sync(next, { reset: forceBodyReset });
     // The Nav tab's results are of the outline they were found in: another one has none of them.
     const active = next.files.find((f) => f.active)?.id ?? null;
     if (this.navFile !== null && this.navFile !== active) this.clearNav();
@@ -332,17 +302,19 @@ export class LeoStore {
     this.previewOpen.update((open) => !open);
   }
 
-  currentBodyText(): string {
-    return this.localBodyText;
-  }
-
-  editBody(value: string) {
-    this.localBodyText = value;
+  editBody(side: Side, session: BodySession, value: string) {
+    // Ignore late callbacks from an editor removed by a tab or file switch.
+    const tabs = this.bodyTabs;
+    if (tabs.panes[side].session() !== session) return;
+    if (tabs.active() !== side && !tabs.activate(side, session.tab.gnx, false)) return;
+    if (tabs.panes[side].session() !== session || this.state().selectedGnx !== session.tab.gnx) return;
+    session.text = value;
     this.lastBodyEdit = Date.now();
     this.engine.setBody(value);
     const next = JSON.parse(this.engine.stateJson()) as WorkspaceStateDto;
     settings.setOutlineSettings(next.outlineSettings ?? {});
     this.state.set(next);
+    tabs.sync(next, { typing: true });
   }
 
   select(id: string) {
@@ -843,7 +815,7 @@ export class LeoStore {
     }
     this.navActiveKey.set(entry.key);
     this.refresh();
-    const line = entry.kind === "body" && entry.line > 0 ? this.localBodyText.split("\n")[entry.line - 1] : undefined;
+    const line = entry.kind === "body" && entry.line > 0 ? this.state().selectedBody.split("\n")[entry.line - 1] : undefined;
     // The line of a match in the body is shown while the body still has that much of it.
     if (line !== undefined && line.length >= entry.column + entry.len) {
       this.reveal.set({

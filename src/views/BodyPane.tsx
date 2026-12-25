@@ -7,6 +7,8 @@ import {
   type EditorSearchResult,
   type EditorSelection,
   Input,
+  ResizablePanel,
+  ResizablePanelGroup,
   Tooltip,
 } from "nsh/base";
 import { Menu, type MenuItem } from "nsh/desktop";
@@ -17,7 +19,9 @@ import search from "../../assets/icons/search.svg";
 import { wordWrapMenuItem } from "../appMenu";
 import { editorFontFamily, settings } from "../settings";
 import { bindShortcut, shortcutKeys, shortcutLabel } from "../shortcuts";
-import { type BodySession, store } from "../store";
+import type { BodySession, Side } from "../bodyTabs";
+import { store } from "../store";
+import { BodyTabBar } from "./BodyTabBar";
 import { Icon } from "../ui/Icon";
 
 interface Shown {
@@ -30,7 +34,8 @@ interface Shown {
   focus?: boolean;
 }
 
-let liveEditor: EditorRef | undefined;
+const editors: (EditorRef | undefined)[] = [];
+const activeEditor = () => editors[store.bodyTabs.active()];
 
 const findOpen = signal(false);
 const findQuery = signal("");
@@ -43,8 +48,10 @@ const findNote = signal("");
 let findInput: InputRef | undefined;
 
 async function openFind() {
-  if (!liveEditor) return;
-  const selected = await liveEditor.selectedText();
+  const editor = activeEditor();
+  if (!editor) return;
+  const selected = await editor.selectedText();
+  if (editor !== activeEditor()) return;
   if (selected && !selected.includes("\n")) findQuery.set(selected);
   findNote.set("");
   findOpen.set(true);
@@ -53,26 +60,28 @@ async function openFind() {
 
 function closeFind() {
   findOpen.set(false);
-  liveEditor?.focus();
+  activeEditor()?.focus();
 }
 
 function findStep(direction: "findNext" | "findPrevious") {
   if (!findOpen()) void openFind();
-  else liveEditor?.run(direction);
+  else activeEditor()?.run(direction);
 }
 
 async function replaceOne() {
-  if (!liveEditor) return;
+  const editor = activeEditor();
+  if (!editor) return;
   if (findResult().current == null) {
-    liveEditor.run("findNext");
-    await liveEditor.selections();
+    editor.run("findNext");
+    await editor.selections();
   }
-  liveEditor.replace(findReplacement());
+  if (editor === activeEditor()) editor.replace(findReplacement());
 }
 
 async function replaceAll() {
-  if (!liveEditor) return;
-  const { count } = await liveEditor.replaceAll(findReplacement());
+  const editor = activeEditor();
+  if (!editor) return;
+  const { count } = await editor.replaceAll(findReplacement());
   findNote.set(count === 1 ? "Replaced 1" : `Replaced ${count}`);
 }
 
@@ -124,7 +133,7 @@ function FindBar() {
             findQuery.set(value);
             findNote.set("");
           }}
-          onSubmit={() => liveEditor?.run("findNext")}
+          onSubmit={() => activeEditor()?.run("findNext")}
           selectTextOnFocus
           accessibilityLabel="Find in body"
           placeholder="Find"
@@ -136,8 +145,8 @@ function FindBar() {
         <FindButton label="Match case" text="Aa" on={findCase()} onPress={() => findCase.set(!findCase())} />
         <FindButton label="Whole word" text="ab" on={findWord()} onPress={() => findWord.set(!findWord())} />
         <FindButton label="Regular expression" text=".*" on={findRegex()} onPress={() => findRegex.set(!findRegex())} />
-        <FindButton label={`Previous match (${shortcutLabel("findPrevious")})`} icon={chevronUp} disabled={none()} onPress={() => liveEditor?.run("findPrevious")} />
-        <FindButton label={`Next match (${shortcutLabel("findNext")})`} icon={chevronDown} disabled={none()} onPress={() => liveEditor?.run("findNext")} />
+        <FindButton label={`Previous match (${shortcutLabel("findPrevious")})`} icon={chevronUp} disabled={none()} onPress={() => activeEditor()?.run("findPrevious")} />
+        <FindButton label={`Next match (${shortcutLabel("findNext")})`} icon={chevronDown} disabled={none()} onPress={() => activeEditor()?.run("findNext")} />
         <FindButton label="Close find" icon={close} onPress={closeFind} />
       </View>
       <View class="flex-row items-center gap-1 pl-[17px]">
@@ -157,7 +166,7 @@ function FindBar() {
 }
 
 function showBodyMenu(at: { x: number; y: number }) {
-  const editor = liveEditor;
+  const editor = activeEditor();
   if (!editor) return;
   const item = (label: string, command: EditorCommand, shortcut?: string): MenuItem => ({
     label,
@@ -230,36 +239,42 @@ function rulers(): number[] {
     .filter((n) => Number.isFinite(n) && n > 0 && n <= 400);
 }
 
-function BodyEditor(props: { shown: Shown }) {
+function BodyEditor(props: { shown: Shown; side: Side }) {
   const { session, text, language, selections, focus } = props.shown;
+  const side = props.side;
+  const tabs = store.bodyTabs;
+  const pane = tabs.panes[side];
+  const current = () => pane.session() === session;
+  const active = () => current() && tabs.active() === side;
   let editor: EditorRef | undefined;
-  bindShortcut("focusBody", () => {
+  function activate() {
+    if (!current()) return;
+    if (!active()) tabs.activate(side, session.tab.gnx, false);
     store.activePane.set("body");
-    editor?.focus();
-  });
-  let handledBodyFocus = store.bodyFocusRequests();
+  }
+  function caret(sels?: EditorSelection[]) {
+    const head = sels?.[sels.length - 1]?.head;
+    store.bodyCaret.set({ line: (head?.line ?? 0) + 1, column: (head?.column ?? 0) + 1, carets: sels?.length || 1 });
+  }
   effect(() => {
-    const req = store.bodyFocusRequests();
-    if (req === handledBodyFocus) return;
-    handledBodyFocus = req;
-    requestAnimationFrame(() => editor?.focus());
+    if (active()) caret(session.tab.selections);
   });
-  store.bodyCaret.set({ line: 1, column: 1, carets: 1 });
+  let disposed = false;
   requestAnimationFrame(() => {
-    liveEditor = editor;
-    if (selections) editor?.setSelections(selections);
-    if (focus) editor?.focus();
+    if (disposed || !current()) return;
+    if (selections?.length) editor?.setSelections(selections);
+    if (focus && active()) editor?.focus();
   });
-  // The find bar and the commands do not go on talking to an editor that is gone.
   cleanup(() => {
-    if (liveEditor === editor) liveEditor = undefined;
+    disposed = true;
+    if (editors[side] === editor) editors[side] = undefined;
   });
 
   effect(() => {
     const match = store.reveal();
-    if (!match || match.gnx !== session.gnx) return;
+    if (!active() || !match || match.gnx !== session.tab.gnx) return;
     requestAnimationFrame(() => {
-      if (store.reveal() !== match) return;
+      if (!active() || store.reveal() !== match) return;
       store.reveal.set(null);
       editor?.setSelections([{ anchor: match.anchor, head: match.head }]);
       editor?.scrollToLine(match.anchor.line);
@@ -268,13 +283,13 @@ function BodyEditor(props: { shown: Shown }) {
 
   return (
     <Editor
-      ref={editor}
-      testID="body-editor"
+      ref={(ref: EditorRef) => { editors[side] = editor = ref; }}
+      testID={side === 0 ? "body-editor" : "body-editor-right"}
       defaultValue={text}
       language={language}
-      softWrap={store.bodyWrap()}
-      tabSize={Math.abs(store.bodyTabWidth())}
-      hardTabs={store.bodyTabWidth() > 0}
+      softWrap={pane.wrap()}
+      tabSize={Math.abs(pane.tabWidth())}
+      hardTabs={pane.tabWidth() > 0}
       fontFamily={editorFontFamily()}
       fontSize={settings.num("editor_font_size")}
       lineHeight={Math.round(settings.num("editor_font_size") * settings.num("editor_line_height"))}
@@ -289,26 +304,28 @@ function BodyEditor(props: { shown: Shown }) {
       autoIndent={settings.bool("editor_auto_indent")}
       scrollBeyondLastLine={settings.bool("editor_scroll_beyond_last_line")}
       search={
-        findOpen() && findQuery() !== ""
+        active() && findOpen() && findQuery() !== ""
           ? { query: findQuery(), caseSensitive: findCase(), wholeWord: findWord(), regex: findRegex() }
           : undefined
       }
-      onSearchChange={({ result }) => findResult.set(result)}
+      onSearchChange={({ result }) => { if (active()) findResult.set(result); }}
       onFindWithSelection={({ query }) => {
         findQuery.set(query);
         findNote.set("");
         findOpen.set(true);
       }}
       onSelectionChange={({ selections: sels }) => {
-        const primary = sels[sels.length - 1];
-        if (!primary) return;
-        const head = primary.head;
-        store.bodyCaret.set({ line: head.line + 1, column: head.column + 1, carets: sels.length });
+        if (!current() || disposed) return;
+        session.tab.selections = sels;
+        if (active()) caret(sels);
       }}
-      onFocus={() => store.activePane.set("body")}
-      onContextMenu={({ x, y }) => showBodyMenu({ x, y })}
-      onChange={({ value }) => store.editBody(value)}
-      accessibilityLabel="Body"
+      onFocus={activate}
+      onContextMenu={({ x, y }) => {
+        activate();
+        if (active()) showBodyMenu({ x, y });
+      }}
+      onChange={({ value }) => { if (!disposed) store.editBody(side, session, value); }}
+      accessibilityLabel={side === 0 ? "Body" : "Right body"}
       class="flex-1"
       classes={{ gutter: "border-r border-border bg-muted pl-2 pr-2", content: "pl-3" }}
     />
@@ -332,7 +349,9 @@ function editorLook(): string {
 const LANGUAGE_PAUSE_MS = 400;
 const TYPING_MS = 3000;
 
-export function BodyPane() {
+function EditorGroup(props: { side: Side }) {
+  const side = props.side;
+  const pane = store.bodyTabs.panes[side];
   const shown = signal<Shown | null>(null);
   let pending: ReturnType<typeof setTimeout> | null = null;
   const rest = () => {
@@ -340,32 +359,27 @@ export function BodyPane() {
     pending = null;
   };
   cleanup(rest);
-  bindShortcut("toggleWordWrap", () => store.toggleWordWrap());
-  bindShortcut("findInBody", () => void openFind());
-  bindShortcut("findNext", () => findStep("findNext"));
-  bindShortcut("findPrevious", () => findStep("findPrevious"));
-
   effect(() => {
-    const current = store.session();
-    const language = store.bodyLanguage();
+    const current = pane.session();
+    const language = pane.language();
     const look = editorLook();
     const now = untracked(shown);
     rest();
     if (!current) {
       shown.set(null);
     } else if (!now || now.session !== current) {
-      shown.set({ session: current, text: current.text, language, look });
+      shown.set({ session: current, text: current.text, language, look, selections: current.tab.selections });
     } else if (now.language !== language || now.look !== look) {
       pending = setTimeout(async () => {
-        const selections = (await liveEditor?.selections()) ?? undefined;
-        if (store.session() !== current || store.bodyLanguage() !== language || editorLook() !== look) return;
+        const selections = await editors[side]?.selections();
+        if (pane.session() !== current || pane.language() !== language || editorLook() !== look) return;
         shown.set({
           session: current,
-          text: store.currentBodyText(),
+          text: current.text,
           language,
           look,
           selections,
-          focus: Date.now() - store.lastBodyEdit < TYPING_MS,
+          focus: store.bodyTabs.active() === side && Date.now() - store.lastBodyEdit < TYPING_MS,
         });
       }, LANGUAGE_PAUSE_MS);
     }
@@ -373,16 +387,49 @@ export function BodyPane() {
 
   return (
     <View class="flex-1 bg-background">
-      <If when={findOpen() && shown() !== null}>
-        <FindBar />
+      <If when={pane.session() !== null}>
+        <BodyTabBar side={side} />
       </If>
       {shown() ? (
-        <BodyEditor shown={shown()!} />
+        <BodyEditor shown={shown()!} side={side} />
       ) : (
         <View class="flex-1 items-center justify-center">
           <Text class="text-sm text-muted-foreground">{store.files().length === 0 ? "No outline open" : "No node selected"}</Text>
         </View>
       )}
+    </View>
+  );
+}
+
+export function BodyPane() {
+  bindShortcut("toggleWordWrap", () => store.toggleWordWrap());
+  bindShortcut("findInBody", () => void openFind());
+  bindShortcut("findNext", () => findStep("findNext"));
+  bindShortcut("findPrevious", () => findStep("findPrevious"));
+  bindShortcut("focusBody", () => activeEditor()?.focus());
+  let handled = store.bodyFocusRequests();
+  effect(() => {
+    const req = store.bodyFocusRequests();
+    if (req === handled) return;
+    handled = req;
+    requestAnimationFrame(() => activeEditor()?.focus());
+  });
+
+  return (
+    <View class="flex-1 bg-background">
+      <If when={findOpen() && store.selectedId() !== null}>
+        <FindBar />
+      </If>
+      <ResizablePanelGroup class="flex-1" handleClass="bg-border group-hover:bg-primary" handleAccessibilityLabel="Resize node editors">
+        <ResizablePanel minSize={150}>
+          <EditorGroup side={0} />
+        </ResizablePanel>
+        <ResizablePanel minSize={150} visible={store.bodyTabs.split()}>
+          <If when={store.bodyTabs.split()}>
+            <EditorGroup side={1} />
+          </If>
+        </ResizablePanel>
+      </ResizablePanelGroup>
     </View>
   );
 }
