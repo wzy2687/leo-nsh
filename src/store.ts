@@ -2,6 +2,7 @@ import { colorScheme, computed, effect, openUrl, signal, type Signal, Storage, u
 import { AlertDialog, type TreeItem } from "nsh/base";
 import { LeoEngine, NativeDialogs } from "leonsh-native";
 import { BodyTabs, type BodySession } from "./bodyTabs";
+import { describeSaveHooks, type HookNote, type SnapshotHook } from "./saveHooks";
 import { settings } from "./settings";
 import type {
   ExternalChangesDto,
@@ -568,12 +569,13 @@ export class LeoStore {
   private async saveTo(docId: number, path: string): Promise<boolean> {
     const snapshot = this.engine.pendingSaveHooks(docId, path);
     if (snapshot) {
-      const [, hooks] = JSON.parse(snapshot) as [string, { action: { params?: { output: string | null } } }[]];
-      const exports = hooks.map((h) => h.action.params?.output).filter(Boolean);
+      const [, hooks] = JSON.parse(snapshot) as [string, SnapshotHook[]];
+      const notes = JSON.parse(this.engine.pendingSaveHookNotes(docId, path) || "[]") as HookNote[];
+      const exports = hooks.map((h) => (h.action.kind === "command" ? h.action.params?.output : null)).filter(Boolean);
       const warning = exports.length ? `\nScript output replaces existing files at\n${exports.join("\n")}` : "";
       const res = await AlertDialog.show({
         title: `Run local save hooks for "${displayName(path)}"?`,
-        description: `These scripts can run commands and change files. Only trust scripts you have reviewed. Trust lasts for this tab, unchanged scripts and this destination.\n${path}${warning}`,
+        description: `These scripts can run commands and change files. Only trust scripts you have reviewed. Trust lasts for this tab, unchanged scripts and this destination.\n${path}${warning}\n\n${describeSaveHooks(hooks, notes)}`,
         actions: [
           { id: "skip", label: "Skip Local Hooks", role: "default" },
           { id: "trust", label: "Trust and Save" },

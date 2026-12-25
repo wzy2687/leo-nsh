@@ -224,6 +224,12 @@ impl LeoEngine {
         self.ws.pending_save_hooks(id, &path)
     }
 
+    /// For the permission prompt: `[{place, settings, source}]` for the hooks of
+    /// `pending_save_hooks`, in its order; empty when there is nothing to ask.
+    pub fn pending_save_hook_notes(&self, id: u32, path: String) -> String {
+        self.ws.pending_save_hook_notes(id, &path)
+    }
+
     /// Apply the user's decision only if the scripts, tab and destination still match.
     pub fn decide_save_hooks(&mut self, id: u32, path: String, snapshot: String, trust: bool) -> bool {
         self.ws.decide_save_hooks(id, &path, snapshot, trust)

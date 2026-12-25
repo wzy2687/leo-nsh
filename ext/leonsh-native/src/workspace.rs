@@ -3412,6 +3412,39 @@ mod tests {
     }
 
     #[test]
+    fn save_hook_notes_name_the_declaring_node_and_the_owner_of_a_command_without_changing_the_snapshot() {
+        let dir = scratch("save_hook_notes");
+        let path = dir.join("book.leo").to_string_lossy().into_owned();
+        let mut ws = Workspace::new();
+        let id = ws.new_outline();
+        assert!(ws.pending_save_hook_notes(id, &path).is_empty());
+        let o = &mut ws.active_doc_mut().unwrap().outline;
+        o.set_headline(&[0], "abook".into()).unwrap();
+        o.set_body(&[0], "@on-save1 g.es(p.h)\n@on-save2 @command to_md(\"./abook.md\")\n@on-save2 @command mine(1)\n".into()).unwrap();
+        let settings = o.insert_node(&[0], "@settings").unwrap();
+        let mine = o.insert_child(&settings, "@command mine").unwrap();
+        o.set_body(&mine, "g.es('mine')".into()).unwrap();
+        let tidy = o.insert_child(&settings, "@on-save1 tidy").unwrap();
+        o.set_body(&tidy, "@language python\ng.es('tidy')".into()).unwrap();
+
+        let token = ws.pending_save_hooks(id, &path);
+        // What the prompt adds is not part of what is trusted.
+        assert!(!token.contains("\"place\":") && !token.contains("\"source\":"));
+        let notes: serde_json::Value = serde_json::from_str(&ws.pending_save_hook_notes(id, &path)).unwrap();
+        let hooks: serde_json::Value = serde_json::from_str(&token).unwrap();
+        assert_eq!(notes.as_array().unwrap().len(), hooks[1].as_array().unwrap().len());
+        assert_eq!(notes, serde_json::json!([
+            {"place": "@on-save1 tidy", "settings": true, "source": ""},
+            {"place": "abook", "settings": false, "source": ""},
+            {"place": "abook", "settings": false, "source": "builtin"},
+            {"place": "abook", "settings": false, "source": "document"},
+        ]));
+        // Once the answer is given there is nothing left to ask about.
+        assert!(ws.decide_save_hooks(id, &path, token, true));
+        assert!(ws.pending_save_hook_notes(id, &path).is_empty());
+    }
+
+    #[test]
     fn save_hooks_follow_the_target_tab_and_wrap_the_actual_write() {
         let dir = scratch("save_hook_order");
         let settings = dir.join("mySettings.leo");

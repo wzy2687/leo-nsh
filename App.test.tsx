@@ -669,6 +669,46 @@ test("save: local hooks require consent and edits invalidate it", async () => {
   expect(app.texts()).not.toContain("changed hook");
 });
 
+test("save: the consent prompt lists each script, where it is declared and whose it is", async () => {
+  const app = await openMac();
+  await app.type("id:minibuffer-input", "new-outline\n");
+  await app.keyboard.press("f2");
+  await app.type("id:inline-headline-input", "abook\n");
+  await app.paste("id:body-editor", {
+    text: '@language md\n@on-save1 g.es("inline " + p.h)\n@on-save2 @command to_md("./abook.md")\n@on-save2 @command mine(1)',
+  });
+  await app.type("id:minibuffer-input", "insert-node @settings\n");
+  await app.type("id:minibuffer-input", "insert-child @command mine\n");
+  await app.paste("id:body-editor", { text: "g.es('one')\n\ng.es('two')\ng.es('three')\ng.es('four')\ng.es('five')\ng.es('six')" });
+  await app.type("id:minibuffer-input", "insert-node @on-save1 tidy\n");
+  await app.paste("id:body-editor", { text: "@language python\ng.es('tidy')" });
+  app.onDialog((dialog) => (dialog.title?.includes("local save hooks") ? "Cancel" : null));
+  const file = "target/ui-test-hook-prompt-" + Date.now() + "/abook.leo";
+  await app.type("id:minibuffer-input", "save-as " + file + "\n");
+  await app.waitUntil(() => app.dialogs().length === 1);
+  const message = app.dialogs()[0].message ?? "";
+  const lines = message.slice(message.indexOf("4 scripts of this outline will run:")).split("\n");
+  expect(lines.slice(0, 5)).toEqual([
+    "4 scripts of this outline will run:",
+    "1. Before saving, in @settings › @on-save1 tidy (Python)",
+    "│ g.es('tidy')",
+    "2. Before saving, in node “abook” (JavaScript)",
+    '│ g.es("inline " + p.h)',
+  ]);
+  expect(lines[5]).toBe('3. After saving, in node “abook”: to_md("./abook.md"), built into LeoNSH');
+  expect(lines[6].startsWith("→ writes ") && lines[6].endsWith("abook.md")).toBe(true);
+  // The bundled script is LeoNSH's: only the outline's own code is listed, cut after four lines.
+  expect(lines.slice(7)).toEqual([
+    "4. After saving, in node “abook”: mine(1), this outline’s own @command (JavaScript)",
+    "│ g.es('one')",
+    "│ g.es('two')",
+    "│ g.es('three')",
+    "│ g.es('four')",
+    "│ … 2 more lines",
+  ]);
+  expect(app.texts()).not.toContain("saved: abook.leo");
+});
+
 test("save: a Markdown body hook sees its own children while a child is selected", async () => {
   const app = await openMac();
   await app.type("id:minibuffer-input", "new-outline\n");

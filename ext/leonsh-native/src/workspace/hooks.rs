@@ -18,6 +18,22 @@ pub(super) struct SaveHook {
     action: Action,
     // A body directive runs at its declaring node, even when another node is selected.
     owner: Option<String>,
+    // For the permission prompt only, and so not part of the trusted snapshot: the headline of
+    // the node that declares the hook, and where a named command's script comes from.
+    #[serde(skip)]
+    place: String,
+    #[serde(skip)]
+    source: &'static str,
+}
+
+/// What the permission prompt says about a hook beyond its snapshot entry.
+#[derive(Serialize)]
+struct HookNote<'a> {
+    place: &'a str,
+    /// Declared by a node under `@settings`; otherwise by a line of a node's body.
+    settings: bool,
+    /// Of a named command: "document", "legacy" (the outline's own), "personal" or "builtin".
+    source: &'a str,
 }
 
 pub(super) fn collect(outline: &Outline) -> Vec<SaveHook> {
@@ -46,6 +62,8 @@ pub(super) fn collect(outline: &Outline) -> Vec<SaveHook> {
                     code: code.to_owned(),
                 },
                 owner: None,
+                place: node.headline.clone(),
+                source: "",
             });
         }
     });
@@ -102,7 +120,9 @@ fn collect_local(
             .map(str::trim_start);
         let text = explicit.unwrap_or(action);
         let name = commands::call_name(text).to_lowercase();
-        let script = commands.get(&name).map(|command| command.script(outline));
+        let command = commands.get(&name);
+        let source = command.map_or("", |command| command.source());
+        let script = command.map(|command| command.script(outline));
         let action = if let Some(script) = script {
             let pos = outline.find_position_of_gnx(owner).unwrap_or_default();
             match commands::prepare(text, script, outline, &pos, Some(destination)) {
@@ -125,6 +145,8 @@ fn collect_local(
             tag,
             action,
             owner: Some(owner.clone()),
+            place: outline.nodes.get(owner).map(|node| node.headline.clone()).unwrap_or_default(),
+            source,
         });
     }
     hooks
@@ -158,6 +180,27 @@ impl Workspace {
         } else {
             token
         }
+    }
+
+    /// For the permission prompt: where each hook of `pending_save_hooks` is declared and whose
+    /// script a named command runs, in the snapshot's order. Empty when there is nothing to ask.
+    pub fn pending_save_hook_notes(&self, id: u32, target: &str) -> String {
+        if self.pending_save_hooks(id, target).is_empty() {
+            return String::new();
+        }
+        let Some(doc) = self.docs.iter().find(|doc| doc.id == id) else {
+            return String::new();
+        };
+        let hooks = collect_local(&doc.outline, target, &self.personal.commands);
+        let notes: Vec<_> = hooks
+            .iter()
+            .map(|hook| HookNote {
+                place: &hook.place,
+                settings: hook.owner.is_none(),
+                source: hook.source,
+            })
+            .collect();
+        serde_json::to_string(&notes).expect("only strings in a hook note")
     }
 
     pub fn decide_save_hooks(&mut self, id: u32, target: &str, token: String, trust: bool) -> bool {

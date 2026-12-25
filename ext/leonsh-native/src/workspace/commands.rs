@@ -36,12 +36,21 @@ impl Command<'_> {
         }
     }
 
+    /// Whose script it is: the outline's own ("document", "legacy"), the user's or LeoNSH's.
+    pub(super) fn source(&self) -> &'static str {
+        match self {
+            Self::Document(_) => "document",
+            Self::Personal(_) => "personal",
+            Self::Builtin(_) => "builtin",
+            Self::Legacy(_) => "legacy",
+        }
+    }
+
     fn describe(self, name: String) -> CustomCommandDto {
-        let (source, gnx) = match self {
-            Self::Document(gnx) => ("document", gnx),
-            Self::Personal(_) => ("personal", ""),
-            Self::Builtin(_) => ("builtin", ""),
-            Self::Legacy(gnx) => ("legacy", gnx),
+        let source = self.source();
+        let gnx = match self {
+            Self::Document(gnx) | Self::Legacy(gnx) => gnx,
+            Self::Personal(_) | Self::Builtin(_) => "",
         };
         CustomCommandDto {
             name,
