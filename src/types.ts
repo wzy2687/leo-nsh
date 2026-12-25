@@ -39,6 +39,7 @@ export interface ScriptButtonDto {
 
 export interface CustomCommandDto {
   name: string;
+  source: "document" | "personal" | "builtin" | "legacy";
   gnx: string;
 }
 

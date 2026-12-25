@@ -396,7 +396,7 @@ impl Workspace {
             clipboard: None,
             logs: Vec::new(),
             next_log_id: 1,
-            personal: PersonalSettings { commands: commands::defaults(), ..Default::default() },
+            personal: PersonalSettings::default(),
             script_params: commands::Parameters::default(),
             save_hook: None,
             user_settings: BTreeMap::new(),
@@ -3729,8 +3729,73 @@ mod tests {
         let o = &mut ws.active_doc_mut().unwrap().outline;
         let local = o.insert_child(&[0], "@command greet").unwrap();
         o.set_body(&local, "g.es('local', script_args[0])".into()).unwrap();
+        // The old location still supplies unique commands, but cannot shadow personal ones.
+        ws.run_command(r#"greet("outside")"#).unwrap();
+        assert_eq!(ws.logs.last().unwrap().text, "new");
+        let o = &mut ws.active_doc_mut().unwrap().outline;
+        let root = o.insert_child(&[0], "@settings").unwrap();
+        let group = o.insert_child(&root, "Commands").unwrap();
+        // The same GNX occurs outside @settings first.
+        let gnx = o.gnx_at(&local).unwrap().to_owned();
+        let parent = o.gnx_at(&group).unwrap().to_owned();
+        o.nodes.get_mut(&parent).unwrap().children.push(gnx);
         ws.run_command(r#"greet("first")"#).unwrap();
         assert!(ws.logs.iter().any(|l| l.text == "local first"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn command_priority_is_shared_by_completion_manual_calls_and_save_hooks() {
+        let dir = scratch("command_priority");
+        let path = dir.join("book.leo").to_string_lossy().into_owned();
+        let mut ws = Workspace::new();
+        let id = ws.new_outline();
+        let mut settings = Outline::new_empty();
+        settings.set_headline(&[0], "@settings".into()).unwrap();
+        let personal = settings.insert_child(&[0], "@command to_md").unwrap();
+        settings.set_body(&personal, "g.es('personal', args[0])".into()).unwrap();
+        ws.personal.commands = commands::personal(&settings);
+
+        let o = &mut ws.active_doc_mut().unwrap().outline;
+        o.set_headline(&[0], "book".into()).unwrap();
+        o.set_body(&[0], r#"@on-save1 @command to_md("hook.md")"#.into()).unwrap();
+        let old = o.insert_node(&[0], "@command to_md").unwrap();
+        o.set_body(&old, "throw Error('outside')".into()).unwrap();
+        let root = o.insert_node(&old, "@settings").unwrap();
+        let ignored = o.insert_child(&root, "@ignore").unwrap();
+        let disabled = o.insert_child(&ignored, "@command to_md").unwrap();
+        o.set_body(&disabled, "throw Error('ignored')".into()).unwrap();
+        let folder = o.insert_child(&root, "@commands").unwrap();
+        let local = o.insert_child(&folder, "@command To_MD").unwrap();
+        o.set_body(&local, "g.es('document', args[0])".into()).unwrap();
+        o.selected = vec![0];
+
+        for source in ["document", "personal", "builtin"] {
+            let commands = ws.state_dto().custom_commands;
+            assert_eq!(commands.len(), 1);
+            assert_eq!(commands[0].name, "to_md");
+            assert_eq!(commands[0].source, source);
+            let token = ws.pending_save_hooks(id, &path);
+            assert!(!token.is_empty(), "changing the chosen script requires fresh approval");
+            assert!(ws.decide_save_hooks(id, &path, token, true));
+            ws.save_active(Some(&path)).unwrap();
+            ws.run_command(r#"to_md("manual.md")"#).unwrap();
+            for file in ["hook.md", "manual.md"] {
+                if source == "builtin" {
+                    assert!(std::fs::read_to_string(dir.join(file)).unwrap().contains("title: \"book\""));
+                } else {
+                    assert!(ws.logs.iter().any(|l| l.text == format!("{source} {file}")));
+                    assert!(!dir.join(file).exists());
+                }
+            }
+            match source {
+                "document" => {
+                    ws.active_doc_mut().unwrap().outline.set_headline(&folder, "@ignore".into()).unwrap();
+                }
+                "personal" => ws.personal.commands.clear(),
+                _ => {}
+            }
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

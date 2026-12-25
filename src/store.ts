@@ -189,7 +189,12 @@ export class LeoStore {
     this.allCommands = computed(() => {
       const custom = this.state().customCommands.map((cc) => ({
         name: cc.name,
-        does: "@command user script",
+        does: {
+          document: "@command · This outline / @settings",
+          personal: "@command · myLeoSettings",
+          builtin: "@command · Built-in",
+          legacy: "@command · This outline",
+        }[cc.source],
       }));
       const uiBuiltins = [
         { name: "show-settings", does: "Open the settings: appearance, theme, editor, outline, shortcuts" },

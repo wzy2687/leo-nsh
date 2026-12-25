@@ -276,10 +276,11 @@ pub struct ButtonChoiceDto {
     pub children: Vec<ButtonChoiceDto>,
 }
 
-/// A `@command <name>` custom user command discovered in the outline.
+/// The effective script command shown in the minibuffer, including its source.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustomCommandDto {
     pub name: String,
+    pub source: String,
     pub gnx: String,
 }
 
@@ -1944,21 +1945,6 @@ impl Outline {
                 }
             }
         }
-        out
-    }
-
-    /// Scans the outline for `@command <name>` custom user command nodes.
-    pub fn scan_custom_commands(&self) -> Vec<CustomCommandDto> {
-        let mut out = Vec::new();
-        self.walk_unique(|_, gnx, node| {
-            if let Some(name) = node.command_name() {
-                out.push(CustomCommandDto {
-                    name: name.to_lowercase(),
-                    gnx: gnx.to_string(),
-                });
-            }
-            true
-        });
         out
     }
 

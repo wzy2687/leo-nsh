@@ -60,10 +60,9 @@ fn collect_local(
     personal: &commands::Registry,
 ) -> Vec<SaveHook> {
     use crate::sentinels::{body_lines, save_directive};
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashSet;
 
     let mut hooks = collect(outline);
-    let mut commands = HashMap::new();
     let mut actions = Vec::new();
     let mut seen = HashSet::new();
     let mut stack: Vec<_> = outline.root_children.iter().rev().collect();
@@ -78,9 +77,6 @@ fn collect_local(
             continue;
         }
         stack.extend(node.children.iter().rev());
-        if let Some(name) = node.command_name() {
-            commands.entry(name.to_lowercase()).or_insert(gnx);
-        }
         if !node.body.contains("@on-save") {
             continue;
         }
@@ -93,6 +89,10 @@ fn collect_local(
         }
     }
 
+    if actions.is_empty() {
+        return hooks;
+    }
+    let commands = commands::catalog(outline, personal);
     for (owner, tag, action) in actions {
         // Freeze the expanded command too. Editing a command or its @others
         // must invalidate consent, even when the referencing line didn't change.
@@ -102,10 +102,7 @@ fn collect_local(
             .map(str::trim_start);
         let text = explicit.unwrap_or(action);
         let name = commands::call_name(text).to_lowercase();
-        let script = commands
-            .get(&name)
-            .map(|target| commands::from_node(outline, target))
-            .or_else(|| personal.get(&name).cloned());
+        let script = commands.get(&name).map(|command| command.script(outline));
         let action = if let Some(script) = script {
             let pos = outline.find_position_of_gnx(owner).unwrap_or_default();
             match commands::prepare(text, script, outline, &pos, Some(destination)) {
@@ -140,7 +137,11 @@ fn snapshot(target: &str, hooks: &[SaveHook]) -> String {
 impl Workspace {
     fn editing_personal_settings(&self, doc: &OpenDoc, target: &str) -> bool {
         self.personal.matches(target)
-            || doc.outline.file_path.as_deref().is_some_and(|p| self.personal.matches(p))
+            || doc
+                .outline
+                .file_path
+                .as_deref()
+                .is_some_and(|p| self.personal.matches(p))
     }
 
     pub fn pending_save_hooks(&self, id: u32, target: &str) -> String {

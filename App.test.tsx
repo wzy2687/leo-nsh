@@ -204,6 +204,24 @@ test("discovers and executes @command node from Minibuffer", async () => {
   expect(app.texts()).toContain("hello-from-command");
 });
 
+test("minibuffer shows the effective source of a bundled script and its local override", async () => {
+  const app = await openDesktop();
+  await app.type("id:minibuffer-input", "new-outline\n");
+  await app.type("id:minibuffer-input", "to_");
+  await app.waitFor("text:@command · Built-in");
+  await app.keyboard.press("escape");
+  await app.keyboard.press("f2");
+  await app.type("id:inline-headline-input", "@settings\n");
+  await app.type("id:minibuffer-input", "insert-child @command to_md\n");
+  await app.type("id:body-editor", "g.es('custom export')");
+  await app.type("id:minibuffer-input", "to_");
+  await app.waitFor("text:@command · This outline / @settings");
+  expect(app.texts()).not.toContain("@command · Built-in");
+  await app.keyboard.press("tab");
+  await app.keyboard.press("enter");
+  await app.waitFor("text:custom export");
+});
+
 test("minibuffer passes literal arguments to a named script", async () => {
   const app = await openDesktop();
   await app.press("id:btn-insert");

@@ -3,7 +3,7 @@ use super::{CustomCommandDto, Outline, Path, PathBuf, Workspace};
 use crate::atfile;
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 #[derive(Clone, Serialize)]
 pub(super) struct Script {
@@ -13,17 +13,105 @@ pub(super) struct Script {
 
 pub(super) type Registry = BTreeMap<String, Script>;
 
-pub(super) fn defaults() -> Registry {
-    BTreeMap::from([(
-        "to_md".into(),
-        Script {
-            language: "javascript".into(),
-            code: include_str!("../../scripts/to_md.js").into(),
-        },
-    )])
+// Keep the bundled scripts independent of personal settings, including when
+// the settings file is missing or is itself the active outline.
+const BUILTINS: &[(&str, &str)] = &[("to_md", include_str!("../../scripts/to_md.js"))];
+
+pub(super) enum Command<'a> {
+    Document(&'a str),
+    Personal(&'a Script),
+    Builtin(&'static str),
+    Legacy(&'a str),
 }
 
-pub(super) fn from_node(outline: &Outline, gnx: &str) -> Script {
+impl Command<'_> {
+    pub(super) fn script(&self, outline: &Outline) -> Script {
+        match self {
+            Self::Document(gnx) | Self::Legacy(gnx) => from_node(outline, gnx),
+            Self::Personal(script) => (*script).clone(),
+            Self::Builtin(code) => Script {
+                language: "javascript".into(),
+                code: (*code).into(),
+            },
+        }
+    }
+
+    fn describe(self, name: String) -> CustomCommandDto {
+        let (source, gnx) = match self {
+            Self::Document(gnx) => ("document", gnx),
+            Self::Personal(_) => ("personal", ""),
+            Self::Builtin(_) => ("builtin", ""),
+            Self::Legacy(gnx) => ("legacy", gnx),
+        };
+        CustomCommandDto {
+            name,
+            source: source.into(),
+            gnx: gnx.into(),
+        }
+    }
+}
+
+// A clone may be seen outside @settings before a second occurrence under
+// @settings. Visit once per scope so the first occurrence cannot hide it.
+fn visit_commands<'a>(outline: &'a Outline, mut visit: impl FnMut(&str, &'a str, bool)) {
+    let mut seen = HashSet::new();
+    let mut stack: Vec<_> = outline
+        .root_children
+        .iter()
+        .rev()
+        .map(|g| (g, false))
+        .collect();
+    while let Some((gnx, parent_settings)) = stack.pop() {
+        let Some(node) = outline.nodes.get(gnx) else {
+            continue;
+        };
+        let in_settings = parent_settings || node.headline.trim() == "@settings";
+        if !seen.insert((gnx, in_settings)) || node.is_ignored() {
+            continue;
+        }
+        if let Some(name) = node.command_name() {
+            visit(name, gnx, in_settings);
+        }
+        stack.extend(node.children.iter().rev().map(|g| (g, in_settings)));
+    }
+}
+
+// Completion, manual invocation and local save directives all use this map.
+// Only compose the chosen script, never every script on each UI refresh.
+pub(super) fn catalog<'a>(
+    outline: &'a Outline,
+    personal: &'a Registry,
+) -> BTreeMap<String, Command<'a>> {
+    let mut commands = BTreeMap::new();
+    let mut legacy = Vec::new();
+    visit_commands(outline, |name, gnx, in_settings| {
+        if in_settings {
+            commands
+                .entry(name.to_lowercase())
+                .or_insert(Command::Document(gnx));
+        } else {
+            legacy.push((name.to_lowercase(), gnx));
+        }
+    });
+    for (name, script) in personal {
+        commands
+            .entry(name.clone())
+            .or_insert(Command::Personal(script));
+    }
+    for &(name, code) in BUILTINS {
+        commands
+            .entry(name.into())
+            .or_insert(Command::Builtin(code));
+    }
+    // Older outlines put @command anywhere. Preserve unique names without
+    // allowing such nodes to shadow any of the three explicit scopes.
+    for (name, gnx) in legacy {
+        commands.entry(name).or_insert(Command::Legacy(gnx));
+    }
+    commands
+}
+
+fn from_node(outline: &Outline, gnx: &str) -> Script {
     let pos = outline.find_position_of_gnx(gnx).unwrap_or_default();
     let language = match outline.detect_language(&pos).as_str() {
         "python" => "python",
@@ -37,10 +125,10 @@ pub(super) fn from_node(outline: &Outline, gnx: &str) -> Script {
 }
 
 pub(super) fn personal(outline: &Outline) -> Registry {
-    let mut scripts = defaults();
-    outline.visit_settings(|node| {
-        if let Some(name) = node.command_name() {
-            scripts.insert(name.to_lowercase(), from_node(outline, &node.gnx));
+    let mut scripts = Registry::new();
+    visit_commands(outline, |name, gnx, in_settings| {
+        if in_settings {
+            scripts.insert(name.to_lowercase(), from_node(outline, gnx));
         }
     });
     scripts
@@ -158,16 +246,10 @@ pub(super) fn prepare(
 
 impl Workspace {
     pub(super) fn available_commands(&self, outline: &Outline) -> Vec<CustomCommandDto> {
-        let mut commands = outline.scan_custom_commands();
-        for name in self.personal.commands.keys() {
-            if !commands.iter().any(|item| &item.name == name) {
-                commands.push(CustomCommandDto {
-                    name: name.clone(),
-                    gnx: String::new(),
-                });
-            }
-        }
-        commands
+        catalog(outline, &self.personal.commands)
+            .into_iter()
+            .map(|(name, command)| command.describe(name))
+            .collect()
     }
 
     pub(super) fn run_custom_command(&mut self, text: &str) -> Result<String, String> {
@@ -176,12 +258,9 @@ impl Workspace {
         }
         let name = call_name(text).to_lowercase();
         let outline = &self.active_doc().ok_or("No active outline")?.outline;
-        let script = outline
-            .scan_custom_commands()
-            .into_iter()
-            .find(|c| c.name == name)
-            .map(|c| from_node(outline, &c.gnx))
-            .or_else(|| self.personal.commands.get(&name).cloned())
+        let script = catalog(outline, &self.personal.commands)
+            .get(&name)
+            .map(|command| command.script(outline))
             .ok_or_else(|| format!("Unknown command: {name}"))?;
         let call = prepare(
             text,

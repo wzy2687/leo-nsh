@@ -4,6 +4,8 @@ Leo NSH takes its design from **[Leo Editor](https://github.com/leo-editor/leo-e
 
 Thank you to the **[NSH (Native Shell)](https://github.com/longbridge/nsh)** team for the native UI framework behind Leo NSH, including the outline tree, code editor, and desktop menus.
 
+[命令与保存事件速查（中文）](docs/commands.md)
+
 ## Architecture
 
 - **Rust Core Engine (`ext/leonsh-native/`)**: Zero Python/PyQt dependencies, exposed to TSX via `#[native_module("leonsh-native")]`:
@@ -105,7 +107,7 @@ For a node called `abook`, place a directive at the start of a body line. This e
 @on-save1 g.es(p.h, p.numberOfChildren())
 ```
 
-For a longer script, write `@on-save1 dosth` and put the script in a separate node titled `@command dosth` in the same outline. A matching command takes precedence. Otherwise the rest of the line runs as JavaScript or TypeScript. For Python, start the command body with `@language python`. To run only after a successful save, use a line such as `@on-save2 if (hook.ok) g.es(p.h, "saved")`.
+For a longer script, write `@on-save1 dosth` and put the script in a node titled `@command dosth` under the same outline’s `@settings`. A matching command takes precedence. Otherwise the rest of the line runs as JavaScript or TypeScript. For Python, start the command body with `@language python`. To run only after a successful save, use a line such as `@on-save2 if (hook.ok) g.es(p.h, "saved")`.
 
 These actions use the same local permission prompt. Changing the expanded command script also requires approval. At each phase the document's settings hooks run before its body actions, which follow outline and line order. Each cloned node runs its actions once. Both `p` and `c.p` refer to the declaring node during its action. LeoNSH restores your selection afterwards.
 
@@ -123,13 +125,21 @@ g.es(label, p.h, p.children().slice(0, limit).map(child => child.h))
 
 Run `report("Chapters", 3)` in the minibuffer or put `@on-save1 @command report("Chapters", 3)` on a line in a document body. The minibuffer uses the selected position. The save directive uses the position where the directive is written.
 
-JavaScript, TypeScript and Python commands receive the arguments as `script_args` (also `args`). Use literal JSON values. Single-quoted strings are accepted too. Expressions in the argument list are rejected. Lookup checks the document, then personal settings, then bundled scripts. Approval for an automatic command includes its script, arguments and any declared output.
+JavaScript, TypeScript and Python commands receive the arguments as `script_args` (also `args`). Use literal JSON values. Single-quoted strings are accepted too. Expressions in the argument list are rejected. Approval for an automatic command includes its script, arguments and any declared output.
+
+The minibuffer and save directives share the same lookup order for script commands. Type part of a name (for example, `to_`) to see the active source in the completion list.
+
+1. The current outline’s `@settings` subtree.
+2. The `@settings` subtree in `myLeoSettings.leo`, loaded at startup.
+3. Bundled scripts, including `to_md`.
+
+For compatibility, a document’s `@command` outside `@settings` still works when none of these sources defines its name. To override a script for just one document, move its definition under that document’s `@settings`. An `@ignore` branch disables its commands.
 
 To declare an output file, start the script after its language directive with `// @output script_args[0]` (Python uses `# @output script_args[0]`). This makes the first argument a path, shows the resolved destination when asking for approval and exposes it as `script_output`. JavaScript's `g.writeOutput(text)` creates parent directories, writes only changed content and returns whether it wrote the file.
 
 #### Export a subtree as a Markdown document
 
-Keep the ordinary headline `abook` and add these lines to its body. The bundled [to_md script](ext/leonsh-native/scripts/to_md.js) works without configuration. To customize it, put `@language javascript` followed by the script in the body of `@command to_md` under your personal `@settings`. Save and restart to use your version.
+Keep the ordinary headline `abook` and add these lines to its body. The bundled [to_md script](ext/leonsh-native/scripts/to_md.js) works without configuration. To customize it, put `@language javascript` followed by the script in the body of `@command to_md` under the document’s `@settings` for a local version, or in your personal `@settings` for all documents. Restart after changing a personal script.
 
 ```text
 @language md
