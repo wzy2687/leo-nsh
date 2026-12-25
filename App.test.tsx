@@ -568,6 +568,33 @@ test("settings: JSON that is not settings is refused, and keys the system keeps 
   expect(storedSettings(app).values).toEqual({ tab_width: 2 });
 });
 
+test("save: local hooks require consent and edits invalidate it", async () => {
+  const app = await openMac();
+  const path = `target/ui-test-hooks-${Date.now()}/hooks.leo`;
+  await app.type("id:minibuffer-input", "new-outline\n");
+  await app.keyboard.press("f2");
+  await app.type("id:inline-headline-input", "@settings\n");
+  await app.type("id:minibuffer-input", "insert-child\n");
+  await app.keyboard.press("f2");
+  await app.type("id:inline-headline-input", "@on-save2\n");
+  await app.type("id:body-editor", "g.es('ran ' + hook.tag);");
+  const choices = ["Skip Local Hooks", "Trust and Save", "Cancel"];
+  app.onDialog((dialog) => (dialog.title?.includes("local save hooks") ? choices.shift() ?? null : null));
+  await app.type("id:minibuffer-input", `save-as ${path}\n`);
+  await app.waitFor("text:saved: hooks.leo");
+  expect(app.texts()).not.toContain("ran save2");
+  await app.type("id:minibuffer-input", "save\n");
+  await app.waitFor("text:ran save2");
+  await app.type("id:minibuffer-input", "save\n");
+  await app.waitUntil(() => app.count("ran save2") === 2);
+  expect(app.dialogs().length).toBe(2);
+  await app.clear("id:body-editor");
+  await app.type("id:body-editor", "g.es('changed hook');");
+  await app.keyboard.press("mod+s");
+  await app.waitUntil(() => app.dialogs().length === 3);
+  expect(app.texts()).not.toContain("changed hook");
+});
+
 test("save: Overwrite writes the outline over a file that changed outside", async () => {
   const app = await openMac();
   const dir = `target/ui-test-overwrite-${Date.now()}`;

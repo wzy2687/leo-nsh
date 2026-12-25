@@ -1274,6 +1274,19 @@ impl Outline {
     /// Leo (each definition replaces the one before).
     pub fn own_settings(&self) -> OutlineSettings {
         let mut settings = OutlineSettings::default();
+        self.visit_settings(|node| {
+            if let Some((kind, name, value)) = parse_setting_headline(&node.headline) {
+                let key = canonical_setting_name(&name);
+                if !key.is_empty() {
+                    settings.take(&name, &value);
+                    settings.values.insert(key, SettingValue { kind, name, value });
+                }
+            }
+        });
+        settings
+    }
+
+    pub(crate) fn visit_settings(&self, mut visit: impl FnMut(&VNode)) {
         // The @settings nodes of the outline, in outline order.
         let mut roots: Vec<String> = Vec::new();
         {
@@ -1284,6 +1297,9 @@ impl Outline {
                     continue;
                 }
                 if let Some(n) = self.nodes.get(g) {
+                    if n.headline.split_whitespace().next() == Some("@ignore") {
+                        continue;
+                    }
                     if n.headline.trim() == "@settings" {
                         roots.push(g.to_string());
                     } else {
@@ -1299,23 +1315,15 @@ impl Outline {
                 continue;
             }
             let Some(node) = self.nodes.get(&g) else { continue };
-            let h = node.headline.trim();
             // Leo leaves out what is under @ignore.
-            if h == "@ignore" || h.starts_with("@ignore ") {
+            if node.headline.split_whitespace().next() == Some("@ignore") {
                 continue;
             }
-            if let Some((kind, name, value)) = parse_setting_headline(h) {
-                let key = canonical_setting_name(&name);
-                if !key.is_empty() {
-                    settings.take(&name, &value);
-                    settings.values.insert(key, SettingValue { kind, name, value });
-                }
-            }
+            visit(node);
             for ch in node.children.iter().rev() {
                 stack.push(ch.clone());
             }
         }
-        settings
     }
 
     /// Detects the active programming language for `pos` by scanning `@language <lang>`

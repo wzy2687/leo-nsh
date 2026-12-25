@@ -71,6 +71,31 @@ return p.children().length; // a returned value goes to the log
 
 Everything a script changes is one undo step. `@button` and `@command` nodes run the same way. A node that says `@language python` is handed to `python3` (or the program the `python_path` setting names) with a small `g`/`c`/`p` stand-in, if the machine has one; nothing else uses Python. A Python script that is not done after 120 seconds is stopped, and nothing it did is taken.
 
+### Save hooks
+
+Under `@settings`, add `@on-save1` to run before writing and `@on-save2` to run after a save attempt. The shorter names `@save1` and `@save2` work too. Put global hooks in your personal settings file and local hooks in the document. These nodes are a LeoNSH extension using Leo's event names.
+
+```text
+@settings
+    @on-save1
+    @on-save2
+```
+
+For example, put this in the **body** of `@on-save2` in a trusted project to run a command when the outline was written.
+
+```js
+if (hook.ok) {
+  const result = g.shell("python build.py")
+  g.es(hook.fileName, result.code, result.stdout, result.stderr)
+}
+```
+
+The order is global `save1` → local `save1` → write → local `save2` → global `save2`. Hooks in one group run in outline order. `@ignore` skips a branch. Each body is a standalone JavaScript or TypeScript script. Start with `@language python` to use the Python bridge. Hooks receive `g`, `c` and `p` for the document being saved. Use `hook.tag` and `hook.fileName` for the event and destination, including Save As. In Python use `hook["fileName"]` and `hook["ok"]`.
+
+An error thrown in `save1` stops the write. `save2` still runs with `hook.ok` and `hook.error`. The status describes the main outline write. Check Log for separate external file errors. A `save2` error is logged and edits made after writing stay unsaved. Hooks cannot recursively save, open another outline or run the selected node as a script.
+
+Local hooks require approval. **Trust and Save** applies to this tab, the current scripts and the destination. **Skip Local Hooks** saves once without running them. A script calling `c.save()` skips unapproved hooks. Global hooks load at startup and run automatically, so use trusted absolute command paths in global hooks. The loaded personal settings file itself is saved without hooks. Restart to apply changes to that file.
+
 ## Settings and themes
 
 Settings open with ⌘, (the gear in the toolbar, the app menu, or `show-settings` in the minibuffer). Changes apply at once and are kept between launches.

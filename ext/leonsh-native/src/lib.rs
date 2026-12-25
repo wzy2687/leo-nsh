@@ -145,6 +145,16 @@ impl LeoEngine {
         }
     }
 
+    /// Returns an opaque snapshot if the local save scripts need permission.
+    pub fn pending_save_hooks(&self, id: u32, path: String) -> String {
+        self.ws.pending_save_hooks(id, &path)
+    }
+
+    /// Apply the user's decision only if the scripts, tab and destination still match.
+    pub fn decide_save_hooks(&mut self, id: u32, path: String, snapshot: String, trust: bool) -> bool {
+        self.ws.decide_save_hooks(id, &path, snapshot, trust)
+    }
+
     /// Saves a specific outline tab by `id` to `path` (prevents Save As from overwriting a
     /// different tab if the user switched tabs while the native dialog was open).
     pub fn save_file_by_id(&mut self, id: u32, path: String) -> String {

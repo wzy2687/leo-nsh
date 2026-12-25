@@ -2,6 +2,8 @@
 //! visited history, `@button` / `+ script-button` script buttons, structured log lines,
 //! and the complete Minibuffer command registry.
 
+mod hooks;
+
 use crate::atfile;
 use crate::find::{self, NavEntryDto, SearchHit, SearchOptions};
 use crate::leojs;
@@ -137,6 +139,7 @@ pub struct OpenDoc {
     /// The outline was read from JSON: a save to the same file writes JSON again, whatever
     /// the file is called.
     pub read_as_json: bool,
+    trusted_hooks: Option<String>,
 }
 
 pub(crate) fn text_hash(text: &str) -> u64 {
@@ -164,6 +167,7 @@ impl OpenDoc {
             file_sigs: HashMap::new(),
             later_uas: leojs::LaterUas::new(),
             read_as_json: false,
+            trusted_hooks: None,
         }
     }
 
@@ -323,6 +327,7 @@ const PYTHON_SECONDS: f64 = 120.0;
 
 #[derive(Default)]
 struct PersonalSettings {
+    hooks: Vec<hooks::SaveHook>,
     path: Option<PathBuf>,
     values: BTreeMap<String, String>,
 }
@@ -356,6 +361,7 @@ pub struct Workspace {
     pub logs: Vec<LogLineDto>,
     next_log_id: u64,
     personal: PersonalSettings,
+    pub(crate) save_hook: Option<serde_json::Value>,
     /// Personal settings overlaid with the values from the app, by canonical name.
     pub user_settings: BTreeMap<String, String>,
     /// Those of them the core uses where an outline's `@settings` say nothing.
@@ -382,6 +388,7 @@ impl Workspace {
             logs: Vec::new(),
             next_log_id: 1,
             personal: PersonalSettings::default(),
+            save_hook: None,
             user_settings: BTreeMap::new(),
             defaults: OutlineSettings::default(),
             python_seconds: PYTHON_SECONDS,
@@ -415,6 +422,7 @@ impl Workspace {
         match parsed {
             Ok((outline, _, _)) => {
                 self.personal.path = Some(path.to_owned());
+                self.personal.hooks = hooks::collect(&outline);
                 self.personal.values = outline.own_settings().values.into_iter()
                     .map(|(key, setting)| (key, setting.value)).collect();
                 self.set_user_settings(&BTreeMap::new());
@@ -706,7 +714,10 @@ impl Workspace {
     /// Saves a specific open outline by its document `id`, even if another tab became active
     /// while a non-blocking Save As dialog was open.
     pub fn save_doc(&mut self, doc_id: u32, explicit_path: Option<&str>) -> Result<String, String> {
-        let Some(doc) = self.docs.iter_mut().find(|d| d.id == doc_id) else {
+        if self.save_hook.is_some() {
+            return Err("Recursive save from a save hook is disabled".into());
+        }
+        let Some(doc) = self.docs.iter().find(|d| d.id == doc_id) else {
             return Err("Outline is no longer open".to_string());
         };
         let target = if let Some(p) = explicit_path.filter(|s| !s.trim().is_empty()) {
@@ -717,6 +728,11 @@ impl Workspace {
             return Err("No file path specified".to_string());
         };
 
+        self.save_with_hooks(doc_id, target)
+    }
+
+    fn write_doc(&mut self, doc_id: u32, target: String) -> Result<String, String> {
+        let doc = self.docs.iter_mut().find(|d| d.id == doc_id).ok_or("Outline is no longer open")?;
         // Ensure relative @file/@clean/@edit paths resolve against the target .leo path.
         // Until the outline file itself is written the outline is still where it was: a save
         // that fails (a folder that cannot be written) leaves it there, see below.
@@ -1453,15 +1469,19 @@ impl Workspace {
             return Ok(());
         }
         let lang = self.language_for_gnx(gnx);
+        self.run_script_code(&code, &lang)
+    }
+
+    fn run_script_code(&mut self, code: &str, lang: &str) -> Result<(), String> {
         if lang == "python" {
-            return self.run_python_script(gnx).map(|_| ());
+            return self.run_python_code(code).map(|_| ());
         }
         const LABEL: &str = "Run Script";
         let before = self.active_doc().map(|d| (d.id, d.undo.checkpoint()));
         if let Some(doc) = self.active_doc_mut() {
             doc.undo.record(&doc.outline, LABEL, None);
         }
-        let outcome = crate::script::run(self, &code);
+        let outcome = crate::script::run(self, code);
         if let (Some((id, cp)), Some(doc)) = (before, self.active_doc_mut()) {
             if doc.id == id {
                 doc.outline.repair_positions();
@@ -1483,7 +1503,7 @@ impl Workspace {
                 Ok(())
             }
             Err(e) => {
-                let explicit = matches!(lang.as_str(), "javascript" | "typescript");
+                let explicit = matches!(lang, "javascript" | "typescript");
                 if e.starts_with("script syntax error") && !explicit {
                     Err(format!(
                         "{e}\nScripts are JavaScript or TypeScript. For a Python script, put @language python in the node (it needs python3 on this machine)."
@@ -1513,7 +1533,10 @@ impl Workspace {
     /// Executes a composed script using the local `python3` interpreter with a lightweight Leo `(g, c, p)` shim.
     /// Captures `g.es(...)` / `print(...)` into the Log pane and applies any `p.h`/`p.b` edits back to the outline.
     pub fn run_python_script(&mut self, gnx: &str) -> Result<Vec<String>, String> {
-        let code = self.script_text(gnx);
+        self.run_python_code(&self.script_text(gnx))
+    }
+
+    fn run_python_code(&mut self, code: &str) -> Result<Vec<String>, String> {
         if code.trim().is_empty() {
             return Ok(Vec::new());
         }
@@ -1549,6 +1572,7 @@ impl Workspace {
 
         let payload = serde_json::json!({
             "code": code,
+            "hook": self.save_hook,
             "selectedGnx": selected_gnx,
             "selectedPos": selected_pos,
             "filePath": file_path,
@@ -1678,7 +1702,7 @@ old_stdout = sys.stdout
 sys.stdout = buf
 err = None
 try:
-    exec(compile(data["code"], "<leo-script>", "exec"), {"g": g, "c": c, "p": p, "__name__": "__main__"})
+    exec(compile(data["code"], "<leo-script>", "exec"), {"g": g, "c": c, "p": p, "hook": data["hook"], "__name__": "__main__"})
 except Exception:
     err = traceback.format_exc()
 finally:
@@ -2067,6 +2091,9 @@ print(json.dumps({"logs": logs, "mutations": mutations, "ops": ops, "error": err
             None => (trimmed.to_lowercase(), ""),
         };
 
+        if self.save_hook.is_some() && matches!(cmd.as_str(), "new-outline" | "open" | "revert" | "execute-script" | "run-script") {
+            return Err(format!("{cmd} is unavailable inside a save hook"));
+        }
         match cmd.as_str() {
             "new-outline" => {
                 self.new_outline();
@@ -2697,7 +2724,7 @@ mod tests {
 
         let ch1 = ws.check_external_changes();
         assert_eq!(ch1.external_changed.len(), 1);
-        assert!(ch1.external_changed[0].path.ends_with("src/app.py"));
+        assert!(Path::new(&ch1.external_changed[0].path).ends_with("src/app.py"));
 
         // 3. Reload external changes -> child node `def greet` updated in memory
         let reloaded = ws.reload_external_changes().unwrap();
@@ -3219,6 +3246,121 @@ mod tests {
         o.insert_child(&[0], "@int tab_width = 8").unwrap();
         assert_eq!(ws.setting("tab-width").as_deref(), Some("8"));
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    fn with_save_hooks(o: &mut Outline, before: &str, after: &str) {
+        o.set_headline(&[0], "@settings".into()).unwrap();
+        let group = o.insert_child(&[0], "Hooks").unwrap();
+        for (h, b) in [("@on-save1 prepare", before), ("@on-save2", after)] {
+            let pos = o.insert_child(&group, h).unwrap();
+            o.set_body(&pos, b.into()).unwrap();
+        }
+        let ignored = o.insert_child(&[0], "@ignore disabled").unwrap();
+        let skip = o.insert_child(&ignored, "@save1").unwrap();
+        o.set_body(&skip, "throw Error('ignored')".into()).unwrap();
+        o.selected = vec![0];
+    }
+
+    #[test]
+    fn save_hooks_follow_the_target_tab_and_wrap_the_actual_write() {
+        let dir = scratch("save_hook_order");
+        let settings = dir.join("myLeoSettings.leo");
+        let mut personal = Outline::new_empty();
+        with_save_hooks(&mut personal,
+            "p.b = 'global'; g.es('event:global-' + hook.tag);",
+            "g.es('event:global-' + hook.tag + '-' + hook.ok);");
+        std::fs::write(&settings, xml::write_leo_xml(&personal).unwrap()).unwrap();
+        let mut ws = Workspace::new();
+        ws.read_personal_settings(&settings);
+        let id = ws.new_outline();
+        with_save_hooks(&mut ws.active_doc_mut().unwrap().outline,
+            "@language typescript\nconst value: string = '-local'; p.b += value; g.es('event:local-' + hook.tag);",
+            "p.b += '-after'; g.es('event:local-' + hook.tag + '-' + (hook.fileName === c.fileName()));");
+        let path = dir.join("test.leo").to_string_lossy().into_owned();
+        let token = ws.pending_save_hooks(id, &path);
+        assert!(ws.decide_save_hooks(id, &path, token, true));
+        let other = ws.new_outline();
+        ws.save_doc(id, Some(&path)).unwrap();
+        assert_eq!(ws.active_id, Some(other));
+        let events: Vec<_> = ws.logs.iter().map(|l| l.text.as_str()).filter(|s| s.starts_with("event:")).collect();
+        assert_eq!(events, ["event:global-save1", "event:local-save1", "event:local-save2-true", "event:global-save2-true"]);
+        let written = xml::parse_leo_xml(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(written.node_at(&[0]).unwrap().body, "global-local");
+        let doc = ws.docs.iter().find(|doc| doc.id == id).unwrap();
+        assert_eq!(doc.outline.node_at(&[0]).unwrap().body, "global-local-after");
+        assert!(doc.outline.changed);
+        assert!(ws.pending_save_hooks(id, &path).is_empty());
+        assert!(ws.pending_save_hooks(id, settings.to_str().unwrap()).is_empty());
+        ws.save_doc(id, Some(settings.to_str().unwrap())).unwrap();
+        assert_eq!(ws.logs.iter().filter(|l| l.text.starts_with("event:")).count(), 4);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn save_hook_trust_requires_the_same_scripts_destination_and_open_tab() {
+        let dir = scratch("save_hook_trust");
+        let path = dir.join("test.leojs").to_string_lossy().into_owned();
+        let mut ws = Workspace::new();
+        let id = ws.new_outline();
+        with_save_hooks(&mut ws.active_doc_mut().unwrap().outline, "p.b = 'old'", "");
+        let old = ws.pending_save_hooks(id, &path);
+        ws.save_active(Some(&path)).unwrap();
+        assert!(ws.active_doc().unwrap().outline.node_at(&[0]).unwrap().body.is_empty());
+        ws.active_doc_mut().unwrap().outline.set_body(&[0,0,0], "p.b = 'new'".into()).unwrap();
+        assert!(!ws.decide_save_hooks(id, &path, old, true));
+        let current = ws.pending_save_hooks(id, &path);
+        assert!(ws.decide_save_hooks(id, &path, current, true));
+        assert!(!ws.pending_save_hooks(id, "other.leo").is_empty());
+        ws.run_command("save").unwrap();
+        assert_eq!(ws.active_doc().unwrap().outline.node_at(&[0]).unwrap().body, "new");
+        ws.active_doc_mut().unwrap().outline.set_body(&[0,0,0], "p.b = 'modified'".into()).unwrap();
+        assert!(!ws.pending_save_hooks(id, &path).is_empty());
+        ws.save_active(None).unwrap();
+        assert_eq!(ws.active_doc().unwrap().outline.node_at(&[0]).unwrap().body, "new");
+        ws.close_file(id);
+        let reopened = ws.open_file(&path).unwrap();
+        assert!(!ws.pending_save_hooks(reopened, &path).is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn save_hook_errors_recursion_and_failed_writes_still_report_save2() {
+        let dir = scratch("save_hook_errors");
+        let path = dir.join("out.leo").to_string_lossy().into_owned();
+        let mut ws = Workspace::new();
+        let id = ws.new_outline();
+        with_save_hooks(&mut ws.active_doc_mut().unwrap().outline, "c.save()",
+            "if (!hook.ok && hook.error) g.es('failed as expected');");
+        assert!(ws.decide_save_hooks(id, &path, ws.pending_save_hooks(id, &path), true));
+        let err = ws.save_active(Some(&path)).unwrap_err();
+        assert!(err.contains("Recursive save"), "{err}");
+        assert!(!Path::new(&path).exists());
+        let bad = dir.to_str().unwrap();
+        ws.active_doc_mut().unwrap().outline.set_body(&[0,0,0], "".into()).unwrap();
+        assert!(ws.decide_save_hooks(id, bad, ws.pending_save_hooks(id, bad), true));
+        assert!(ws.save_active(Some(bad)).is_err());
+        assert_eq!(ws.logs.iter().filter(|l| l.text == "failed as expected").count(), 2);
+        ws.active_doc_mut().unwrap().outline.set_body(&[0,0,1], "throw Error('post')".into()).unwrap();
+        assert!(ws.decide_save_hooks(id, &path, ws.pending_save_hooks(id, &path), true));
+        ws.save_active(Some(&path)).unwrap();
+        assert!(ws.logs.iter().any(|l| l.kind == "error" && l.text.contains("post")));
+        assert!(Path::new(&path).is_file());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn python_save_hook_receives_the_save_as_destination() {
+        if !has_python() { return; }
+        let dir = scratch("python_save_hook");
+        let path = dir.join("python.leo").to_string_lossy().into_owned();
+        let mut ws = Workspace::new();
+        let id = ws.new_outline();
+        with_save_hooks(&mut ws.active_doc_mut().unwrap().outline,
+            "@language python\np.b = hook['tag'] + ' ' + hook['fileName']", "");
+        assert!(ws.decide_save_hooks(id, &path, ws.pending_save_hooks(id, &path), true));
+        ws.save_active(Some(&path)).unwrap();
+        assert_eq!(ws.active_doc().unwrap().outline.node_at(&[0]).unwrap().body, format!("save1 {path}"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn scratch(name: &str) -> PathBuf {

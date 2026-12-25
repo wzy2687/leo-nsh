@@ -416,6 +416,7 @@ fn flag(on: bool) -> String {
 fn host_op(ws: &mut Workspace, op: &str, a: &str, b: &str, c: &str) -> Result<String, String> {
     // What does not need an outline.
     match op {
+        "hook" => return serde_json::to_string(&ws.save_hook).map_err(|e| e.to_string()),
         "log" => {
             LOGGED.with(|m| m.set(true));
             ws.log_msg(if a.is_empty() { "log" } else { a }, b);
@@ -805,6 +806,7 @@ const PRELUDE: &str = r#"
   };
 
   globalThis.g = g;
+  globalThis.hook = JSON.parse(leo("hook"));
   globalThis.c = c;
   globalThis.console = { log: out("log"), info: out("info"), debug: out("info"), warn: out("error"), error: out("error") };
   globalThis.__leo_run = function () {

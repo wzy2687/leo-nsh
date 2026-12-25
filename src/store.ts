@@ -367,6 +367,17 @@ export class LeoStore {
     if (!trimmed) return;
     this.takeRename();
     const clean = trimmed.replace(/^[-!]/, "");
+    if (clean.toLowerCase() === "save") {
+      void this.saveActive();
+      return;
+    }
+    if (/^save-as(?:\s|$)/i.test(clean)) {
+      const target = clean.slice(7).trim();
+      const id = this.state().activeFileId;
+      if (!target) void this.saveAsWithDialog();
+      else if (id !== null) void this.saveTo(id, target);
+      return;
+    }
     if (clean === "execute-script") {
       this.runScript();
       return;
@@ -462,10 +473,7 @@ export class LeoStore {
       return false;
     }
     // By its id, as Save As does: the outline the save was asked for, whichever one is shown.
-    const err = docId === null ? this.engine.saveFile(currentPath) : this.engine.saveFileById(docId, currentPath);
-    this.refresh();
-    this.persistSession();
-    return err === "";
+    return docId !== null && this.saveTo(docId, currentPath);
   }
 
   async checkExternalChanges(mode: "focus" | "beforeSave"): Promise<"proceed" | "reloaded" | "cancel"> {
@@ -549,6 +557,28 @@ export class LeoStore {
     const suggested = displayName(this.state().filePath ?? "untitled.leo");
     const path = await NativeDialogs.chooseSaveFile(suggested);
     if (!path) return false;
+    return this.saveTo(docId, path);
+  }
+
+  private async saveTo(docId: number, path: string): Promise<boolean> {
+    const snapshot = this.engine.pendingSaveHooks(docId, path);
+    if (snapshot) {
+      const res = await AlertDialog.show({
+        title: `Run local save hooks for "${displayName(path)}"?`,
+        description: `These scripts can run commands and change files. Only trust scripts you have reviewed. Trust lasts for this tab, unchanged scripts and this destination.\n${path}`,
+        actions: [
+          { id: "skip", label: "Skip Local Hooks", role: "default" },
+          { id: "trust", label: "Trust and Save" },
+          { id: "cancel", label: "Cancel", role: "cancel" },
+        ],
+      });
+      if (res.action !== "trust" && res.action !== "skip") return false;
+      if (!this.engine.decideSaveHooks(docId, path, snapshot, res.action === "trust")) {
+        this.engine.appendLog("error", "Save canceled because the outline or its hooks changed. Review them and save again.");
+        this.refresh();
+        return false;
+      }
+    }
     const err = this.engine.saveFileById(docId, path);
     this.refresh();
     this.persistSession();
@@ -583,7 +613,7 @@ export class LeoStore {
       if (res.action === "save") {
         this.engine.switchFile(file.id);
         this.refresh(true);
-        if (!(await this.saveActive())) return false;
+        if (!(await this.saveActive()) || this.files().some((f) => f.id === file.id && f.changed)) return false;
       }
     }
     return true;
@@ -608,7 +638,7 @@ export class LeoStore {
         this.engine.switchFile(file.id);
         this.refresh(true);
         const saved = await this.saveActive();
-        if (!saved) return;
+        if (!saved || this.files().some((f) => f.id === file.id && f.changed)) return;
       }
     }
     this.engine.closeFile(file.id);
