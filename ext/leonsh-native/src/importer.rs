@@ -105,16 +105,21 @@ fn parse_atx_heading(line: &str) -> Option<(usize, String)> {
     }
 }
 
+/// Leo's Markdown writer skips directive lines in both the root and its descendants.
+fn emit_md_body(body: &str, out: &mut String) {
+    for line in body.lines() {
+        if !crate::sentinels::is_leo_directive(line) {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+}
+
 /// Composes an `@auto-md` subtree back into clean Markdown with `#` headings matching tree depth.
 pub fn compose_auto_markdown(outline: &Outline, root_gnx: &str) -> String {
     let mut out = String::new();
     if let Some(root) = outline.nodes.get(root_gnx) {
-        for line in root.body.lines() {
-            if !line.trim().starts_with("@language ") && !line.trim().starts_with("@tabwidth ") {
-                out.push_str(line);
-                out.push('\n');
-            }
-        }
+        emit_md_body(&root.body, &mut out);
         let children = root.children.clone();
         for ch in children {
             emit_md_node(outline, &ch, 1, &mut out);
@@ -141,12 +146,7 @@ fn emit_md_node(outline: &Outline, gnx: &str, level: usize, out: &mut String) {
         let hashes = "#".repeat(level.clamp(1, 6));
         out.push_str(&format!("{hashes} {}\n", node.headline.trim()));
     }
-    if !node.body.is_empty() {
-        out.push_str(&node.body);
-        if !node.body.ends_with('\n') {
-            out.push('\n');
-        }
-    }
+    emit_md_body(&node.body, out);
     let children = node.children.clone();
     for ch in children {
         emit_md_node(outline, &ch, level + 1, out);
@@ -410,6 +410,34 @@ mod tests {
         let composed = compose_auto_markdown(&o, &root_gnx);
         assert!(composed.contains("# Section 1\nBody 1\n## Sub 1.1\n"));
         assert!(composed.contains("# Section 2\nBody 2\n"));
+    }
+
+    #[test]
+    fn auto_markdown_filters_leo_directives_at_every_level() {
+        let mut o = Outline::new_empty();
+        o.set_body(&[0], "@language md\n@pagewidth 80\nIntro\n\n".into()).unwrap();
+        let child = o.insert_child(&[0], "Section").unwrap();
+        let body = "  @language md\n@tabwidth\t-4\nText with @wrap\n@alice\n\n";
+        o.set_body(&child, body.into()).unwrap();
+        let sub = o.insert_child(&child, "Nested").unwrap();
+        o.set_body(&sub, "@language markdown\n@nocolor-node\n@wrap\nDetails\n@others".into()).unwrap();
+
+        let section = "# Section\nText with @wrap\n@alice\n\n## Nested\nDetails\n";
+        for headline in ["@auto-md guide.md", "@auto-markdown guide.md", "@auto guide.md"] {
+            o.set_headline(&[0], headline.into()).unwrap();
+            let file = crate::atfile::compose_external(&o, &[0], None).unwrap();
+            assert_eq!(file.content, format!("Intro\n\n{section}"), "{headline}");
+        }
+        assert_eq!(compose_markdown_section(&o, o.gnx_at(&child).unwrap(), 1), section);
+        assert_eq!(o.node_at(&child).unwrap().body, body);
+    }
+
+    #[test]
+    fn auto_markdown_keeps_at_signs_that_are_not_leo_directives() {
+        let mut o = Outline::new_empty();
+        let text = "@\n@ doc\n@@language md\n@language.extra\n@wrap()\n@code-review\n@verbatim\n";
+        o.set_body(&[0], text.into()).unwrap();
+        assert_eq!(compose_auto_markdown(&o, o.gnx_at(&[0]).unwrap()), text);
     }
 
     #[test]

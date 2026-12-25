@@ -30,6 +30,18 @@ fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
+/// Leo's `g.isDirective` (used by the Markdown writer). Unlike the sentinel
+/// writer, it accepts indentation and requires a named directive even for `@`.
+pub(crate) fn is_leo_directive(line: &str) -> bool {
+    let Some(rest) = line.trim_start().strip_prefix('@') else {
+        return false;
+    };
+    let end = rest.find(|c| !is_word_char(c) && c != '-').unwrap_or(rest.len());
+    let (name, suffix) = rest.split_at(end);
+    // "@language.x" and "@wrap(" are code, not directives.
+    !suffix.starts_with(['.', '(']) && DIRECTIVES.contains(&name)
+}
+
 /// Leo's `g.match_word(s, 0, pattern)`: the pattern, not followed by another word character.
 pub fn match_word(s: &str, pattern: &str) -> bool {
     match s.strip_prefix(pattern) {
@@ -339,15 +351,7 @@ fn directive_kind(line: &str, cweb: bool) -> Kind {
             return kind;
         }
     }
-    let word: String = line[1..].chars().take_while(|c| is_word_char(*c) || *c == '-').collect();
-    if !DIRECTIVES.contains(&word.as_str()) {
-        return Kind::None;
-    }
-    // "@language.x" and "@wrap(" are code, not directives.
-    match line[1 + word.len()..].chars().next() {
-        Some('.') | Some('(') => Kind::None,
-        _ => Kind::Misc,
-    }
+    if is_leo_directive(line) { Kind::Misc } else { Kind::None }
 }
 
 /// True when Leo treats the line as a directive (`@language`, `@others`, a doc part's `@`...)
