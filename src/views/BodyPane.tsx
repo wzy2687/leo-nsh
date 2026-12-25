@@ -7,11 +7,10 @@ import {
   type EditorSearchResult,
   type EditorSelection,
   Input,
-  ResizablePanel,
-  ResizablePanelGroup,
+  DockArea,
   Tooltip,
 } from "nsh/base";
-import { Menu, type MenuItem } from "nsh/desktop";
+import { Menu, type MenuItem, Window } from "nsh/desktop";
 import chevronDown from "../../assets/icons/chevron-down.svg";
 import chevronUp from "../../assets/icons/chevron-up.svg";
 import close from "../../assets/icons/close.svg";
@@ -19,9 +18,9 @@ import search from "../../assets/icons/search.svg";
 import { wordWrapMenuItem } from "../appMenu";
 import { editorFontFamily, settings } from "../settings";
 import { bindShortcut, shortcutKeys, shortcutLabel } from "../shortcuts";
-import type { BodySession, Side } from "../bodyTabs";
+import type { BodySession, BodyTab } from "../bodyTabs";
 import { store } from "../store";
-import { BodyTabBar } from "./BodyTabBar";
+import { BodyDockTab, BodyDockToolbar } from "./BodyTabBar";
 import { Icon } from "../ui/Icon";
 
 interface Shown {
@@ -34,8 +33,8 @@ interface Shown {
   focus?: boolean;
 }
 
-const editors: (EditorRef | undefined)[] = [];
-const activeEditor = () => editors[store.bodyTabs.active()];
+const editors = new Map<string, EditorRef>();
+const activeEditor = () => editors.get(store.bodyTabs.active());
 
 const findOpen = signal(false);
 const findQuery = signal("");
@@ -239,17 +238,17 @@ function rulers(): number[] {
     .filter((n) => Number.isFinite(n) && n > 0 && n <= 400);
 }
 
-function BodyEditor(props: { shown: Shown; side: Side }) {
+function BodyEditor(props: { shown: Shown; floating?: boolean }) {
   const { session, text, language, selections, focus } = props.shown;
-  const side = props.side;
+  const pane = session.tab;
   const tabs = store.bodyTabs;
-  const pane = tabs.panes[side];
+  const key = pane.key;
   const current = () => pane.session() === session;
-  const active = () => current() && tabs.active() === side;
+  const active = () => current() && tabs.active() === key;
   let editor: EditorRef | undefined;
   function activate() {
     if (!current()) return;
-    if (!active()) tabs.activate(side, session.tab.gnx, false);
+    if (!active()) tabs.activate(key, false);
     store.activePane.set("body");
   }
   function caret(sels?: EditorSelection[]) {
@@ -267,7 +266,7 @@ function BodyEditor(props: { shown: Shown; side: Side }) {
   });
   cleanup(() => {
     disposed = true;
-    if (editors[side] === editor) editors[side] = undefined;
+    if (editors.get(key) === editor) editors.delete(key);
   });
 
   effect(() => {
@@ -283,8 +282,8 @@ function BodyEditor(props: { shown: Shown; side: Side }) {
 
   return (
     <Editor
-      ref={(ref: EditorRef) => { editors[side] = editor = ref; }}
-      testID={side === 0 ? "body-editor" : "body-editor-right"}
+      ref={(ref: EditorRef) => { editor = ref; editors.set(key, ref); }}
+      testID={props.floating ? "floating-body" : pane.index() === 0 ? "body-editor" : pane.index() === 1 ? "body-editor-right" : `body-editor-${pane.index()}`}
       defaultValue={text}
       language={language}
       softWrap={pane.wrap()}
@@ -324,8 +323,8 @@ function BodyEditor(props: { shown: Shown; side: Side }) {
         activate();
         if (active()) showBodyMenu({ x, y });
       }}
-      onChange={({ value }) => { if (!disposed) store.editBody(side, session, value); }}
-      accessibilityLabel={side === 0 ? "Body" : "Right body"}
+      onChange={({ value }) => { if (!disposed) store.editBody(session, value); }}
+      accessibilityLabel={props.floating ? "Floating body" : pane.index() === 0 ? "Body" : `Body ${pane.index() + 1}`}
       class="flex-1"
       classes={{ gutter: "border-r border-border bg-muted pl-2 pr-2", content: "pl-3" }}
     />
@@ -349,9 +348,8 @@ function editorLook(): string {
 const LANGUAGE_PAUSE_MS = 400;
 const TYPING_MS = 3000;
 
-function EditorGroup(props: { side: Side }) {
-  const side = props.side;
-  const pane = store.bodyTabs.panes[side];
+function EditorGroup(props: { pane: BodyTab; floating?: boolean }) {
+  const pane = props.pane;
   const shown = signal<Shown | null>(null);
   let pending: ReturnType<typeof setTimeout> | null = null;
   const rest = () => {
@@ -371,7 +369,7 @@ function EditorGroup(props: { side: Side }) {
       shown.set({ session: current, text: current.text, language, look, selections: current.tab.selections });
     } else if (now.language !== language || now.look !== look) {
       pending = setTimeout(async () => {
-        const selections = await editors[side]?.selections();
+        const selections = await editors.get(pane.key)?.selections();
         if (pane.session() !== current || pane.language() !== language || editorLook() !== look) return;
         shown.set({
           session: current,
@@ -379,7 +377,7 @@ function EditorGroup(props: { side: Side }) {
           language,
           look,
           selections,
-          focus: store.bodyTabs.active() === side && Date.now() - store.lastBodyEdit < TYPING_MS,
+          focus: store.bodyTabs.active() === pane.key && Date.now() - store.lastBodyEdit < TYPING_MS,
         });
       }, LANGUAGE_PAUSE_MS);
     }
@@ -387,16 +385,23 @@ function EditorGroup(props: { side: Side }) {
 
   return (
     <View class="flex-1 bg-background">
-      <If when={pane.session() !== null}>
-        <BodyTabBar side={side} />
-      </If>
-      {shown() ? (
-        <BodyEditor shown={shown()!} side={side} />
-      ) : (
-        <View class="flex-1 items-center justify-center">
-          <Text class="text-sm text-muted-foreground">{store.files().length === 0 ? "No outline open" : "No node selected"}</Text>
-        </View>
-      )}
+      {shown() ? <BodyEditor shown={shown()!} floating={props.floating} /> : null}
+    </View>
+  );
+}
+
+function FloatingEditor(props: { pane: BodyTab }) {
+  bindShortcut("save", () => void store.saveActive());
+  return (
+    <View class="flex-1 bg-background">
+      <View class="h-8 flex-row items-center gap-2 border-b border-border bg-muted/40 px-2">
+        <Text class="flex-1 text-xs text-foreground" style={{ numberOfLines: 1 }}>{props.pane.label()}</Text>
+        <Button testID="dock-editor" accessibilityLabel="Return to Main Window" class="rounded px-2 py-1 hover:bg-accent"
+          onPress={() => store.bodyTabs.restore(props.pane.key)}>
+          <Text class="text-xs text-foreground">Return to Main Window</Text>
+        </Button>
+      </View>
+      <EditorGroup pane={props.pane} floating />
     </View>
   );
 }
@@ -420,16 +425,47 @@ export function BodyPane() {
       <If when={findOpen() && store.selectedId() !== null}>
         <FindBar />
       </If>
-      <ResizablePanelGroup class="flex-1" handleClass="bg-border group-hover:bg-primary" handleAccessibilityLabel="Resize node editors">
-        <ResizablePanel minSize={150}>
-          <EditorGroup side={0} />
-        </ResizablePanel>
-        <ResizablePanel minSize={150} visible={store.bodyTabs.split()}>
-          <If when={store.bodyTabs.split()}>
-            <EditorGroup side={1} />
-          </If>
-        </ResizablePanel>
-      </ResizablePanelGroup>
+      <If when={store.selectedId() !== null}>
+        <DockArea
+          class="flex-1 bg-background"
+          compact={false}
+          layout={store.bodyTabs.dock()}
+          onLayoutChange={({ layout }) => store.bodyTabs.rearrange(layout)}
+          onPanelDropOutside={({ panel, screenPoint }) => store.bodyTabs.detach(panel, screenPoint ?? undefined)}
+          tabBarClass="h-8 flex-row items-center border-b border-border bg-muted/40 px-1"
+          tabClass="justify-center px-0.5"
+          handleClass="bg-border group-hover:bg-primary group-active:bg-primary"
+          dropIndicatorClass="border border-primary bg-primary/15"
+          renderTab={(tab) => <BodyDockTab tab={tab} />}
+          renderToolbar={(tab) => <BodyDockToolbar tab={tab} />}
+          renderDragPreview={(tab) => (
+            <View class="rounded-md border border-primary bg-background px-3 py-1">
+              <Text class="text-xs text-foreground">{store.bodyTabs.panel(tab.panel)?.label()}</Text>
+            </View>
+          )}
+          renderPanel={(panel) => <EditorGroup pane={store.bodyTabs.panel(panel.id)!} />}
+        />
+      </If>
+      <If when={store.selectedId() === null}>
+        <View class="flex-1 items-center justify-center">
+          <Text class="text-sm text-muted-foreground">{store.files().length === 0 ? "No outline open" : "No node selected"}</Text>
+        </View>
+      </If>
+      <Each of={store.bodyTabs.floating()} key={(item) => item.key}>
+        {(item) => (
+          <Window id={item().key} parent="main" title={store.bodyTabs.panel(item().key)?.label() ?? "LeoNSH"}
+            defaultSize={{ width: 640, height: 480 }} defaultPosition={item().position}
+            minSize={{ width: 320, height: 200 }} open
+            onOpenChange={({ open }) => {
+              if (!open) store.bodyTabs.restore(item().key);
+            }}
+            onFocusChange={({ focused }) => {
+              if (focused && store.bodyTabs.active() !== item().key) store.bodyTabs.activate(item().key);
+            }}>
+            <FloatingEditor pane={store.bodyTabs.panel(item().key)!} />
+          </Window>
+        )}
+      </Each>
     </View>
   );
 }

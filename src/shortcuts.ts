@@ -131,8 +131,8 @@ export function windowInFront(): WindowRef | null {
 /** The commands that are not about the outline: they run whichever window has the focus. */
 const ANYWHERE: readonly ShortcutName[] = ["showSettings", "showShortcuts"];
 
-export function runsAnywhere(name: ShortcutName) {
-  return ANYWHERE.includes(name);
+export function runsInFront(name: ShortcutName, front: WindowRef | null) {
+  return ANYWHERE.includes(name) || (name === "save" && !!front?.id.startsWith("node-"));
 }
 
 function fire(name: ShortcutName, keystroke: string | undefined) {
@@ -141,7 +141,7 @@ function fire(name: ShortcutName, keystroke: string | undefined) {
     return;
   }
   const front = windowInFront();
-  if (front && !runsAnywhere(name)) {
+  if (front && !runsInFront(name, front)) {
     // The key that closes an outline closes the window in front, as it does everywhere.
     if (name === "closeOutline") front.close();
     return;

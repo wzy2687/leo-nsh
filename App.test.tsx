@@ -1014,3 +1014,60 @@ test("body tabs: move between groups and close others without deleting nodes", a
   expect(app.count("id:body-editor-right")).toBe(0);
   expect(app.texts()).toContain("/New Outline");
 });
+
+test("body tabs: drag to split right and below, then drag between groups", async () => {
+  const app = await openMac();
+  await app.press("id:btn-new");
+  await app.type("id:body-editor", "original");
+  await app.type("id:minibuffer-input", "insert-node Middle\n");
+  await app.type("id:body-editor", "two");
+  await app.type("id:minibuffer-input", "insert-node End\n");
+  await app.type("id:body-editor", "three");
+  async function drag(name: string, dest: string, x: number, y: number) {
+    const src = "label:Edit node " + name;
+    const a = app.layout(src)!;
+    const b = app.layout(dest)!;
+    await app.drag(src, { x: b.x + x * b.width - a.x - a.width / 2, y: b.y + y * b.height - a.y - a.height / 2 });
+  }
+  await drag("Middle", "id:body-editor", 0.9, 0.5);
+  expect(app.value("id:body-editor-right")).toBe("two");
+  await drag("New Outline", "id:body-editor", 0.5, 0.9);
+  expect(app.value("id:body-editor-2")).toBe("two");
+  expect(app.value("id:body-editor-right")).toBe("original");
+  expect(app.layout("id:body-editor-right")!.y > app.layout("id:body-editor")!.y).toBe(true);
+  await drag("End", "id:body-editor-2", 0.5, 0.5);
+  expect(app.count("id:body-tab-1")).toBe(2);
+  expect(app.value("id:body-editor-right")).toBe("three");
+});
+
+test("body tabs: float, edit and return to the main window", async () => {
+  const app = await openMac();
+  await app.press("id:btn-new");
+  await app.type("id:minibuffer-input", "insert-node Notes\n");
+  await app.rightClick("label:Edit node Notes");
+  await app.chooseMenuItem("Float in New Window");
+  await app.waitFor("id:floating-body");
+  await app.type("id:floating-body", "in a window");
+  await app.press("id:dock-editor");
+  expect(app.count("id:floating-body")).toBe(0);
+  expect(app.value("id:body-editor")).toBe("in a window");
+});
+
+test("body tabs: drag outside, save from floating editor and dock on window close", async () => {
+  const app = await openMac();
+  await app.press("id:btn-new");
+  await app.type("id:minibuffer-input", "insert-node Notes\n");
+  await app.type("id:minibuffer-input", "save-as target/float-save-" + Date.now() + "/window.leo\n");
+  await app.waitFor("text:saved: window.leo");
+  await app.drag("label:Edit node Notes", { x: -1200, y: 150 });
+  await app.waitFor("id:floating-body");
+  await app.type("id:floating-body", "dropped");
+  await app.keyboard.press("mod+s");
+  await app.waitUntil(() => !app.texts().includes("Modified"));
+  const id = app.windowIds().find((k) => k.startsWith("node-"))!;
+  await app.window(id).pressClose();
+  await app.waitUntil(() => !app.windowIds().includes(id));
+  await app.type("id:minibuffer-input", "revert\n");
+  await app.press("label:Edit node Notes");
+  expect(app.value("id:body-editor")).toBe("dropped");
+});

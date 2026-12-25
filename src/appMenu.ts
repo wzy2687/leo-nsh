@@ -1,6 +1,6 @@
 import { effect } from "nsh";
 import { Menu, type MenuItem } from "nsh/desktop";
-import { activeInEditor, keysOf, recorderWaits, runShortcut, runsAnywhere, type ShortcutName, windowInFront } from "./shortcuts";
+import { activeInEditor, keysOf, recorderWaits, runShortcut, runsInFront, type ShortcutName, windowInFront } from "./shortcuts";
 import { displayName, store } from "./store";
 
 const separator: MenuItem = { type: "separator" };
@@ -19,7 +19,7 @@ function command(label: string, name: ShortcutName, disabled = false): MenuItem 
   // `runShortcut` hands the key to the recorder instead of running the command.
   if (recording) return { label, shortcut: keys, when, onSelect };
   // With another window in front the outline's commands are dimmed, and have no key.
-  if (away && !runsAnywhere(name)) return { label, disabled: true };
+  if (away && !runsInFront(name, windowInFront())) return { label, disabled: true };
   return { label, shortcut: keys, when, disabled, onSelect };
 }
 
@@ -73,7 +73,7 @@ function build(): MenuItem[] {
           ),
         },
         separator,
-        command("Save", "save", idle || !store.changed()),
+        command("Save", "save", !store.changed()),
         command("Save As…", "saveAs", idle),
         leo("Revert to Saved", "revert", idle),
         separator,

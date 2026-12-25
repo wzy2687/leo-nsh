@@ -1,7 +1,7 @@
 import { colorScheme, computed, effect, openUrl, signal, type Signal, Storage, untracked } from "nsh";
 import { AlertDialog, type TreeItem } from "nsh/base";
 import { LeoEngine, NativeDialogs } from "leonsh-native";
-import { BodyTabs, type BodySession, type Side } from "./bodyTabs";
+import { BodyTabs, type BodySession } from "./bodyTabs";
 import { settings } from "./settings";
 import type {
   ExternalChangesDto,
@@ -302,12 +302,13 @@ export class LeoStore {
     this.previewOpen.update((open) => !open);
   }
 
-  editBody(side: Side, session: BodySession, value: string) {
+  editBody(session: BodySession, value: string) {
     // Ignore late callbacks from an editor removed by a tab or file switch.
     const tabs = this.bodyTabs;
-    if (tabs.panes[side].session() !== session) return;
-    if (tabs.active() !== side && !tabs.activate(side, session.tab.gnx, false)) return;
-    if (tabs.panes[side].session() !== session || this.state().selectedGnx !== session.tab.gnx) return;
+    const tab = session.tab;
+    if (tabs.panel(tab.key) !== tab || tab.session() !== session) return;
+    if (tabs.active() !== tab.key && !tabs.activate(tab.key, false)) return;
+    if (tab.session() !== session || this.state().selectedGnx !== tab.gnx) return;
     session.text = value;
     this.lastBodyEdit = Date.now();
     this.engine.setBody(value);
