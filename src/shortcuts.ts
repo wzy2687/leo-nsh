@@ -54,6 +54,8 @@ export const defaultShortcuts = {
   focusFind: ["mod+alt+f"],
   focusMinibuffer: ["alt+x"],
 
+  toggleWordWrap: ["alt+z"],
+
   // In-body find
   findInBody: ["mod+f"],
   findNext: ["mod+g"],
@@ -82,9 +84,10 @@ export function isCustomShortcut(name: ShortcutName): boolean {
   return settings.shortcutOverrides()[name] !== undefined;
 }
 
-function everywhere(keystroke: string) {
+export function activeInEditor(name: ShortcutName, keystroke: string) {
+  // The editor consumes Alt+letter combinations before ordinary key bindings.
   const keys = keystroke.split("+");
-  return keys.includes("ctrl") || keys.includes("mod");
+  return keys.includes("ctrl") || keys.includes("mod") || (name === "toggleWordWrap" && keys.includes("alt"));
 }
 
 const handlers: Partial<Record<ShortcutName, () => void>> = {};
@@ -153,7 +156,7 @@ export function bindShortcut(name: ShortcutName, handler: () => void) {
     const offs: (() => void)[] = [];
     for (const keystroke of keysOf(name)) {
       try {
-        offs.push(keymap.bind(keystroke, () => fire(name, keystroke), everywhere(keystroke) ? { when: "always" } : undefined));
+        offs.push(keymap.bind(keystroke, () => fire(name, keystroke), activeInEditor(name, keystroke) ? { when: "always" } : undefined));
       } catch {
         // A keystroke that does not read, or one the system keeps: it stays unbound.
       }
@@ -309,6 +312,7 @@ export const shortcutGroups: { title: string; note?: string; items: { name: Shor
     title: "Body",
     note: "Copy, cut, paste, undo, comment (⌘/), move lines (⌥↑ ⌥↓) and code-editor keys work in the body; right-click lists them.",
     items: [
+      { name: "toggleWordWrap", does: "Toggle word wrap" },
       { name: "findInBody", does: "Find and replace in the body" },
       { name: "findNext", does: "Next match" },
       { name: "findPrevious", does: "Previous match" },

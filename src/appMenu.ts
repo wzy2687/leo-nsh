@@ -1,6 +1,6 @@
 import { effect } from "nsh";
 import { Menu, type MenuItem } from "nsh/desktop";
-import { keysOf, recorderWaits, runShortcut, runsAnywhere, type ShortcutName, windowInFront } from "./shortcuts";
+import { activeInEditor, keysOf, recorderWaits, runShortcut, runsAnywhere, type ShortcutName, windowInFront } from "./shortcuts";
 import { displayName, store } from "./store";
 
 const separator: MenuItem = { type: "separator" };
@@ -12,7 +12,7 @@ let recording = false;
 
 function command(label: string, name: ShortcutName, disabled = false): MenuItem {
   const keys: string | undefined = keysOf(name)[0];
-  const when = keys && /(^|\+)(ctrl|mod)(\+|$)/.test(keys) ? "always" : "auto";
+  const when = keys && activeInEditor(name, keys) ? "always" : "auto";
   const onSelect = () => runShortcut(name);
   // While a key is recorded every item is on: a dimmed item keeps its key to itself, and the
   // key of a command that cannot run just now (Save, with nothing to save) could not be taken.
@@ -25,6 +25,15 @@ function command(label: string, name: ShortcutName, disabled = false): MenuItem 
 
 function leo(label: string, action: string, disabled = false): MenuItem {
   return { label, disabled, onSelect: () => store.run(action) };
+}
+
+export function wordWrapMenuItem(): MenuItem {
+  const source = store.bodyWrapSource();
+  const label = source ? `Word Wrap (${source})` : "Word Wrap";
+  return {
+    ...command(label, "toggleWordWrap", !store.selectedId() || !!source),
+    checked: store.bodyWrap(),
+  };
 }
 
 function build(): MenuItem[] {
@@ -201,6 +210,7 @@ function build(): MenuItem[] {
         command("Toggle Outline / Body Focus", "toggleActivePane"),
         command("Outline", "focusOutline"),
         command("Body", "focusBody"),
+        wordWrapMenuItem(),
         {
           label: "Preview",
           checked: store.previewOpen(),

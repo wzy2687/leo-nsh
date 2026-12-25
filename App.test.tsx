@@ -370,6 +370,49 @@ async function openMac(storage?: Record<string, string>) {
   return app;
 }
 
+test("word wrap reflows long Chinese text without editing it or moving the caret", async () => {
+  const app = await open("./TestApp.tsx", { platform: "windows", width: 1000, height: 680 });
+  await app.type("id:minibuffer-input", "new-outline\n");
+  const text = "正文测试" + "长行测试".repeat(59);
+  const rows = () => app.texts().filter((t) => t.includes("长行")).length;
+  await app.paste("id:body-editor", { text });
+  expect(rows()).toBe(1);
+  await app.keyboard.press("alt+z");
+  await app.waitUntil(() => rows() > 1);
+  expect(app.texts()).toContain("Ln 1, Col 241");
+  expect(app.value("id:body-editor")).toBe(text);
+  expect(storedSettings(app).values?.body_pane_wraps).toBe(true);
+  const wideRows = rows();
+  await app.setViewport(780, 680);
+  await app.waitUntil(() => rows() > wideRows);
+  await app.rightClick("text:" + app.texts().find((t) => t.startsWith("正文测试"))!);
+  await app.chooseMenuItem("Word Wrap");
+  await app.waitUntil(() => rows() === 1);
+  expect(app.value("id:body-editor")).toBe(text);
+  await app.press("id:btn-settings");
+  await app.type("id:settings-search", "自动折行");
+  await app.press("id:set-body_pane_wraps");
+  await app.window("settings").pressClose();
+  await app.waitUntil(() => rows() > 1);
+  expect(app.value("id:body-editor")).toBe(text);
+});
+
+test("a node's wrap directive takes precedence over the personal setting", async () => {
+  const app = await openMac();
+  await app.type("id:minibuffer-input", "new-outline\n");
+  const text = "@wrap\n" + "longword".repeat(50);
+  await app.paste("id:body-editor", { text });
+  await app.waitUntil(() => app.texts().filter((t) => t.includes("longword")).length > 1);
+  await app.keyboard.press("alt+z");
+  expect(storedSettings(app).values ?? {}).toEqual({});
+  await app.press("id:btn-settings");
+  await app.press("id:settings-page-editor");
+  await app.waitFor("id:wrap-source");
+  expect(app.texts()).toContain("The current node follows @wrap.");
+  await app.window("settings").pressClose();
+  expect(app.value("id:body-editor")).toBe(text);
+});
+
 test("settings: appearance, theme and accent change the look at once and are kept", async () => {
   const app = await openMac();
   const before = app.viewStyle("id:workbench")?.backgroundColor;

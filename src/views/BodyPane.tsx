@@ -14,6 +14,7 @@ import chevronDown from "../../assets/icons/chevron-down.svg";
 import chevronUp from "../../assets/icons/chevron-up.svg";
 import close from "../../assets/icons/close.svg";
 import search from "../../assets/icons/search.svg";
+import { wordWrapMenuItem } from "../appMenu";
 import { editorFontFamily, settings } from "../settings";
 import { bindShortcut, shortcutKeys, shortcutLabel } from "../shortcuts";
 import { type BodySession, store } from "../store";
@@ -180,6 +181,7 @@ function showBodyMenu(at: { x: number; y: number }) {
       item("Select Next Occurrence", "selectNextOccurrence", "mod+d"),
       item("Select All Occurrences", "selectAllOccurrences", "mod+shift+l"),
       { type: "separator" },
+      wordWrapMenuItem(),
       item("Toggle Comment", "toggleComment", "mod+/"),
       item("Indent", "indent", "mod+]"),
       item("Outdent", "outdent", "mod+["),
@@ -338,6 +340,7 @@ export function BodyPane() {
     pending = null;
   };
   cleanup(rest);
+  bindShortcut("toggleWordWrap", () => store.toggleWordWrap());
   bindShortcut("findInBody", () => void openFind());
   bindShortcut("findNext", () => findStep("findNext"));
   bindShortcut("findPrevious", () => findStep("findPrevious"));

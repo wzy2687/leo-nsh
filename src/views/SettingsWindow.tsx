@@ -247,6 +247,7 @@ function ResetButton(props: { label: string; shown: boolean; onPress: () => void
 function SettingRow(props: { def: SettingDef; first: boolean }) {
   const def = props.def;
   const fromOutline = () => settings.outlineValue(def.key);
+  const directive = () => def.key === "body_pane_wraps" ? store.state().selectedWrapDirective : null;
   return (
     <View testID={`setting-${def.key}`} class="min-h-11 flex-row items-center gap-3 px-3 py-2" classList={{ "border-t border-border": !props.first }}>
       <View class="flex-1 gap-0.5">
@@ -254,7 +255,12 @@ function SettingRow(props: { def: SettingDef; first: boolean }) {
         <If when={!!def.help}>
           <Text class="text-xs text-muted-foreground">{def.help}</Text>
         </If>
-        <If when={fromOutline() !== undefined}>
+        <If when={!!directive()}>
+          <Text testID="wrap-source" class="text-xs text-primary">
+            {`The current node follows ${directive()}.`}
+          </Text>
+        </If>
+        <If when={fromOutline() !== undefined && !directive()}>
           <Text testID={`outline-says-${def.key}`} class="text-xs text-primary">
             {`This outline's @settings set ${def.key} = ${String(fromOutline())}, which wins here.`}
           </Text>
@@ -791,7 +797,8 @@ function GroupPage(props: { group: SettingGroup }) {
 
 function matches(def: SettingDef, q: string): boolean {
   const text = `${def.label} ${def.key} ${def.key.replace(/_/g, " ")} ${def.help ?? ""}`.toLowerCase();
-  return q.split(/\s+/).every((word) => text.includes(word));
+  const aliases = def.key === "body_pane_wraps" ? " soft wrap body-pane-wraps 自动换行 自动折行" : "";
+  return q.split(/\s+/).every((word) => (text + aliases).includes(word));
 }
 
 function SearchResults() {

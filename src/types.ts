@@ -69,6 +69,7 @@ export interface WorkspaceStateDto {
   selectedLanguage: string;
   selectedTabWidth: number;
   selectedWrap: boolean;
+  selectedWrapDirective: "@wrap" | "@nowrap" | null;
   selectedIsClone: boolean;
   selectedIsMarked: boolean;
   selectedIsDirty: boolean;

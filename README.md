@@ -169,11 +169,13 @@ With `@on-save1`, export runs before the outline write and an export error stops
 Settings open with ⌘, (the gear in the toolbar, the app menu, or `show-settings` in the minibuffer). Changes apply at once and are kept between launches.
 
 - **Appearance**: follow the system, light or dark; eleven themes, each with a light and a dark side (Neutral, Leo, Solarized, Nord, GitHub, Gruvbox, Dracula, One, Catppuccin, Tokyo Night, High Contrast); an accent color; and each color of the theme one by one. A theme pasted from shadcn/ui or tweakcn (the `cssVars` JSON, or CSS with `:root` and `.dark`) is added to the list.
-- **Editor**: font, size, line height, line numbers, wrapping, tab width, default language, highlighting, guides, folding, whitespace, rulers, bracket closing, indentation.
+- **Editor** includes word wrap, font, size, line height, line numbers, tab width, default language, highlighting, guides, folding, whitespace, rulers, bracket closing and indentation.
 - **Outline**: headline size, row height, indentation, icon boxes.
 - **Files and scripts**: reopening the last session, asking about files changed outside, the Leo ID of new nodes, the Python program for `@language python`.
 - **Shortcuts**: press + on a command and then the keys; × removes one; every command goes back to its default.
 - **As JSON**: everything that was changed, to edit by hand or carry to another machine.
+
+Use **Settings → Editor → Word wrap**, **View → Word Wrap**, the body context menu or **Alt + Z** to wrap long lines at the editor edge. Resizing the body or opening Preview reflows the display without changing the saved text. The switch updates `@bool body_pane_wraps`. A document's own `@settings` overrides that preference. A nearer `@wrap` or `@nowrap` on a node or ancestor wins, with the headline checked before the body. When an override applies, the menu shows its source and you can still set the personal default in Settings.
 
 The Settings window writes directly to `myLeoSettings.leo`. A document's own `@settings` takes priority while that document is active. Personal settings come next, followed by the built-in defaults.
 
@@ -228,6 +230,7 @@ nsh check
 | Move Node (Up/Down/Left/Right) | `Alt + Arrow Keys` |
 | Toggle Mark | `Cmd/Ctrl + Shift + M` |
 | Find & Clone-Find | `Cmd/Ctrl + F` |
+| Toggle word wrap | `Alt + Z` |
 | Execute Script (JS/TS) | `Cmd/Ctrl + B` |
 | Open / Save `.leo` | `Cmd/Ctrl + O` / `Cmd/Ctrl + S` |
 

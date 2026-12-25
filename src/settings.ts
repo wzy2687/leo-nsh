@@ -59,11 +59,11 @@ export const SETTINGS: SettingDef[] = [
   { key: "accent_color", kind: "color", default: "", group: "appearance", label: "Accent color", hidden: true },
 
   // Editor
+  { key: "body_pane_wraps", kind: "bool", default: false, group: "editor", label: "Word wrap", help: "Wrap long lines to the body width without inserting line breaks. @wrap and @nowrap override this setting." },
   { key: "editor_font_family", kind: "string", default: "", group: "editor", label: "Font", help: "A font installed on this machine, such as Menlo, JetBrains Mono or Fira Code. Empty: Menlo on macOS, elsewhere the system's monospaced font.", placeholder: "Default monospaced" },
   { key: "editor_font_size", kind: "int", default: 13, min: 8, max: 40, group: "editor", label: "Font size", help: "In points." },
   { key: "editor_line_height", kind: "float", default: 1.55, min: 1, max: 3, step: 0.05, group: "editor", label: "Line height", help: "As a multiple of the font size." },
   { key: "editor_line_numbers", kind: "bool", default: true, group: "editor", label: "Line numbers" },
-  { key: "body_pane_wraps", kind: "bool", default: false, group: "editor", label: "Wrap long lines", help: "Leo's body_pane_wraps. @wrap and @nowrap in a node win." },
   { key: "tab_width", kind: "int", default: -4, min: -16, max: 16, group: "editor", label: "Tab width", help: "Leo's tab_width. Negative: indent with that many spaces. Positive: indent with tabs of that width. @tabwidth in a node wins." },
   {
     key: "target_language", kind: "choice", default: "", group: "editor", label: "Default language",

@@ -2,6 +2,8 @@
 
 按 **Alt + X** 聚焦窗口底部的 Minibuffer，输入命令名的一部分，例如 `clone`、`save` 或 `to_`。用 ↑ ↓ 选择，Tab 补全，Enter 执行，Esc 退出。按 **F1** 查看快捷键。
 
+正文长行可用 **Alt + Z** 切换自动折行，也可以在 **Settings → Editor → Word wrap** 设置。折行只改变显示，不会插入换行符。节点或祖先上的 `@wrap` 和 `@nowrap` 优先于个人设置。
+
 - [用内置命令导出 Markdown](#用内置命令导出-markdown)
 - [查找和定制脚本命令](#查找和定制脚本命令)
 - [保存事件](#保存事件)

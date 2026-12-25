@@ -1536,20 +1536,26 @@ impl Outline {
         self.parse_settings().tab_width.unwrap_or(-4)
     }
 
-    /// Detects `@wrap` / `@nowrap` up the ancestor chain (falling back to `@settings` -> `@bool body_pane_wraps`).
-    pub fn detect_wrap(&self, pos: &[usize]) -> bool {
+    /// Leo's getWrap checks each position before its ancestors, headline before body.
+    /// Return the controlling directive so the UI can explain a locked preference.
+    pub fn detect_wrap(&self, pos: &[usize]) -> (bool, Option<&'static str>) {
         for depth in (1..=pos.len()).rev() {
             if let Some(node) = self.node_at(&pos[..depth]) {
-                for line in node.body.lines() {
-                    match line.trim() {
-                        "@wrap" => return true,
-                        "@nowrap" => return false,
-                        _ => {}
+                for text in [&node.headline, &node.body] {
+                    if !text.contains('@') { continue; }
+                    let mut nowrap = false;
+                    for line in text.lines() {
+                        match line.split_whitespace().next() {
+                            Some("@wrap") => return (true, Some("@wrap")),
+                            Some("@nowrap") => nowrap = true,
+                            _ => {}
+                        }
                     }
+                    if nowrap { return (false, Some("@nowrap")); }
                 }
             }
         }
-        self.parse_settings().body_pane_wraps.unwrap_or(false)
+        (self.parse_settings().body_pane_wraps.unwrap_or(false), None)
     }
 
     /// Returns the visible positions in pre-order, respecting each row's expansion and the hoist.
@@ -2217,13 +2223,30 @@ mod tests {
         o.defaults.take("body-pane-wraps", "true");
         o.defaults.take("target_language", "rust");
         assert_eq!(o.detect_tabwidth(&node), 2);
-        assert!(o.detect_wrap(&node));
+        assert_eq!(o.detect_wrap(&node), (true, None));
         assert_eq!(o.detect_language(&node), "rust");
 
         // The outline's own setting wins over the user's.
         o.insert_child(&[0], "@int tab_width = -3").unwrap();
         let node = o.find_position_of_gnx(&o.gnx_at(&node).map(str::to_string).unwrap_or_default()).unwrap_or(node);
         assert_eq!(o.detect_tabwidth(&node), -3);
+    }
+
+    #[test]
+    fn wrap_directives_follow_the_current_position_and_leave_the_default_alone() {
+        let mut o = Outline::new_empty();
+        o.defaults.take("body-pane-wraps", "true");
+        o.set_body(&[0], "@nowrap\nparent".into()).unwrap();
+        let child = o.insert_child(&[0], "child").unwrap();
+        assert_eq!(o.detect_wrap(&child), (false, Some("@nowrap")));
+        o.set_body(&child, "@wrap\nlong line".into()).unwrap();
+        assert_eq!(o.detect_wrap(&child), (true, Some("@wrap")));
+        o.set_headline(&child, "@nowrap code".into()).unwrap();
+        assert_eq!(o.detect_wrap(&child), (false, Some("@nowrap")));
+        o.set_headline(&child, "@wrapper".into()).unwrap();
+        o.set_body(&child, "inline @nowrap".into()).unwrap();
+        o.set_body(&[0], String::new()).unwrap();
+        assert_eq!(o.detect_wrap(&child), (true, None));
     }
 
     #[test]
@@ -2235,7 +2258,7 @@ mod tests {
         o.insert_child(&[0], "@int tab_width = -2").unwrap();
         let node = o.insert_node(&[0], "Plain Node").unwrap();
         assert_eq!(o.detect_language(&node), "python");
-        assert!(o.detect_wrap(&node));
+        assert_eq!(o.detect_wrap(&node), (true, None));
         assert_eq!(o.detect_tabwidth(&node), -2);
     }
 

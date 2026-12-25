@@ -140,6 +140,7 @@ export class LeoStore {
   readonly bodyLanguage;
   readonly bodyTabWidth;
   readonly bodyWrap;
+  readonly bodyWrapSource;
   readonly hoistDepth;
   readonly hoistLabel;
   readonly scriptButtons;
@@ -180,6 +181,8 @@ export class LeoStore {
     });
     this.bodyTabWidth = computed(() => this.state().selectedTabWidth);
     this.bodyWrap = computed(() => this.state().selectedWrap);
+    this.bodyWrapSource = computed(() => this.state().selectedWrapDirective ??
+      (settings.outlineValue("body_pane_wraps") !== undefined ? "@settings" : null));
     this.hoistDepth = computed(() => this.state().hoistDepth);
     this.hoistLabel = computed(() => this.state().hoistLabel);
     this.scriptButtons = computed(() => this.state().scriptButtons);
@@ -315,6 +318,11 @@ export class LeoStore {
     // The Nav tab's results are of the outline they were found in: another one has none of them.
     const active = next.files.find((f) => f.active)?.id ?? null;
     if (this.navFile !== null && this.navFile !== active) this.clearNav();
+  }
+
+  toggleWordWrap() {
+    if (this.bodyWrapSource() || this.selectedId() === null) return;
+    if (!settings.set("body_pane_wraps", !this.bodyWrap())) this.settingsOpen.set(true);
   }
 
   togglePreview() {

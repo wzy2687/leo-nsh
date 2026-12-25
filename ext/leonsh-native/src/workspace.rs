@@ -101,6 +101,7 @@ pub struct WorkspaceStateDto {
     pub selected_language: String,
     pub selected_tab_width: i32,
     pub selected_wrap: bool,
+    pub selected_wrap_directive: Option<&'static str>,
     pub selected_is_clone: bool,
     pub selected_is_marked: bool,
     pub selected_is_dirty: bool,
@@ -1075,7 +1076,7 @@ impl Workspace {
             let selected_path = doc.outline.breadcrumb_path(&doc.outline.selected);
             let selected_language = doc.outline.detect_language(&doc.outline.selected);
             let selected_tab_width = doc.outline.detect_tabwidth(&doc.outline.selected);
-            let selected_wrap = doc.outline.detect_wrap(&doc.outline.selected);
+            let (selected_wrap, selected_wrap_directive) = doc.outline.detect_wrap(&doc.outline.selected);
             let hoist_label = doc
                 .outline
                 .hoist_stack
@@ -1099,6 +1100,7 @@ impl Workspace {
                 selected_language,
                 selected_tab_width,
                 selected_wrap,
+                selected_wrap_directive,
                 selected_is_clone: is_clone,
                 selected_is_marked: is_marked,
                 selected_is_dirty: is_dirty,
@@ -1142,6 +1144,7 @@ impl Workspace {
                 selected_language: "plain".to_string(),
                 selected_tab_width: -4,
                 selected_wrap: false,
+                selected_wrap_directive: None,
                 selected_is_clone: false,
                 selected_is_marked: false,
                 selected_is_dirty: false,
