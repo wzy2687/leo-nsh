@@ -1,4 +1,5 @@
-import { computed, signal, type Point } from "nsh";
+import { computed, signal, Storage, type Point, type Size } from "nsh";
+import { decodeLayout, encodeLayout, type FloatingPanel } from "./editorLayout";
 import type { DockAreaLayout, DockNode, EditorSelection } from "nsh/base";
 import type { LeoStore } from "./store";
 import type { WorkspaceStateDto } from "./types";
@@ -24,6 +25,7 @@ export interface BodySession {
 
 export class BodyTab {
   readonly session = signal<BodySession | null>(null);
+  readonly lastEdit = signal(0);
   readonly language = signal<string | null>(null);
   readonly wrap = signal(false);
   readonly tabWidth = signal(-4);
@@ -54,12 +56,18 @@ export class BodyTab {
 }
 
 type Group = Extract<DockNode, { type: "tabs" }>;
-type Floating = { key: string; position?: Point };
+interface LayoutCache {
+  path: string | null;
+  key: string;
+  last: string;
+  loading: boolean;
+}
 interface Layout {
   dock: DockAreaLayout;
   tabs: Map<string, BodyTab>;
   active: string;
-  floating: Floating[];
+  floating: FloatingPanel[];
+  cache?: LayoutCache;
 }
 
 function groups(node: DockNode): Group[] {
@@ -102,7 +110,9 @@ export class BodyTabs {
   readonly active = signal("");
   readonly groupCount = computed(() => groups(this.dock().center).length);
   readonly split = computed(() => this.groupCount() > 1);
-  readonly floating = signal<Floating[]>([]);
+  readonly floating = signal<FloatingPanel[]>([]);
+  private resizeTimer?: ReturnType<typeof setTimeout>;
+  private writes = new Set<Promise<void>>();
   private layouts = new Map<number, Layout>();
   private layout?: Layout;
   private serial = 0;
@@ -122,6 +132,98 @@ export class BodyTabs {
   private remove(layout: Layout, keep: (key: string) => boolean) {
     const center = prune(layout.dock.center, keep, true);
     layout.dock = center ? { center } : row([]);
+  }
+
+  private track(layout: Layout, path: string | null) {
+    if (!layout.cache || layout.cache.path !== path) {
+      const full = this.store.engine.editorLayoutPath();
+      const firstOpen = !layout.cache;
+      const key = full ? "leonsh:editor-layout:v1:" + full : "";
+      const cache = { path, key, last: "", loading: firstOpen && !!key };
+      layout.cache = cache;
+      if (cache.loading) {
+        cache.last = encodeLayout(layout);
+        void this.load(layout, cache);
+        return;
+      }
+      // Save As keeps the layout in memory and starts a separate history at the new path.
+    }
+    this.remember(layout);
+  }
+
+  private async load(layout: Layout, cache: LayoutCache) {
+    const raw = await Storage.getItem(cache.key).catch(() => null);
+    if (!cache.loading || layout.cache !== cache) return;
+    cache.loading = false;
+    if (layout !== this.layout) {
+      // If the user switched away during the read, retry on first display.
+      layout.cache = undefined;
+      return;
+    }
+    if (!raw) return;
+    const restored: Layout = { dock: row([]), tabs: new Map(), active: "", floating: [], cache };
+    try {
+      Object.assign(restored, decodeLayout(raw, (gnx, id) => {
+        const tab = this.add(restored, gnx);
+        tab.id = id;
+        return tab.key;
+      }));
+    } catch {
+      return; // A damaged local preference must never prevent opening the outline.
+    }
+    this.resolve(restored);
+    if (!restored.tabs.size) return;
+    const first = groups(restored.dock.center)[0];
+    if (!first.panels.length) first.panels.push(restored.floating.shift()!.key);
+    const key = restored.tabs.has(restored.active) ? restored.active : current(first);
+    const tab = restored.tabs.get(key)!;
+    const file = this.store.state().activeFileId;
+    if (file === null || !this.store.engine.selectBodyTab(tab.id, tab.gnx)) return;
+    restored.active = key;
+    this.layouts.set(file, restored);
+    cache.last = encodeLayout(restored);
+    this.store.refresh(true);
+  }
+
+  private remember(layout: Layout) {
+    const cache = layout.cache;
+    if (!cache?.key) return;
+    const text = encodeLayout(layout);
+    if (text === cache.last) return;
+    cache.loading = false; // A late read must not replace tabs the user has just opened.
+    cache.last = text;
+    const write = Storage.setItem(cache.key, text).catch(() => {
+      if (cache.last === text) cache.last = "";
+    });
+    this.writes.add(write);
+    void write.then(() => this.writes.delete(write));
+  }
+
+  private resized(layout: Layout) {
+    if (!layout.cache?.key) return;
+    if (this.resizeTimer) clearTimeout(this.resizeTimer);
+    this.resizeTimer = setTimeout(() => {
+      this.resizeTimer = undefined;
+      this.remember(layout);
+    }, 200);
+  }
+
+  windowBounds(key: string, position: Point, size: Size) {
+    const layout = this.layout;
+    const panel = layout?.floating.find((f) => f.key === key);
+    if (!layout || !panel) return;
+    panel.position = position;
+    panel.size = size;
+    this.resized(layout);
+  }
+
+  async flush() {
+    if (this.resizeTimer) {
+      clearTimeout(this.resizeTimer);
+      this.resizeTimer = undefined;
+      if (this.layout) this.remember(this.layout);
+    }
+    await Promise.all(this.writes);
   }
 
   private resolve(layout: Layout) {
@@ -170,6 +272,7 @@ export class BodyTabs {
   sync(state: WorkspaceStateDto, { typing = false, reset = false } = {}) {
     const file = state.activeFileId;
     if (!typing) {
+      if (this.layout && (file === null || this.layouts.get(file) !== this.layout)) void this.flush();
       for (const id of this.layouts.keys()) {
         if (!state.files.some((f) => f.id === id)) this.layouts.delete(id);
       }
@@ -184,6 +287,7 @@ export class BodyTabs {
     const layout: Layout = this.layouts.get(file) ?? { active: "", dock: row([]), tabs: new Map(), floating: [] };
     this.layouts.set(file, layout);
     this.layout = layout;
+    if (typing && layout.cache?.loading) layout.cache.loading = false;
     if (!typing) {
       this.resolve(layout);
       this.select(layout, state);
@@ -210,6 +314,7 @@ export class BodyTabs {
     this.active.set(layout.active);
     this.dock.set(layout.dock);
     this.floating.set(layout.floating);
+    if (!typing) this.track(layout, state.filePath);
   }
 
   activate(key: string, focus = true) {
@@ -248,7 +353,10 @@ export class BodyTabs {
     layout.dock = dock;
     if (target) this.activate(current(target));
     else if (old.length !== next.length) this.store.refresh();
-    else this.dock.set(dock);
+    else {
+      this.dock.set(dock);
+      this.resized(layout);
+    }
   }
 
   close(key: string, others = false) {

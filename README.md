@@ -27,7 +27,9 @@ Thank you to the **[NSH (Native Shell)](https://github.com/longbridge/nsh)** tea
 
 ## Node tabs and side-by-side editing
 
-Select a node in the outline to open its body in a tab. Selecting it again, including through a clone, reuses that tab. Each open outline keeps its own tabs and split during the session.
+Select a node in the outline to open its body in a tab. Selecting it again, including through a clone, reuses that tab. LeoNSH remembers the tab order, selected nodes, nested splits, pane sizes and floating editors locally for each saved file. Reopening the same path restores its layout, even when startup session restore is off. Save As starts a separate layout for the new path.
+
+Layout changes leave the outline file untouched. The cache stores node identifiers and positions, with no body text. LeoNSH follows moved nodes by GNX and skips missing nodes.
 
 Drag a node tab to the left, right, top or bottom edge of an editor to split it. Repeat inside any group to nest splits. Drop in the center to join a group, or on its tab bar to choose the order. Drag a divider to resize. The split button and the tab's **Split Right** and **Split Down** menus also work with a single tab, showing a second view of the same node until you select another. **View → Merge Editor Groups** brings the docked tabs together.
 

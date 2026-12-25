@@ -259,7 +259,8 @@ function BodyEditor(props: { shown: Shown; floating?: boolean }) {
     if (active()) caret(session.tab.selections);
   });
   let disposed = false;
-  requestAnimationFrame(() => {
+  // Restore the caret after refs attach, before the next input event.
+  void Promise.resolve().then(() => {
     if (disposed || !current()) return;
     if (selections?.length) editor?.setSelections(selections);
     if (focus && active()) editor?.focus();
@@ -368,16 +369,19 @@ function EditorGroup(props: { pane: BodyTab; floating?: boolean }) {
     } else if (!now || now.session !== current) {
       shown.set({ session: current, text: current.text, language, look, selections: current.tab.selections });
     } else if (now.language !== language || now.look !== look) {
+      // Rebuilding while typing can discard changes still in flight from the native editor.
+      // Track edits only while a rebuild is pending and wait for a pause in this tab.
+      const lastEdit = pane.lastEdit();
       pending = setTimeout(async () => {
         const selections = await editors.get(pane.key)?.selections();
-        if (pane.session() !== current || pane.language() !== language || editorLook() !== look) return;
+        if (pane.lastEdit() !== lastEdit || pane.session() !== current || pane.language() !== language || editorLook() !== look) return;
         shown.set({
           session: current,
           text: current.text,
           language,
           look,
           selections,
-          focus: store.bodyTabs.active() === pane.key && Date.now() - store.lastBodyEdit < TYPING_MS,
+          focus: store.bodyTabs.active() === pane.key && Date.now() - lastEdit < TYPING_MS,
         });
       }, LANGUAGE_PAUSE_MS);
     }
@@ -417,7 +421,12 @@ export function BodyPane() {
     const req = store.bodyFocusRequests();
     if (req === handled) return;
     handled = req;
-    requestAnimationFrame(() => activeEditor()?.focus());
+    const key = untracked(store.bodyTabs.active);
+    void Promise.resolve().then(() => {
+      if (store.bodyFocusRequests() === req && store.bodyTabs.active() === key && store.editingId() === null) {
+        activeEditor()?.focus();
+      }
+    });
   });
 
   return (
@@ -454,7 +463,13 @@ export function BodyPane() {
       <Each of={store.bodyTabs.floating()} key={(item) => item.key}>
         {(item) => (
           <Window id={item().key} parent="main" title={store.bodyTabs.panel(item().key)?.label() ?? "LeoNSH"}
-            defaultSize={{ width: 640, height: 480 }} defaultPosition={item().position}
+            defaultSize={item().size ?? { width: 640, height: 480 }} defaultPosition={item().position}
+            onBoundsChange={({ bounds }) => {
+              const state = Window.get(item().key)?.state();
+              if (state && !state.minimized && state.mode === "normal") {
+                store.bodyTabs.windowBounds(item().key, bounds.origin, state.contentBounds.size);
+              }
+            }}
             minSize={{ width: 320, height: 200 }} open
             onOpenChange={({ open }) => {
               if (!open) store.bodyTabs.restore(item().key);

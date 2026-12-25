@@ -114,7 +114,6 @@ export class LeoStore {
 
   readonly bodyTabs = new BodyTabs(this);
   private checkingExternal = false;
-  lastBodyEdit = 0;
 
   // Derived accessors
   readonly files;
@@ -310,7 +309,7 @@ export class LeoStore {
     if (tabs.active() !== tab.key && !tabs.activate(tab.key, false)) return;
     if (tab.session() !== session || this.state().selectedGnx !== tab.gnx) return;
     session.text = value;
-    this.lastBodyEdit = Date.now();
+    tab.lastEdit.set(Date.now());
     this.engine.setBody(value);
     const next = JSON.parse(this.engine.stateJson()) as WorkspaceStateDto;
     settings.setOutlineSettings(next.outlineSettings ?? {});
@@ -600,7 +599,10 @@ export class LeoStore {
    */
   confirmLeaving(): Promise<boolean> {
     // One round of questions at a time, whoever asks (the window's close button, Quit).
-    this.leaving ??= this.askAboutUnsaved().finally(() => {
+    this.leaving ??= this.askAboutUnsaved().then(async (ok) => {
+      if (ok) await this.bodyTabs.flush();
+      return ok;
+    }).finally(() => {
       this.leaving = null;
     });
     return this.leaving;

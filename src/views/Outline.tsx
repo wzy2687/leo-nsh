@@ -122,7 +122,10 @@ export function Outline() {
     const req = store.outlineFocusRequests();
     if (req === handled) return;
     handled = req;
-    requestAnimationFrame(() => tree?.focus());
+    requestAnimationFrame(() => {
+      // A new headline editor may already have taken focus since the last rename.
+      if (store.editingId() === null && store.outlineFocusRequests() === req) tree?.focus();
+    });
   });
 
   return (

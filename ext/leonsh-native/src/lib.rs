@@ -81,6 +81,19 @@ impl LeoEngine {
         serde_json::to_string(&self.ws.state_dto()).unwrap_or_else(|_| "{}".to_string())
     }
 
+    /// Stable local identity for editor layouts. A display name alone (demo or untitled)
+    /// never gives an outline a persistent layout.
+    pub fn editor_layout_path(&self) -> String {
+        let Some(path) = self.ws.active_doc().and_then(|doc| doc.outline.file_path.as_deref()) else {
+            return String::new();
+        };
+        let Ok(full) = std::fs::canonicalize(path).or_else(|_| std::path::absolute(path)) else {
+            return String::new();
+        };
+        let path = full.to_string_lossy();
+        if cfg!(windows) { path.to_lowercase() } else { path.into_owned() }
+    }
+
     /// Resolve only open tabs, including nodes hidden under collapsed ancestors.
     /// Paths can change after a move, so never trust a path without its GNX.
     pub fn body_tabs_json(&self, positions: String) -> String {
