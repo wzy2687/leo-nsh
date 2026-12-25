@@ -77,9 +77,12 @@ fn node_at_path_segments(node: &VNode) -> Vec<String> {
 /// 2. All `@path <dir>` directives along the ancestor chain down to `pos`
 /// 3. The `@<file> <rel>` path itself (supporting `~` and absolute overrides at any step)
 pub fn resolve_external_path_for_pos(outline: &Outline, pos: &[usize], rel: &str) -> PathBuf {
-    let mut base = outline
-        .file_path
-        .as_deref()
+    resolve_external_path_at(outline, pos, rel, outline.file_path.as_deref())
+}
+
+/// During Save As, resolve paths against the destination before the outline is written.
+pub(crate) fn resolve_external_path_at(outline: &Outline, pos: &[usize], rel: &str, target: Option<&str>) -> PathBuf {
+    let mut base = target
         .and_then(|p| Path::new(p).parent())
         .filter(|p| !p.as_os_str().is_empty())
         .map(|p| p.to_path_buf())

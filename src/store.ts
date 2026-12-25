@@ -563,9 +563,12 @@ export class LeoStore {
   private async saveTo(docId: number, path: string): Promise<boolean> {
     const snapshot = this.engine.pendingSaveHooks(docId, path);
     if (snapshot) {
+      const [, hooks] = JSON.parse(snapshot) as [string, { action: { kind: string; path?: string } }[]];
+      const exports = hooks.filter((h) => h.action.kind === "markdown").map((h) => h.action.path);
+      const warning = exports.length ? `\nMarkdown export replaces existing files at\n${exports.join("\n")}` : "";
       const res = await AlertDialog.show({
         title: `Run local save hooks for "${displayName(path)}"?`,
-        description: `These scripts can run commands and change files. Only trust scripts you have reviewed. Trust lasts for this tab, unchanged scripts and this destination.\n${path}`,
+        description: `These scripts can run commands and change files. Only trust scripts you have reviewed. Trust lasts for this tab, unchanged scripts and this destination.\n${path}${warning}`,
         actions: [
           { id: "skip", label: "Skip Local Hooks", role: "default" },
           { id: "trust", label: "Trust and Save" },

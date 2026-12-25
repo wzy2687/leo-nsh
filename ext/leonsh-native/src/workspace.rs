@@ -3458,6 +3458,101 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    fn to_md_exports_just_the_declaring_tree_and_never_reads_it_back() {
+        let dir = scratch("to_md");
+        let path = dir.join("book.leo").to_string_lossy().into_owned();
+        let md = dir.join("abook.md");
+        let mut ws = Workspace::new();
+        let id = ws.new_outline();
+        let o = &mut ws.active_doc_mut().unwrap().outline;
+        o.set_headline(&[0], "abook".into()).unwrap();
+        let body = "@language md\n@on-save1  @command to_md(\"./abook.md\")\nIntro\n\n";
+        o.set_body(&[0], body.into()).unwrap();
+        let c1 = o.insert_child(&[0], "c1").unwrap();
+        o.set_body(&c1, "@language md\nFirst\n".into()).unwrap();
+        let section = o.insert_child(&c1, "Detail").unwrap();
+        o.set_body(&section, "@tabwidth 4\nNested\n".into()).unwrap();
+        let c2 = o.insert_child(&[0], "c2").unwrap();
+        o.set_body(&c2, "Second\n".into()).unwrap();
+        o.set_expanded(&[0], false);
+        let other = o.insert_node(&[0], "not exported").unwrap();
+        let token = ws.pending_save_hooks(id, &path);
+        assert!(token.contains("abook.md"));
+        ws.save_active(Some(&path)).unwrap();
+        assert!(!md.exists());
+        assert!(ws.decide_save_hooks(id, &path, token, true));
+        ws.save_active(None).unwrap();
+        assert_eq!(std::fs::read_to_string(&md).unwrap(),
+            "---\ntitle: \"abook\"\n---\n\nIntro\n\n# c1\nFirst\n## Detail\nNested\n# c2\nSecond\n");
+        assert_eq!(ws.active_doc().unwrap().outline.selected, other);
+        ws.active_doc_mut().unwrap().outline.set_body(&c2, "Revised".into()).unwrap();
+        assert!(ws.pending_save_hooks(id, &path).is_empty());
+        ws.save_active(None).unwrap();
+        assert!(std::fs::read_to_string(&md).unwrap().ends_with("# c2\nRevised\n"));
+        ws.close_file(id);
+        std::fs::write(&md, "outside").unwrap();
+        ws.open_file(&path).unwrap();
+        let o = &ws.active_doc().unwrap().outline;
+        assert_eq!(o.node_at(&[0]).unwrap().body, body);
+        assert_eq!(o.node_at(&c2).unwrap().body, "Revised");
+        assert!(atfile::external_file_targets(o).is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn to_md_uses_save_as_and_requires_approval_for_a_changed_path() {
+        let dir = scratch("to_md_path");
+        let mut ws = Workspace::new();
+        let id = ws.new_outline();
+        let old = dir.join("old.leo");
+        ws.save_active(old.to_str()).unwrap();
+        let o = &mut ws.active_doc_mut().unwrap().outline;
+        o.set_headline(&[0], "@path docs".into()).unwrap();
+        let book = o.insert_child(&[0], "abook").unwrap();
+        o.set_body(&book, "@on-save1 @command to_md('sub/my book.md')\nText".into()).unwrap();
+        let new = dir.join("new/book.leojs").to_string_lossy().into_owned();
+        let token = ws.pending_save_hooks(id, &new);
+        assert!(ws.decide_save_hooks(id, &new, token, true));
+        ws.save_active(Some(&new)).unwrap();
+        assert!(!dir.join("docs").exists());
+        assert_eq!(std::fs::read_to_string(dir.join("new/docs/sub/my book.md")).unwrap(),
+            "---\ntitle: \"abook\"\n---\n\nText\n");
+        ws.active_doc_mut().unwrap().outline.set_headline(&[0], "@path redirected".into()).unwrap();
+        assert!(!ws.pending_save_hooks(id, &new).is_empty());
+        ws.save_active(None).unwrap();
+        assert!(!dir.join("new/redirected").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn to_md_rejects_invalid_paths_and_does_not_export_after_a_failed_save() {
+        let dir = scratch("to_md_error");
+        let path = dir.join("book.leo").to_string_lossy().into_owned();
+        let mut ws = Workspace::new();
+        let id = ws.new_outline();
+        std::fs::create_dir(dir.join("blocked.md")).unwrap();
+        for arg in ["", "name", "\"book.leo\"", "\"x.md\", \"y.md\"", "\"blocked.md\""] {
+            let body = format!("@on-save1 @command to_md({arg})\nHello");
+            ws.active_doc_mut().unwrap().outline.set_body(&[0], body).unwrap();
+            assert!(ws.decide_save_hooks(id, &path, ws.pending_save_hooks(id, &path), true));
+            assert!(ws.save_active(Some(&path)).unwrap_err().contains("to_md"));
+            assert!(!Path::new(&path).exists());
+        }
+        let body = "@on-save2 @command to_md(\"after.md\")\nHello";
+        ws.active_doc_mut().unwrap().outline.set_body(&[0], body.into()).unwrap();
+        let bad = dir.join("blocked.md");
+        let bad = bad.to_str().unwrap();
+        assert!(ws.decide_save_hooks(id, bad, ws.pending_save_hooks(id, bad), true));
+        assert!(ws.save_active(Some(bad)).is_err());
+        assert!(!dir.join("after.md").exists());
+        assert!(ws.decide_save_hooks(id, &path, ws.pending_save_hooks(id, &path), true));
+        ws.save_active(Some(&path)).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("after.md")).unwrap(),
+            "---\ntitle: \"New Outline\"\n---\n\nHello\n");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("leo_nsh_{name}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

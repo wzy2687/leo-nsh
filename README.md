@@ -111,6 +111,31 @@ These actions use the same local permission prompt. Changing the expanded comman
 
 `@ignore` branches and fenced code examples are skipped. Markdown export omits action lines. Keep important actions outside externally regenerated trees, since reimporting changed Markdown can replace nodes and their local directives.
 
+#### Export a subtree as a Markdown document
+
+Keep the ordinary headline `abook` and add these lines to its body. The built-in `to_md` command needs no separate script node.
+
+```text
+@language md
+@on-save1 @command to_md("./abook.md")
+```
+
+The root headline becomes the YAML document title. The root body follows the title. Direct children start at heading level one and grandchildren at level two. For example, an outline with two children and one grandchild produces this structure.
+
+```markdown
+---
+title: "abook"
+---
+
+# c1
+## First section
+# c2
+```
+
+This is a one-way export. Saving replaces the output file if its contents differ. Reopening the outline never imports edits from that file. Use a dedicated output path. Relative paths start at the destination outline's directory, including on Save As, and follow `@path` directives. Use forward slashes in quoted paths. Review the output path in the local hook prompt before choosing **Trust and Save**.
+
+With `@on-save1`, export runs before the outline write and an export error stops that save. Use `@on-save2 @command to_md("./abook.md")` to export only after the outline was saved successfully. A post-save export error appears in Log. The regular `@auto-md` writer keeps its existing format without adding a title.
+
 ## Settings and themes
 
 Settings open with ⌘, (the gear in the toolbar, the app menu, or `show-settings` in the minibuffer). Changes apply at once and are kept between launches.

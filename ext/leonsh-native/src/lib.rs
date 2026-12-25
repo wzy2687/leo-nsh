@@ -145,7 +145,7 @@ impl LeoEngine {
         }
     }
 
-    /// Returns an opaque snapshot if the local save scripts need permission.
+    /// Pending permission snapshot as [outline path, hooks], or empty when already approved.
     pub fn pending_save_hooks(&self, id: u32, path: String) -> String {
         self.ws.pending_save_hooks(id, &path)
     }
