@@ -9,9 +9,8 @@ import { BUILT_IN_THEMES, composeTheme, DEFAULT_THEME, isHexColor, parseThemeTex
  *
  * 1. the open outline's `@settings` tree (`@int editor_font_size = 15`), as in Leo, for the settings
  *    an outline may set;
- * 2. what the user chose in the settings window, kept in the app's storage;
- * 3. the personal settings outline loaded at startup,
- * 4. the built-in default.
+ * 2. the personal outline, also edited through the settings window,
+ * 3. the built-in default.
  *
  * Names compare as Leo's do: case, `-` and `_` do not count.
  */
@@ -193,7 +192,7 @@ function normalize(raw: unknown): Stored {
     const def = BY_CANONICAL.get(canonicalName(name));
     if (!def) continue;
     const v = coerce(def, value);
-    if (v !== undefined && v !== personalDefault(def.key)) out.values[def.key] = v;
+    if (v !== undefined && v !== def.default) out.values[def.key] = v;
   }
   if (src.shortcuts && typeof src.shortcuts === "object") {
     for (const [name, keys] of Object.entries(src.shortcuts as Record<string, unknown>)) {
@@ -212,7 +211,9 @@ function normalize(raw: unknown): Stored {
 }
 
 const stored = signal<Stored>(empty());
-const personal = signal<Record<string, string>>({});
+const saveProblem = signal("");
+type PersonalWriter = (edits: string, next: Stored) => string;
+let writePersonal: PersonalWriter;
 /** The open outline's `@settings`: canonical name to the value as written. */
 const outline = signal<Record<string, string>>({});
 const ready = signal(false);
@@ -224,25 +225,39 @@ const loaded = new Promise<void>((resolve) => {
   resolveLoaded = resolve;
 });
 
-function persist() {
-  void Storage.setItem(STORAGE_KEY, JSON.stringify(stored())).catch(() => {});
-}
-
-function change(update: (s: Stored) => Stored) {
-  stored.set(update(stored()));
-  persist();
+// Only send settings the user touched. A reset writes the built-in value so
+// an older duplicate cannot take effect and any body and children survive.
+function change(update: (s: Stored) => Stored): boolean {
+  const before = stored();
+  const next = update(before);
+  const edits: { name: string; kind: string; value: string }[] = [];
+  for (const d of SETTINGS) {
+    if (before.values[d.key] === next.values[d.key]) continue;
+    const v = next.values[d.key] ?? d.default;
+    edits.push({
+      name: d.key,
+      kind: d.kind === "choice" ? "string" : d.kind,
+      value: typeof v === "boolean" ? (v ? "True" : "False") : String(v),
+    });
+  }
+  for (const name of ["shortcuts", "themeOverrides", "customThemes"] as const) {
+    if (before[name] === next[name]) continue;
+    const value = JSON.stringify(next[name]);
+    if (value !== JSON.stringify(before[name])) edits.push({ name, kind: "data", value });
+  }
+  if (!edits.length) return true;
+  const error = writePersonal(JSON.stringify(edits), next);
+  saveProblem.set(error);
+  if (error) return false;
+  // The native writer may already have reloaded other changes from disk.
+  if (stored() === before) stored.set(next);
+  return true;
 }
 
 function def(key: string): SettingDef {
   const d = BY_KEY.get(key);
   if (!d) throw new Error(`unknown setting: ${key}`);
   return d;
-}
-
-function personalDefault(key: string): SettingValue {
-  const d = def(key);
-  const raw = personal()[canonicalName(key)];
-  return (raw === undefined ? undefined : coerce(d, raw)) ?? d.default;
 }
 
 /** What the open outline's `@settings` say for `key`, when it may say and the value reads. */
@@ -256,7 +271,7 @@ function outlineValue(key: string): SettingValue | undefined {
 /** The user's own value: what the settings window shows and changes. */
 function userValue(key: string): SettingValue {
   const v = stored().values[key];
-  return v ?? personalDefault(key);
+  return v ?? def(key).default;
 }
 
 /** The value in effect. */
@@ -323,13 +338,12 @@ export const settings = {
     const d = def(key);
     const v = coerce(d, value);
     if (v === undefined) return false;
-    change((s) => {
+    return change((s) => {
       const values = { ...s.values };
-      if (v === personalDefault(key)) delete values[key];
+      if (v === d.default) delete values[key];
       else values[key] = v;
       return { ...s, values };
     });
-    return true;
   },
 
   reset(key: string) {
@@ -345,8 +359,15 @@ export const settings = {
     change((s) => ({ ...empty(), customThemes: s.customThemes }));
   },
 
-  setPersonalSettings(values: Record<string, string>) {
-    personal.set(values);
+  saveProblem,
+
+  connectPersonalSettings(writer: PersonalWriter) {
+    writePersonal = writer;
+  },
+
+  reloadPersonalSettings(raw: unknown) {
+    stored.set(normalize(raw));
+    saveProblem.set("");
   },
 
   /** The `@settings` of the outline that is open (the store passes them on as they change). */
@@ -395,7 +416,10 @@ export const settings = {
       show(currentTheme());
       return problem;
     }
-    change((s) => ({ ...s, themeOverrides: next }));
+    if (!change((s) => ({ ...s, themeOverrides: next }))) {
+      show(currentTheme());
+      return saveProblem();
+    }
     return "";
   },
 
@@ -421,11 +445,14 @@ export const settings = {
       show(currentTheme());
       return problem;
     }
-    change((s) => ({
+    if (!change((s) => ({
       ...s,
       customThemes: [...s.customThemes.filter((t) => t.id !== id), { id, name: title, ...parsed }],
       values: { ...s.values, theme: id },
-    }));
+    }))) {
+      show(currentTheme());
+      return saveProblem();
+    }
     return "";
   },
 
@@ -459,17 +486,40 @@ export const settings = {
     }
     if (src.customThemes !== undefined && !Array.isArray(src.customThemes)) return { taken: false, note: '"customThemes" is a JSON array.' };
     const unknown = Object.keys((src.values ?? {}) as object).filter((k) => !BY_CANONICAL.has(canonicalName(k)));
-    stored.set(normalize(raw));
-    persist();
+    if (!change(() => normalize(raw))) return { taken: false, note: saveProblem() };
     return { taken: true, note: unknown.length > 0 ? `Taken. Not settings, left out: ${unknown.join(", ")}` : "" };
   },
 
   async load() {
     try {
       const raw = await Storage.getItem(STORAGE_KEY);
-      if (raw) stored.set(normalize(JSON.parse(raw)));
-    } catch {
-      // Unreadable settings: the defaults.
+      if (raw) {
+        // One-time migration. Old UI settings used to override the personal file.
+        const legacy = JSON.parse(raw) as Stored;
+        if (legacy.version !== 1) throw new Error("Unrecognized settings version");
+        const migrated = change((s) => {
+          const old = normalize(legacy);
+          const values = { ...s.values };
+          for (const [key, value] of Object.entries(legacy.values ?? {})) {
+            const d = BY_CANONICAL.get(canonicalName(key));
+            if (!d || coerce(d, value) === undefined) continue;
+            if (old.values[d.key] === undefined) delete values[d.key];
+            else values[d.key] = old.values[d.key];
+          }
+          return {
+            ...s, values,
+            shortcuts: { ...s.shortcuts, ...old.shortcuts },
+            themeOverrides: {
+              light: { ...s.themeOverrides.light, ...old.themeOverrides.light },
+              dark: { ...s.themeOverrides.dark, ...old.themeOverrides.dark },
+            },
+            customThemes: [...s.customThemes.filter((t) => !old.customThemes.some((u) => t.id === u.id)), ...old.customThemes],
+          };
+        });
+        if (migrated) await Storage.removeItem(STORAGE_KEY);
+      }
+    } catch (e) {
+      saveProblem.set("Could not migrate previous settings. " + String(e));
     }
     ready.set(true);
     resolveLoaded();

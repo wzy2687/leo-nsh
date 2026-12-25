@@ -94,7 +94,7 @@ The order is global `save1` → local `save1` → write → local `save2` → gl
 
 An error thrown in `save1` stops the write. `save2` still runs with `hook.ok` and `hook.error`. The status describes the main outline write. Check Log for separate external file errors. A `save2` error is logged and edits made after writing stay unsaved. Hooks cannot recursively save, open another outline or run the selected node as a script.
 
-Local hooks require approval. **Trust and Save** applies to this tab, the current scripts and the destination. **Skip Local Hooks** saves once without running them. A script calling `c.save()` skips unapproved hooks. Global hooks load at startup and run automatically, so use trusted absolute command paths in global hooks. The loaded personal settings file itself is saved without hooks. Restart to apply changes to that file.
+Local hooks require approval. **Trust and Save** applies to this tab, the current scripts and the destination. **Skip Local Hooks** saves once without running them. A script calling `c.save()` skips unapproved hooks. Global hooks load at startup and run automatically, so use trusted absolute command paths in global hooks. The loaded personal settings file itself is saved without hooks. Restart to apply changes to global hooks and command scripts.
 
 #### Save actions in a node body
 
@@ -165,14 +165,24 @@ Settings open with ⌘, (the gear in the toolbar, the app menu, or `show-setting
 - **Shortcuts**: press + on a command and then the keys; × removes one; every command goes back to its default.
 - **As JSON**: everything that was changed, to edit by hand or carry to another machine.
 
-A setting's value comes from, in this order:
+The Settings window writes directly to `myLeoSettings.leo`. A document's own `@settings` takes priority while that document is active. Personal settings come next, followed by the built-in defaults.
 
-1. the open outline's `@settings` tree, as in Leo: a node `@int editor_font_size = 15`, `@bool body_pane_wraps = True`, `@string theme = solarized` or `@color accent_color = #268bd2` under a node `@settings`. It holds while that outline is the one shown. `@ignore` hides a tree of them. Where a name is set twice, the last one counts, as in Leo.
-2. what the user chose in the settings window;
-3. the personal `@settings` tree in `myLeoSettings.leo`,
-4. the built-in default.
+At startup LeoNSH looks in your home directory, then in `~/.leo/`. It tries `myLeoSettings.leo` before `myLeoSettings.leojs` in each directory, then repeats the search with the machine name prefixed. The first match wins. To use a different file, set `LEONSH_SETTINGS_FILE` to its full path. LeoNSH skips project directories. If no file exists, the first change creates `~/.leo/myLeoSettings.leo`. Existing preferences from app storage migrate once, keeping their previous priority. The old copy is removed only after a successful migration.
 
-At startup LeoNSH looks in your home directory, then in `~/.leo/`. It tries `myLeoSettings.leo` before `myLeoSettings.leojs` in each directory, then repeats the search with the machine name prefixed. The first match wins. For a custom file set `LEONSH_SETTINGS_FILE` to its full path. LeoNSH skips project directories, reads only the settings outline itself, and logs the path or any loading error. Restart after editing the file. Resetting a setting in the UI removes the UI override. This also works for custom scalar settings read by scripts via `c.config`.
+A typical personal outline looks like this.
+
+```text
+@settings
+    @string theme = nord
+    @string color_scheme = dark
+    @int editor_font_size = 16
+    @bool body_pane_wraps = True
+    @color accent_color = #268bd2
+```
+
+Changing a setting updates its last matching node, skipping `@ignore` trees. Missing nodes are added under `@settings`. Reset writes the built-in value, preserving the node's GNX, notes and children. Shortcut bindings, color adjustments and custom themes use JSON bodies on `@data leonsh-shortcuts`, `@data leonsh-theme-overrides` and `@data leonsh-custom-themes` respectively.
+
+You can keep the personal outline open. Its tab updates along with the file, leaving unrelated unsaved edits in the tab. If you have edited the same setting, save the outline first. Saving manual setting changes in LeoNSH applies them immediately. Restart after editing global scripts.
 
 Names compare as Leo's do (`tab_width`, `tab-width` and `TabWidth` are one setting), and Leo's own names are kept where Leo has the setting: `tab_width`, `body_pane_wraps`, `target_language`. Four settings are the user's alone and an outline cannot set them: `restore_session`, `check_external_changes`, `leo_id` and `python_path`. Scripts read settings with `c.config`.
 

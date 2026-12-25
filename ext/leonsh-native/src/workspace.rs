@@ -4,6 +4,7 @@
 
 mod commands;
 mod hooks;
+mod personal;
 
 use crate::atfile;
 use crate::find::{self, NavEntryDto, SearchHit, SearchOptions};
@@ -117,6 +118,7 @@ pub struct WorkspaceStateDto {
     pub logs: Vec<LogLineDto>,
     /// The settings of the active outline's `@settings` trees: canonical name to value.
     pub outline_settings: BTreeMap<String, String>,
+    pub personal_revision: u32,
 }
 
 pub struct OpenDoc {
@@ -140,6 +142,7 @@ pub struct OpenDoc {
     /// The outline was read from JSON: a save to the same file writes JSON again, whatever
     /// the file is called.
     pub read_as_json: bool,
+    is_personal: bool,
     trusted_hooks: Option<String>,
 }
 
@@ -168,6 +171,7 @@ impl OpenDoc {
             file_sigs: HashMap::new(),
             later_uas: leojs::LaterUas::new(),
             read_as_json: false,
+            is_personal: false,
             trusted_hooks: None,
         }
     }
@@ -330,6 +334,8 @@ const PYTHON_SECONDS: f64 = 120.0;
 struct PersonalSettings {
     hooks: Vec<hooks::SaveHook>,
     commands: commands::Registry,
+    data: BTreeMap<String, serde_json::Value>,
+    revision: u32,
     path: Option<PathBuf>,
     values: BTreeMap<String, String>,
 }
@@ -410,7 +416,8 @@ impl Workspace {
             Some(path) => (!path.is_empty()).then(|| PathBuf::from(path)),
             None => {
                 let machine = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_default();
-                std::env::home_dir().and_then(|home| personal_settings_path(&home, &machine))
+                std::env::home_dir().map(|home| personal_settings_path(&home, &machine)
+                    .unwrap_or_else(|| home.join(".leo/myLeoSettings.leo")))
             }
         };
         if let Some(path) = path {
@@ -419,26 +426,24 @@ impl Workspace {
     }
 
     fn read_personal_settings(&mut self, path: &Path) {
+        self.personal.path = Some(path.to_owned());
+        if !path.exists() {
+            return; // Create it only on the first settings change.
+        }
         // Parse only the settings outline itself. Do not open a tab or read external nodes.
         let name = path.to_string_lossy();
         let parsed = atfile::read_text(path).map_err(|e| e.to_string())
             .and_then(|text| parse_outline(&text, &name));
         match parsed {
             Ok((outline, _, _)) => {
-                self.personal.path = Some(path.to_owned());
                 self.personal.hooks = hooks::collect(&outline);
                 self.personal.commands = commands::personal(&outline);
-                self.personal.values = outline.own_settings().values.into_iter()
-                    .map(|(key, setting)| (key, setting.value)).collect();
+                self.personal.read_values(&outline);
                 self.set_user_settings(&BTreeMap::new());
                 self.log_info(format!("Loaded personal settings: {name}"));
             }
             Err(err) => self.log_err(format!("Could not load personal settings {name}: {err}")),
         }
-    }
-
-    pub fn personal_values(&self) -> &BTreeMap<String, String> {
-        &self.personal.values
     }
 
     fn alloc_doc_id(&mut self) -> u32 {
@@ -636,6 +641,10 @@ impl Workspace {
         };
         let id = self.alloc_doc_id();
         let mut doc = OpenDoc::new(id, display.clone(), parsed);
+        doc.is_personal = self.personal.matches(path);
+        if doc.is_personal {
+            self.personal.read_values(&doc.outline);
+        }
         doc.file_stamps = file_stamps;
         doc.later_uas = later_uas;
         doc.read_as_json = read_as_json;
@@ -830,6 +839,10 @@ impl Workspace {
         doc.outline.changed = false;
         crate::model::update_nodes(&mut doc.outline.nodes, |n| n.dirty, |n| n.dirty = false);
         let name = doc.display_name.clone();
+        doc.is_personal = self.personal.matches(&target);
+        if doc.is_personal {
+            self.personal.read_values(&doc.outline);
+        }
         self.push_recent(&target);
         if written_ext > 0 {
             self.log_out(format!("wrote {written_ext} external file(s)"));
@@ -1016,6 +1029,11 @@ impl Workspace {
             doc.history.clear();
             doc.record_visit();
         }
+        if self.personal.matches(&path) {
+            if let Some(doc) = self.docs.iter().find(|d| Some(d.id) == self.active_id) {
+                self.personal.read_values(&doc.outline);
+            }
+        }
         self.log_out(format!("reverted: {path} ({ext_count} external file(s) synced)"));
         self.log_missing_files(missing_files);
         for note in revert_notes {
@@ -1100,13 +1118,12 @@ impl Workspace {
                     .map(|s| s.trim().to_string())
                     .unwrap_or_else(|| "main".to_string()),
                 logs: self.logs.clone(),
-                outline_settings: doc
-                    .outline
-                    .own_settings()
-                    .values
-                    .into_iter()
-                    .map(|(k, v)| (k, v.value))
-                    .collect(),
+                personal_revision: self.personal.revision,
+                outline_settings: if doc.is_personal {
+                    BTreeMap::new()
+                } else {
+                    doc.outline.own_settings().values.into_iter().map(|(k, v)| (k, v.value)).collect()
+                },
             }
         } else {
             WorkspaceStateDto {
@@ -1140,6 +1157,7 @@ impl Workspace {
                 chapters: Vec::new(),
                 active_chapter: "main".to_string(),
                 logs: self.logs.clone(),
+                personal_revision: self.personal.revision,
                 outline_settings: BTreeMap::new(),
             }
         }
@@ -3215,6 +3233,111 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    const PERSONAL_EDITS: &str = r#"[
+        {"kind":"string","name":"theme","value":"nord"},
+        {"kind":"int","name":"editor_font_size","value":"16"},
+        {"kind":"bool","name":"body_pane_wraps","value":"True"},
+        {"kind":"data","name":"shortcuts","value":"{\"run\":[\"mod+r\"]}"},
+        {"kind":"data","name":"themeOverrides","value":"{\"light\":{\"background\":\"blue\"}}"},
+        {"kind":"data","name":"customThemes","value":"[{\"id\":\"custom-one\"}]"}
+    ]"#;
+
+    #[test]
+    fn personal_settings_create_and_round_trip_both_formats() {
+        for ext in ["leo", "leojs"] {
+            let path = scratch("personal_create").join(format!(".leo/myLeoSettings.{ext}"));
+            let mut ws = Workspace::new();
+            ws.read_personal_settings(&path);
+            assert!(!path.exists());
+            ws.update_personal_settings(PERSONAL_EDITS).unwrap();
+            ws.update_personal_settings(PERSONAL_EDITS).unwrap();
+            let mut reopened = Workspace::new();
+            reopened.read_personal_settings(&path);
+            let data: serde_json::Value = serde_json::from_str(&reopened.personal_settings_json()).unwrap();
+            assert_eq!(data["values"]["theme"], "nord");
+            assert_eq!(data["values"]["editorfontsize"], "16");
+            assert_eq!(data["values"]["bodypanewraps"], "True");
+            assert_eq!(data["shortcuts"]["run"][0], "mod+r");
+            assert_eq!(data["themeOverrides"]["light"]["background"], "blue");
+            assert_eq!(data["customThemes"][0]["id"], "custom-one");
+            let (o, _, _) = parse_outline(&std::fs::read_to_string(&path).unwrap(), &path.to_string_lossy()).unwrap();
+            assert_eq!(o.nodes.len(), 7);
+            assert_eq!(o.node_at(&[0]).unwrap().headline, "@settings");
+        }
+    }
+
+    #[test]
+    fn personal_settings_merge_open_tab_without_saving_unrelated_edits() {
+        let path = scratch("personal_merge").join("myLeoSettings.leo");
+        let name = path.to_string_lossy();
+        std::fs::write(&path, r#"<leo_file><vnodes><v t="root"><vh>@settings</vh>
+            <v t="first"><vh>@string theme = first</vh></v>
+            <v t="group"><vh>Appearance</vh><v t="active"><vh>@string Theme = old</vh></v></v>
+            <v t="ignore"><vh>@ignore</vh><v t="last"><vh>@string theme = ignored</vh></v></v>
+            <v t="script"><vh>@command report</vh></v></v></vnodes>
+            <tnodes><t tx="script">original</t><t tx="active">notes</t></tnodes></leo_file>"#).unwrap();
+        let mut ws = Workspace::new();
+        ws.read_personal_settings(&path);
+        ws.open_file(&name).unwrap();
+        ws.active_doc_mut().unwrap().outline.set_body(&[0, 3], "unsaved".into()).unwrap();
+        ws.update_personal_settings(PERSONAL_EDITS).unwrap();
+        let disk = xml::parse_leo_xml(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(disk.nodes["first"].headline, "@string theme = first");
+        assert_eq!(disk.nodes["active"].headline, "@string Theme = nord");
+        assert_eq!(disk.nodes["active"].body, "notes");
+        assert_eq!(disk.nodes["last"].headline, "@string theme = ignored");
+        assert_eq!(disk.nodes["script"].body, "original");
+        let tab = &ws.active_doc().unwrap().outline;
+        assert!(tab.changed);
+        assert_eq!(tab.nodes["script"].body, "unsaved");
+        assert_eq!(tab.nodes["root"].children, disk.nodes["root"].children);
+        assert_eq!(tab.nodes["active"].headline, disk.nodes["active"].headline);
+        ws.active_doc_mut().unwrap().outline.set_headline(&[0, 1, 0], "@string theme = manual".into()).unwrap();
+        assert!(ws.update_personal_settings(PERSONAL_EDITS).is_err());
+        assert_eq!(ws.personal.values["theme"], "nord");
+        ws.save_active(None).unwrap();
+        assert_eq!(ws.personal.values["theme"], "manual");
+        ws.update_personal_settings(PERSONAL_EDITS).unwrap();
+        assert!(!ws.active_doc().unwrap().outline.changed);
+        std::fs::write(&path, "external change").unwrap();
+        assert!(ws.update_personal_settings(PERSONAL_EDITS).is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "external change");
+    }
+
+    #[test]
+    fn personal_settings_preserve_original_xml_and_add_a_missing_settings_tree() {
+        let path = scratch("personal_xml").join("myLeoSettings.leo");
+        let original = "\u{feff}<leo_file>\r\n<!-- metadata -->\r\n<globals custom='value'/><vnodes>\
+            <v t='notes'><vh>Notes</vh></v></vnodes><tnodes/></leo_file>";
+        std::fs::write(&path, original).unwrap();
+        let mut ws = Workspace::new();
+        ws.read_personal_settings(&path);
+        ws.open_file(&path.to_string_lossy()).unwrap();
+        ws.update_personal_settings(PERSONAL_EDITS).unwrap();
+        assert!(ws.state_dto().outline_settings.is_empty());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with(original.split("</vnodes>").next().unwrap()));
+        assert_eq!(text.matches("<tnodes").count(), 1);
+        let tab = &ws.active_doc().unwrap().outline;
+        assert_eq!(tab.node_at(&[1]).unwrap().headline, "@settings");
+        ws.update_personal_settings(r#"[{"kind":"string","name":"theme","value":"a & b < c"}]"#).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text.replace("theme = nord", "theme = a &amp; b &lt; c"));
+    }
+
+    #[test]
+    fn personal_settings_never_overwrite_a_broken_file() {
+        let path = scratch("personal_broken").join("myLeoSettings.leo");
+        for text in ["not a leo file", "<leo_file><vnodes>", "{", r#"<leo_file><vnodes>
+            <v t="r"><vh>@settings</vh><v t="d"><vh>@data leonsh-shortcuts</vh></v></v>
+            </vnodes><tnodes><t tx="d">{oops</t></tnodes></leo_file>"#] {
+            std::fs::write(&path, text).unwrap();
+            let mut ws = Workspace::new();
+            ws.read_personal_settings(&path);
+            assert!(ws.update_personal_settings(PERSONAL_EDITS).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        }
+    }
+
     #[test]
     fn personal_settings_discovery_priority_and_overrides() {
         let home = scratch("personal_settings");
@@ -3242,7 +3365,7 @@ mod tests {
         assert_eq!(find(), Some(top.clone()));
         let mut ws = Workspace::new();
         ws.read_personal_settings(&top);
-        assert!(ws.personal_values().is_empty());
+        assert!(ws.personal.values.is_empty());
         assert_eq!(ws.logs.last().unwrap().kind, "error");
         for file in [&path, &js] {
             ws.read_personal_settings(file);

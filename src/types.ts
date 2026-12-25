@@ -85,6 +85,7 @@ export interface WorkspaceStateDto {
   logs: LogLineDto[];
   /** The open outline's `@settings`: canonical name to the value as written. */
   outlineSettings: Record<string, string>;
+  personalRevision: number;
 }
 
 export interface NavEntryDto {

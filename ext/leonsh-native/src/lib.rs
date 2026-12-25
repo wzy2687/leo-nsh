@@ -52,17 +52,31 @@ pub struct LeoEngine {
 impl LeoEngine {
     /// Creates a new workspace preloaded with `demo.leo`.
     pub fn new() -> Self {
-        let mut ws = Workspace::new();
-        ws.load_personal_settings();
-        Self { ws }
+        Self { ws: Workspace::new() }
     }
 
-    /// Scalar settings from the personal outline, before UI and document overrides.
+    /// Load trusted personal settings and scripts at application startup.
+    pub fn load_personal_settings(&mut self) {
+        self.ws.load_personal_settings();
+    }
+
+    /// Return the personal settings and LeoNSH data nodes as JSON.
     pub fn personal_settings_json(&self) -> String {
-        serde_json::to_string(self.ws.personal_values()).unwrap_or_else(|_| "{}".into())
+        self.ws.personal_settings_json()
     }
 
-    /// Serializes the full workspace UI state as JSON.
+    /// Apply settings edits to the personal file and any open tab. Returns an error or an empty string.
+    pub fn update_personal_settings_json(&mut self, json: String) -> String {
+        match self.ws.update_personal_settings(&json) {
+            Ok(()) => String::new(),
+            Err(e) => {
+                self.ws.log_err(&e);
+                e
+            }
+        }
+    }
+
+    /// Return the current workspace state as JSON.
     pub fn state_json(&self) -> String {
         serde_json::to_string(&self.ws.state_dto()).unwrap_or_else(|_| "{}".to_string())
     }

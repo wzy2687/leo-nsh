@@ -151,7 +151,6 @@ export class LeoStore {
 
   constructor() {
     this.engine = new LeoEngine();
-    settings.setPersonalSettings(JSON.parse(this.engine.personalSettingsJson()));
     const initial = JSON.parse(this.engine.stateJson()) as WorkspaceStateDto;
     this.state = signal<WorkspaceStateDto>(initial);
     this.leoCommands = signal<LeoCommandDto[]>(JSON.parse(this.engine.commandsJson()) as LeoCommandDto[]);
@@ -204,6 +203,18 @@ export class LeoStore {
 
     this.syncSession(initial, true);
     void this.restoreSession();
+  }
+
+  private personalRevision = 0;
+
+  connectPersonalSettings() {
+    this.engine.loadPersonalSettings();
+    this.refresh();
+    settings.connectPersonalSettings((edits) => {
+      const error = this.engine.updatePersonalSettingsJson(edits);
+      this.refresh();
+      return error;
+    });
   }
 
   /**
@@ -288,6 +299,11 @@ export class LeoStore {
 
   refresh(forceBodyReset = false) {
     const next = JSON.parse(this.engine.stateJson()) as WorkspaceStateDto;
+    if (next.personalRevision !== this.personalRevision) {
+      this.personalRevision = next.personalRevision;
+      settings.reloadPersonalSettings(JSON.parse(this.engine.personalSettingsJson()));
+      this.engine.setUserSettingsJson(settings.coreJson());
+    }
     settings.setOutlineSettings(next.outlineSettings ?? {});
     this.state.set(next);
     this.syncSession(next, forceBodyReset);

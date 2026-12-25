@@ -864,6 +864,9 @@ export function SettingsWindow() {
           <Each of={PAGES}>{(p) => <NavButton id={p().id} title={p().title} />}</Each>
         </View>
         <Scroll class="flex-1" contentClass="gap-5 p-4">
+          <If when={settings.saveProblem() !== ""}>
+            <Text testID="settings-save-error" class="px-1 text-xs text-destructive">{settings.saveProblem()}</Text>
+          </If>
           {query().trim() !== "" ? <SearchResults /> : page() === "shortcuts" ? <ShortcutsPage /> : page() === "json" ? <JsonPage /> : page() === "appearance" ? <AppearancePage /> : <GroupPage group={page() as SettingGroup} />}
         </Scroll>
       </View>

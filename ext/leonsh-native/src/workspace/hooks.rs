@@ -1,7 +1,7 @@
 //! Declarative Leo save events. Only the personal outline is trusted at startup.
 
 use super::commands;
-use super::{OpenDoc, Outline, Path, Workspace};
+use super::{OpenDoc, Outline, Workspace};
 use serde::Serialize;
 
 #[derive(Clone, Serialize)]
@@ -139,16 +139,8 @@ fn snapshot(target: &str, hooks: &[SaveHook]) -> String {
 
 impl Workspace {
     fn editing_personal_settings(&self, doc: &OpenDoc, target: &str) -> bool {
-        let Some(path) = &self.personal.path else {
-            return false;
-        };
-        let same = |p: &str| {
-            Path::new(p) == path
-                || path
-                    .canonicalize()
-                    .is_ok_and(|a| Path::new(p).canonicalize().is_ok_and(|b| a == b))
-        };
-        same(target) || doc.outline.file_path.as_deref().is_some_and(same)
+        self.personal.matches(target)
+            || doc.outline.file_path.as_deref().is_some_and(|p| self.personal.matches(p))
     }
 
     pub fn pending_save_hooks(&self, id: u32, target: &str) -> String {

@@ -1,7 +1,7 @@
 import { expect, open, test } from "nsh/test";
 
 async function openDesktop() {
-  const app = await open("./App.tsx");
+  const app = await open("./TestApp.tsx");
   await app.setViewport(1200, 800);
   return app;
 }
@@ -338,7 +338,7 @@ test("preview controls remain reachable at the minimum window size", async () =>
 const SETTINGS_KEY = "leonsh:settings";
 
 function storedSettings(app: Awaited<ReturnType<typeof open>>) {
-  return JSON.parse(app.storage()[SETTINGS_KEY] ?? "{}") as {
+  return JSON.parse(app.storage()["test:settings"] ?? "{}") as {
     values?: Record<string, unknown>;
     shortcuts?: Record<string, string[]>;
     themeOverrides?: { light: Record<string, string>; dark: Record<string, string> };
@@ -348,7 +348,7 @@ function storedSettings(app: Awaited<ReturnType<typeof open>>) {
 
 /** As a desktop app, so that the settings window is a window of its own. */
 async function openMac(storage?: Record<string, string>) {
-  const app = await open("./App.tsx", { platform: "macos", width: 1200, height: 800, storage });
+  const app = await open("./TestApp.tsx", { platform: "macos", width: 1200, height: 800, storage });
   return app;
 }
 
@@ -389,6 +389,7 @@ test("settings: what was chosen before is in effect from the start", async () =>
     }),
   });
   await app.waitUntil(() => app.viewStyle("id:workbench")?.backgroundColor === "#2e3440ff");
+  expect(app.storage()[SETTINGS_KEY]).toBeUndefined();
   // The core took the tab width: the status bar says tabs, and so would a new outline.
   await app.waitFor("Tabs: 2");
 
@@ -397,6 +398,9 @@ test("settings: what was chosen before is in effect from the start", async () =>
   expect(app.value("id:set-editor_font_size")).toBe("16");
   await app.press("id:reset-editor_font_size");
   expect(app.value("id:set-editor_font_size")).toBe("13");
+  expect(JSON.parse(app.storage()["test:settings-edits"])).toEqual([
+    { name: "editor_font_size", kind: "int", value: "13" },
+  ]);
   // Names read as Leo reads them; what is no setting is dropped.
   expect(storedSettings(app).values).toEqual({ theme: "nord", color_scheme: "dark", tab_width: 2, outline_row_height: 36 });
 });
