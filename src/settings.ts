@@ -1,4 +1,4 @@
-import { colorScheme, computed, effect, setColorScheme, setTheme, signal, Storage, untracked } from "nsh";
+import { colorScheme, computed, effect, platform, setColorScheme, setTheme, signal, Storage, untracked } from "nsh";
 import { BUILT_IN_THEMES, composeTheme, DEFAULT_THEME, isHexColor, parseThemeText, type ThemeDef, type ThemeVars } from "./themes";
 
 /**
@@ -59,7 +59,7 @@ export const SETTINGS: SettingDef[] = [
   { key: "accent_color", kind: "color", default: "", group: "appearance", label: "Accent color", hidden: true },
 
   // Editor
-  { key: "editor_font_family", kind: "string", default: "", group: "editor", label: "Font", help: "A font installed on this machine, such as Menlo, JetBrains Mono or Fira Code. Empty: the system's monospaced font.", placeholder: "System monospaced" },
+  { key: "editor_font_family", kind: "string", default: "", group: "editor", label: "Font", help: "A font installed on this machine, such as Menlo, JetBrains Mono or Fira Code. Empty: Menlo on macOS, elsewhere the system's monospaced font.", placeholder: "Default monospaced" },
   { key: "editor_font_size", kind: "int", default: 13, min: 8, max: 40, group: "editor", label: "Font size", help: "In points." },
   { key: "editor_line_height", kind: "float", default: 1.55, min: 1, max: 3, step: 0.05, group: "editor", label: "Line height", help: "As a multiple of the font size." },
   { key: "editor_line_numbers", kind: "bool", default: true, group: "editor", label: "Line numbers" },
@@ -277,6 +277,19 @@ function show(theme: ReturnType<typeof composeTheme>): string {
   } catch (e) {
     return e instanceof Error ? e.message : String(e);
   }
+}
+
+/**
+ * The font the editors draw in: the one set (`editor_font_family`), else Menlo on macOS, else the
+ * system's monospaced font (`null`).
+ *
+ * Not the system's font on macOS: nsh (0.10.1) draws a row in the app's language and measures a
+ * character's width in the system's, and with the system font's Chinese fallback a full-width mark
+ * such as （ ， 。 is then measured narrower than it is drawn. The caret, the selection and a click
+ * are half a character off after each such mark. Menlo's fallback gives these marks one width.
+ */
+export function editorFontFamily(): string | null {
+  return settings.str("editor_font_family").trim() || (platform.os === "macos" ? "Menlo" : null);
 }
 
 export const settings = {

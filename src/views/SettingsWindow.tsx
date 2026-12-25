@@ -7,6 +7,7 @@ import close from "../../assets/icons/close.svg";
 import plus from "../../assets/icons/plus.svg";
 import reset from "../../assets/icons/reset.svg";
 import {
+  editorFontFamily,
   SETTING_GROUPS,
   SETTINGS,
   type SettingDef,
@@ -766,6 +767,7 @@ function JsonEditor(props: { text: string; onChange: (value: string) => void }) 
       testID="settings-json"
       defaultValue={props.text}
       language="json"
+      fontFamily={editorFontFamily()}
       tabSize={2}
       onChange={({ value }) => props.onChange(value)}
       accessibilityLabel="Settings as JSON"

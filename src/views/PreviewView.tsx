@@ -1,6 +1,7 @@
 import { computed, openUrl, Scroll, signal, Text, View } from "nsh";
 import { Button, Editor } from "nsh/base";
 import close from "../../assets/icons/close.svg";
+import { editorFontFamily } from "../settings";
 import { store } from "../store";
 import { IconButton } from "../ui/IconButton";
 
@@ -92,6 +93,7 @@ export function PreviewView() {
           readOnly
           value={composed()}
           language={store.bodyLanguage()}
+          fontFamily={editorFontFamily()}
           lineNumbers
           classes={{ gutter: "border-r border-border bg-muted pl-2 pr-2", content: "pl-2" }}
         />

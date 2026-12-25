@@ -14,7 +14,7 @@ import chevronDown from "../../assets/icons/chevron-down.svg";
 import chevronUp from "../../assets/icons/chevron-up.svg";
 import close from "../../assets/icons/close.svg";
 import search from "../../assets/icons/search.svg";
-import { settings } from "../settings";
+import { editorFontFamily, settings } from "../settings";
 import { bindShortcut, shortcutKeys, shortcutLabel } from "../shortcuts";
 import { type BodySession, store } from "../store";
 import { Icon } from "../ui/Icon";
@@ -273,7 +273,7 @@ function BodyEditor(props: { shown: Shown }) {
       softWrap={store.bodyWrap()}
       tabSize={Math.abs(store.bodyTabWidth())}
       hardTabs={store.bodyTabWidth() > 0}
-      fontFamily={settings.str("editor_font_family").trim() || null}
+      fontFamily={editorFontFamily()}
       fontSize={settings.num("editor_font_size")}
       lineHeight={Math.round(settings.num("editor_font_size") * settings.num("editor_line_height"))}
       lineNumbers={settings.bool("editor_line_numbers")}
