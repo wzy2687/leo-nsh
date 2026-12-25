@@ -31,7 +31,7 @@ test("supports multi-file tabs and switching between outlines", async () => {
   expect(app.texts()).toContain("Welcome to Leo NSH");
 });
 
-test("inserts node with inline rename, clones, undoes and redoes", async () => {
+test("inserts node with inline rename, undoes and redoes", async () => {
   const app = await openDesktop();
 
   await app.press("id:btn-insert");
@@ -43,6 +43,47 @@ test("inserts node with inline rename, clones, undoes and redoes", async () => {
 
   await app.press("id:btn-redo");
   expect(app.texts()).toContain("Custom Title");
+});
+
+test("clone icons mark both occurrences before the headline but not their shared children", async () => {
+  const app = await openDesktop();
+  await app.press("id:btn-new");
+  await app.type("id:minibuffer-input", "insert-child Child row\n");
+  await app.type("id:minibuffer-input", "contract-or-go-left\n");
+  const markers = "id:outline-clone";
+  expect(app.count(markers)).toBe(0);
+  await app.press("id:btn-clone");
+  expect(app.count("Child row")).toBe(2);
+  expect(app.count(markers)).toBe(2);
+  expect(app.count("id:outline-body")).toBe(0);
+  for (const i of [0, 1]) {
+    const marker = app.layout(`${markers} >> nth=${i}`)!;
+    const title = app.layout(`text:New Outline >> nth=${i}`)!;
+    expect(marker.x + marker.width <= title.x).toBe(true);
+    expect(marker.y < title.y + title.height && marker.y + marker.height > title.y).toBe(true);
+  }
+
+  await app.press("id:btn-delete");
+  expect(app.count(markers)).toBe(0);
+  await app.press("id:btn-undo");
+  expect(app.count(markers)).toBe(2);
+  await app.press("id:btn-redo");
+  expect(app.count(markers)).toBe(0);
+});
+
+test("clone and body indicators fit together on both marked nodes", async () => {
+  const app = await openDesktop();
+  await app.press("id:btn-new");
+  await app.type("id:body-editor", "Shared text");
+  await app.press("id:btn-mark");
+  await app.press("id:btn-clone");
+  expect(app.count("id:outline-clone")).toBe(2);
+  expect(app.count("id:outline-body")).toBe(2);
+  for (const i of [0, 1]) {
+    const clone = app.layout(`id:outline-clone >> nth=${i}`)!;
+    const body = app.layout(`id:outline-body >> nth=${i}`)!;
+    expect(clone.width > 0 && body.width > 0 && clone.x + clone.width <= body.x).toBe(true);
+  }
 });
 
 test("nav tab searches headlines and lists marked/history nodes", async () => {

@@ -84,7 +84,7 @@ export const SETTINGS: SettingDef[] = [
   { key: "outline_font_size", kind: "int", default: 14, min: 10, max: 24, group: "outline", label: "Headline size", help: "In points." },
   { key: "outline_row_height", kind: "int", default: 28, min: 20, max: 48, group: "outline", label: "Row height", help: "In points." },
   { key: "outline_indent", kind: "int", default: 16, min: 8, max: 40, group: "outline", label: "Indentation per level", help: "In points." },
-  { key: "outline_show_icons", kind: "bool", default: true, group: "outline", label: "Node icon boxes", help: "The box before a headline: filled when the node has body text, red when it is marked." },
+  { key: "outline_show_icons", kind: "bool", default: true, group: "outline", label: "Node icon boxes", help: "An orange C indicates a clone, a blue square indicates body text, and a red border indicates a marked node." },
 
   // Files and scripts
   { key: "restore_session", kind: "bool", default: true, group: "files", label: "Reopen the outlines of the last session at start", userOnly: true },

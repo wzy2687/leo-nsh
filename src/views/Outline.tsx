@@ -1,7 +1,9 @@
-import { cleanup, effect, keymap, type Point, signal, Text, View, type ViewRef } from "nsh";
+import { cleanup, effect, Image, keymap, type Point, signal, Text, View, type ViewRef } from "nsh";
 import { Button, Input, Menu, MenuItem, Tree, type TreeEntry, type TreeRef } from "nsh/base";
+import bodyMark from "../../assets/icons/body-mark.svg";
 import chevron from "../../assets/icons/chevron-right.svg";
 import cloneIcon from "../../assets/icons/clone.svg";
+import cloneMark from "../../assets/icons/clone-mark.svg";
 import { settings } from "../settings";
 import { bindShortcut } from "../shortcuts";
 import { store } from "../store";
@@ -60,14 +62,17 @@ function OutlineRow(props: { entry: TreeEntry }) {
       </View>
       <If when={settings.bool("outline_show_icons")}>
         <View
-          class="h-2.5 w-3.5 items-center justify-center rounded-[2px] border"
+          class="h-3 w-5 flex-row items-center rounded-[2px] border"
           classList={{
             "border-destructive": node()?.is_marked === true,
             "border-muted-foreground": node()?.is_marked !== true,
           }}
         >
+          <If when={node()?.is_clone === true}>
+            <Image testID="outline-clone" accessibilityLabel="Cloned node" src={cloneMark} class="ml-px h-2 w-2" />
+          </If>
           <If when={node()?.has_body === true}>
-            <View class="h-1 w-2 rounded-[1px] bg-muted-foreground" />
+            <Image testID="outline-body" src={bodyMark} class="ml-auto mr-px h-2 w-2" />
           </If>
         </View>
       </If>
@@ -82,7 +87,7 @@ function OutlineRow(props: { entry: TreeEntry }) {
           {node()?.label ?? props.entry.label}
         </Text>
       )}
-      <If when={node()?.is_clone === true}>
+      <If when={!settings.bool("outline_show_icons") && node()?.is_clone === true}>
         <Icon src={cloneIcon} size={12} tone="primary" />
       </If>
     </View>
