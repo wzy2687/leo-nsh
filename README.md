@@ -115,7 +115,7 @@ These actions use the same local permission prompt. Changing the expanded comman
 
 #### Commands with arguments
 
-To make a command available to every outline, put an `@command` node under `@settings` in `myLeoSettings.leo`. For example, create `@command report` with this body and restart LeoNSH.
+To make a command available to every outline, put an `@command` node under `@settings` in `~/leo-nsh/mySettings.leo`. For example, create `@command report` with this body and restart LeoNSH.
 
 ```js
 @language javascript
@@ -130,7 +130,7 @@ JavaScript, TypeScript and Python commands receive the arguments as `script_args
 The minibuffer and save directives share the same lookup order for script commands. Type part of a name (for example, `to_`) to see the active source in the completion list.
 
 1. The current outline’s `@settings` subtree.
-2. The `@settings` subtree in `myLeoSettings.leo`, loaded at startup.
+2. The `@settings` subtree in `~/leo-nsh/mySettings.leo`, loaded at startup.
 3. Bundled scripts, including `to_md`.
 
 For compatibility, a document’s `@command` outside `@settings` still works when none of these sources defines its name. To override a script for just one document, move its definition under that document’s `@settings`. An `@ignore` branch disables its commands.
@@ -177,9 +177,11 @@ Settings open with ⌘, (the gear in the toolbar, the app menu, or `show-setting
 
 Use **Settings → Editor → Word wrap**, **View → Word Wrap**, the body context menu or **Alt + Z** to wrap long lines at the editor edge. Resizing the body or opening Preview reflows the display without changing the saved text. The switch updates `@bool body_pane_wraps`. A document's own `@settings` overrides that preference. A nearer `@wrap` or `@nowrap` on a node or ancestor wins, with the headline checked before the body. When an override applies, the menu shows its source and you can still set the personal default in Settings.
 
-The Settings window writes directly to `myLeoSettings.leo`. A document's own `@settings` takes priority while that document is active. Personal settings come next, followed by the built-in defaults.
+LeoNSH creates `~/leo-nsh/mySettings.leo` with an `@settings` root on first startup. On Windows this is `%USERPROFILE%\leo-nsh\mySettings.leo`. Choose **Settings → Open mySettings.leo** to edit the outline. Changes made in Settings are written directly to this file. A document's own `@settings` takes priority while that document is active, followed by personal settings and then built-in defaults.
 
-At startup LeoNSH looks in your home directory, then in `~/.leo/`. It tries `myLeoSettings.leo` before `myLeoSettings.leojs` in each directory, then repeats the search with the machine name prefixed. The first match wins. To use a different file, set `LEONSH_SETTINGS_FILE` to its full path. LeoNSH skips project directories. If no file exists, the first change creates `~/.leo/myLeoSettings.leo`. Existing preferences from app storage migrate once, keeping their previous priority. The old copy is removed only after a successful migration.
+LeoNSH leaves Leo Editor's `~/.leo/myLeoSettings.leo` alone. To reuse selected preferences, commands or save hooks, copy their nodes under the new `@settings` root, save and restart LeoNSH. For new nodes, set `leo_id` in LeoNSH or leave it empty to use `LEOID` or the login name. Existing GNXs stay unchanged.
+
+To choose a different personal file, set `LEONSH_SETTINGS_FILE` to its full `.leo` or `.leojs` path. An empty value disables the personal file. Legacy LeoNSH preferences from app storage migrate once. The old copy is removed only after a successful migration.
 
 A typical personal outline looks like this.
 

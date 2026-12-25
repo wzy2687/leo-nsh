@@ -2,8 +2,8 @@
 //! external trees or save unrelated edits from an open personal outline here.
 mod xml_patch;
 use super::{
-    FileStamp, Outline, PersonalSettings, Workspace, canonical_setting_name, default_user_id, leojs, parse_outline,
-    xml,
+    FileStamp, Outline, PersonalSettings, Workspace, atfile, canonical_setting_name, default_user_id, leojs,
+    parse_outline, xml,
 };
 use crate::model::parse_setting_headline;
 use serde::Deserialize;
@@ -150,7 +150,7 @@ fn merge_tab(
     before: &Index,
     edits: &[Edit],
 ) -> Result<Outline, String> {
-    let conflict = "Save your edits to myLeoSettings before changing this setting.";
+    let conflict = "Save edits in the personal settings file before changing this setting.";
     let current = Index::new(tab);
     if before.root != current.root {
         return Err(conflict.into());
@@ -197,8 +197,42 @@ fn merge_tab(
 }
 
 impl Workspace {
+    fn new_personal_outline(&self) -> Outline {
+        let mut outline =
+            Outline::new_empty_with_settings(self.leo_id().unwrap_or_else(default_user_id), self.defaults.clone());
+        outline.nodes.get_mut(&outline.root_children[0]).unwrap().headline = "@settings".into();
+        outline
+    }
+
+    pub(super) fn read_or_create_personal_outline(&self, path: &Path) -> Result<Outline, String> {
+        let name = path.to_string_lossy();
+        if !path.try_exists().map_err(|e| e.to_string())? {
+            let outline = self.new_personal_outline();
+            let text = if leojs::is_json_name(&name) {
+                leojs::write_leojs(&outline)?
+            } else {
+                xml::write_leo_xml(&outline)?
+            };
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            // A second process may have initialized the same file in the meantime.
+            match fs::File::create_new(path) {
+                Ok(mut file) => {
+                    file.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+                    return Ok(outline);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        let text = atfile::read_text(path).map_err(|e| e.to_string())?;
+        parse_outline(&text, &name).map(|(outline, _, _)| outline)
+    }
+
     pub fn personal_settings_json(&self) -> String {
         let mut json = serde_json::json!(self.personal.data);
+        json["path"] = serde_json::json!(self.personal.path.as_ref().map(|p| p.to_string_lossy()));
         json["values"] = serde_json::json!(self.personal.values);
         json.to_string()
     }
@@ -220,12 +254,11 @@ impl Workspace {
         let (mut outline, later, as_json) = if let Some(text) = &source {
             parse_outline(text.trim_start_matches('\u{feff}'), &name)?
         } else {
-            let mut o = Outline::new_empty_with_settings(
-                self.leo_id().unwrap_or_else(default_user_id),
-                self.defaults.clone(),
-            );
-            o.nodes.get_mut(&o.root_children[0]).unwrap().headline = "@settings".into();
-            (o, leojs::LaterUas::new(), leojs::is_json_name(&name))
+            (
+                self.new_personal_outline(),
+                leojs::LaterUas::new(),
+                leojs::is_json_name(&name),
+            )
         };
         outline.gnx_gen.user_id = self.leo_id().unwrap_or_else(default_user_id);
         let before = Index::new(&outline);

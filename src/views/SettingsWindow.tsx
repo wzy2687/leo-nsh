@@ -27,7 +27,7 @@ import {
   shortcutGroups,
   type ShortcutName,
 } from "../shortcuts";
-import { store } from "../store";
+import { displayName, store } from "../store";
 import { ACCENT_PRESETS, EDITABLE_TOKENS, isHexColor, type ThemeDef } from "../themes";
 import { Icon } from "../ui/Icon";
 
@@ -869,6 +869,19 @@ export function SettingsWindow() {
             class={`${fieldClass} mb-1.5`}
           />
           <Each of={PAGES}>{(p) => <NavButton id={p().id} title={p().title} />}</Each>
+          <If when={!!store.personalSettingsPath()}>
+            <View class="flex-1" />
+            <TextButton
+              testID="open-personal-settings"
+              label={`Open ${displayName(store.personalSettingsPath())}`}
+              hint={store.personalSettingsPath()}
+              onPress={() => {
+                takeUntaken();
+                store.settingsOpen.set(false);
+                store.openFile(store.personalSettingsPath());
+              }}
+            />
+          </If>
         </View>
         <Scroll class="flex-1" contentClass="gap-5 p-4">
           <If when={settings.saveProblem() !== ""}>

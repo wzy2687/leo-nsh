@@ -182,23 +182,12 @@ pub fn parse_setting_headline(headline: &str) -> Option<(String, String, String)
     Some((kind, name.to_string(), value.trim().to_string()))
 }
 
-/// The id Leo itself would put in new gnxs on this machine: the contents of `~/.leo/.leoID.txt`
-/// if Leo has been set up here, otherwise the login name. Leo allows no blanks, dots, commas or
-/// quotes in it and wants at least three characters.
+/// A Leo-compatible fallback for new GNXs when LeoNSH has no configured leo_id.
+/// Do not consult Leo Editor's separate identity file.
 pub fn default_user_id() -> String {
     let clean = |raw: &str| -> String {
         raw.trim().chars().filter(|c| !c.is_whitespace() && !matches!(c, '.' | ',' | '"' | '\'')).collect()
     };
-    let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_default();
-    if !home.is_empty() {
-        let id_file = std::path::Path::new(&home).join(".leo").join(".leoID.txt");
-        if let Ok(text) = std::fs::read_to_string(id_file) {
-            let id = clean(&text);
-            if id.chars().count() >= 3 {
-                return id;
-            }
-        }
-    }
     for var in ["LEOID", "USER", "USERNAME", "LOGNAME"] {
         if let Ok(name) = std::env::var(var) {
             let id = clean(&name);

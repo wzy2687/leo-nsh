@@ -89,7 +89,7 @@ export const SETTINGS: SettingDef[] = [
   // Files and scripts
   { key: "restore_session", kind: "bool", default: true, group: "files", label: "Reopen the outlines of the last session at start", userOnly: true },
   { key: "check_external_changes", kind: "bool", default: true, group: "files", label: "Ask to reload files changed outside the app", help: "Checked when the window comes to the front. Save always checks.", userOnly: true },
-  { key: "leo_id", kind: "string", default: "", group: "files", label: "Leo ID", help: "The name in the ids (gnx) of nodes made here. Empty: Leo's own (~/.leo/.leoID.txt), else the login name. Three characters or more, no blanks, dots or commas.", placeholder: "From Leo, or the login name", userOnly: true },
+  { key: "leo_id", kind: "string", default: "", group: "files", label: "Leo ID", help: "The name in the ids (gnx) of nodes made here. Leave empty to use LEOID or the login name. Three characters or more, no blanks, dots or commas.", placeholder: "LEOID or login name", userOnly: true },
   { key: "python_path", kind: "string", default: "", group: "files", label: "Python for @language python scripts", help: "Scripts are JavaScript or TypeScript and need nothing installed. A node that says @language python is handed to this program.", placeholder: "python3", userOnly: true },
 ];
 

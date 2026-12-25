@@ -341,23 +341,13 @@ struct PersonalSettings {
     values: BTreeMap<String, String>,
 }
 
-fn personal_settings_path(home: &Path, machine: &str) -> Option<PathBuf> {
-    // An outline's directory is never a trusted source of global scripts.
-    let dirs = [home.to_owned(), home.join(".leo")];
-    for prefix in ["", machine] {
-        if prefix.contains(['/', '\\', ':']) {
-            continue;
-        }
-        for dir in &dirs {
-            for extension in ["leo", "leojs"] {
-                let path = dir.join(format!("{prefix}myLeoSettings.{extension}"));
-                if path.is_file() {
-                    return Some(path);
-                }
-            }
-        }
+// Only an explicit override may select a different trusted script source.
+// Never search the current project or Leo Editor's configuration directories.
+fn personal_settings_path(home: Option<PathBuf>, configured: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    match configured {
+        Some(path) => (!path.is_empty()).then(|| PathBuf::from(path)),
+        None => home.map(|p| p.join("leo-nsh").join("mySettings.leo")),
     }
-    None
 }
 
 pub struct Workspace {
@@ -413,14 +403,7 @@ impl Workspace {
     }
 
     pub fn load_personal_settings(&mut self) {
-        let path = match std::env::var_os("LEONSH_SETTINGS_FILE") {
-            Some(path) => (!path.is_empty()).then(|| PathBuf::from(path)),
-            None => {
-                let machine = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_default();
-                std::env::home_dir().map(|home| personal_settings_path(&home, &machine)
-                    .unwrap_or_else(|| home.join(".leo/myLeoSettings.leo")))
-            }
-        };
+        let path = personal_settings_path(std::env::home_dir(), std::env::var_os("LEONSH_SETTINGS_FILE"));
         if let Some(path) = path {
             self.read_personal_settings(&path);
         }
@@ -428,22 +411,21 @@ impl Workspace {
 
     fn read_personal_settings(&mut self, path: &Path) {
         self.personal.path = Some(path.to_owned());
-        if !path.exists() {
-            return; // Create it only on the first settings change.
-        }
         // Parse only the settings outline itself. Do not open a tab or read external nodes.
         let name = path.to_string_lossy();
-        let parsed = atfile::read_text(path).map_err(|e| e.to_string())
-            .and_then(|text| parse_outline(&text, &name));
+        let parsed = self.read_or_create_personal_outline(path);
         match parsed {
-            Ok((outline, _, _)) => {
+            Ok(outline) => {
                 self.personal.hooks = hooks::collect(&outline);
                 self.personal.commands = commands::personal(&outline);
                 self.personal.read_values(&outline);
                 self.set_user_settings(&BTreeMap::new());
                 self.log_info(format!("Loaded personal settings: {name}"));
             }
-            Err(err) => self.log_err(format!("Could not load personal settings {name}: {err}")),
+            Err(err) => {
+                self.personal.revision = self.personal.revision.wrapping_add(1);
+                self.log_err(format!("Could not load personal settings {name}: {err}"));
+            }
         }
     }
 
@@ -3248,10 +3230,14 @@ mod tests {
     #[test]
     fn personal_settings_create_and_round_trip_both_formats() {
         for ext in ["leo", "leojs"] {
-            let path = scratch("personal_create").join(format!(".leo/myLeoSettings.{ext}"));
+            let path = scratch("personal_create").join(format!("leo-nsh/mySettings.{ext}"));
             let mut ws = Workspace::new();
             ws.read_personal_settings(&path);
-            assert!(!path.exists());
+            let initial = std::fs::read_to_string(&path).unwrap();
+            let (empty, _, as_json) = parse_outline(&initial, &path.to_string_lossy()).unwrap();
+            assert_eq!(as_json, ext == "leojs");
+            assert_eq!(empty.nodes.len(), 1);
+            assert_eq!(empty.node_at(&[0]).unwrap().headline, "@settings");
             ws.update_personal_settings(PERSONAL_EDITS).unwrap();
             ws.update_personal_settings(PERSONAL_EDITS).unwrap();
             let mut reopened = Workspace::new();
@@ -3271,7 +3257,7 @@ mod tests {
 
     #[test]
     fn personal_settings_merge_open_tab_without_saving_unrelated_edits() {
-        let path = scratch("personal_merge").join("myLeoSettings.leo");
+        let path = scratch("personal_merge").join("mySettings.leo");
         let name = path.to_string_lossy();
         std::fs::write(&path, r#"<leo_file><vnodes><v t="root"><vh>@settings</vh>
             <v t="first"><vh>@string theme = first</vh></v>
@@ -3309,7 +3295,7 @@ mod tests {
 
     #[test]
     fn personal_settings_preserve_original_xml_and_add_a_missing_settings_tree() {
-        let path = scratch("personal_xml").join("myLeoSettings.leo");
+        let path = scratch("personal_xml").join("mySettings.leo");
         let original = "\u{feff}<leo_file>\r\n<!-- metadata -->\r\n<globals custom='value'/><vnodes>\
             <v t='notes'><vh>Notes</vh></v></vnodes><tnodes/></leo_file>";
         std::fs::write(&path, original).unwrap();
@@ -3329,7 +3315,7 @@ mod tests {
 
     #[test]
     fn personal_settings_never_overwrite_a_broken_file() {
-        let path = scratch("personal_broken").join("myLeoSettings.leo");
+        let path = scratch("personal_broken").join("mySettings.leo");
         for text in ["not a leo file", "<leo_file><vnodes>", "{", r#"<leo_file><vnodes>
             <v t="r"><vh>@settings</vh><v t="d"><vh>@data leonsh-shortcuts</vh></v></v>
             </vnodes><tnodes><t tx="d">{oops</t></tnodes></leo_file>"#] {
@@ -3342,38 +3328,62 @@ mod tests {
     }
 
     #[test]
-    fn personal_settings_discovery_priority_and_overrides() {
-        let home = scratch("personal_settings");
+    fn personal_settings_use_a_separate_home_even_with_leo_editor_installed() {
+        let home = scratch("personal_isolation");
         let dir = home.join(".leo");
         std::fs::create_dir_all(&dir).unwrap();
-        let find = || personal_settings_path(&home, "host");
-        assert_eq!(find(), None);
+        let mut old = Outline::new_empty();
+        with_save_hooks(&mut old, "throw Error('wrong settings')", "");
+        old.insert_child(&[0], "@int tab_width = 7").unwrap();
+        old.insert_child(&[0], "@command old_only").unwrap();
+        let xml = xml::write_leo_xml(&old).unwrap();
+        let files = [
+            home.join("myLeoSettings.leo"),
+            dir.join("myLeoSettings.leo"),
+            dir.join("hostmyLeoSettings.leo"),
+        ];
+        for file in &files {
+            std::fs::write(file, &xml).unwrap();
+        }
+        let path = personal_settings_path(Some(home.clone()), None).unwrap();
+        assert_eq!(path, home.join("leo-nsh/mySettings.leo"));
+        let mut ws = Workspace::new();
+        ws.read_personal_settings(&path);
+        assert!(ws.personal.values.is_empty());
+        assert!(ws.personal.hooks.is_empty());
+        assert!(!ws.personal.commands.contains_key("old_only"));
+        assert_eq!(ws.state_dto().custom_commands.iter().find(|c| c.name == "to_md").unwrap().source, "builtin");
+        let initial = std::fs::read_to_string(&path).unwrap();
+        assert!(!initial.contains("old_only"));
+        ws.update_personal_settings(PERSONAL_EDITS).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        let mut restarted = Workspace::new();
+        restarted.read_personal_settings(&path);
+        assert_eq!(restarted.personal.values["theme"], "nord");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
+        for file in files {
+            assert_eq!(std::fs::read_to_string(file).unwrap(), xml);
+        }
+        assert!(personal_settings_path(Some(home.clone()), Some("".into())).is_none());
+        assert!(personal_settings_path(None, None).is_none());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn personal_settings_explicit_path_and_overrides() {
+        let home = scratch("personal_settings");
         let mut outline = Outline::new_empty();
         outline.set_headline(&[0], "@settings".into()).unwrap();
         outline.insert_child(&[0], "@int tab-width = 6").unwrap();
         outline.insert_child(&[0], "@string leo_id = TestUser").unwrap();
         outline.insert_child(&[0], "@string my-key = personal").unwrap();
-        let machine = dir.join("hostmyLeoSettings.leo");
-        let xml = xml::write_leo_xml(&outline).unwrap();
-        std::fs::write(&machine, &xml).unwrap();
-        assert_eq!(find(), Some(machine));
-        let js = dir.join("myLeoSettings.leojs");
+        let js = home.join("alternative.leojs");
         std::fs::write(&js, leojs::write_leojs(&outline).unwrap()).unwrap();
-        assert_eq!(find(), Some(js.clone()));
-        let path = dir.join("myLeoSettings.leo");
-        std::fs::write(&path, &xml).unwrap();
-        assert_eq!(find(), Some(path.clone()));
-        let top = home.join("myLeoSettings.leo");
-        std::fs::write(&top, "<leo_file></bad>").unwrap();
-        assert_eq!(find(), Some(top.clone()));
+        let path = personal_settings_path(Some(home.clone()), Some(js.clone().into_os_string())).unwrap();
+        assert_eq!(path, js);
         let mut ws = Workspace::new();
-        ws.read_personal_settings(&top);
-        assert!(ws.personal.values.is_empty());
-        assert_eq!(ws.logs.last().unwrap().kind, "error");
-        for file in [&path, &js] {
-            ws.read_personal_settings(file);
-            assert_eq!(ws.setting("tab_width").as_deref(), Some("6"));
-        }
+        ws.read_personal_settings(&path);
+        assert_eq!(ws.setting("tab_width").as_deref(), Some("6"));
         assert_eq!(ws.docs.len(), 1);
         assert!(ws.recent_files.is_empty());
         ws.set_user_settings(&BTreeMap::from([("tab_width".into(), "2".into())]));
@@ -3404,7 +3414,7 @@ mod tests {
     #[test]
     fn save_hooks_follow_the_target_tab_and_wrap_the_actual_write() {
         let dir = scratch("save_hook_order");
-        let settings = dir.join("myLeoSettings.leo");
+        let settings = dir.join("mySettings.leo");
         let mut personal = Outline::new_empty();
         with_save_hooks(&mut personal,
             "p.b = 'global'; g.es('event:global-' + hook.tag);",
@@ -3692,7 +3702,7 @@ mod tests {
     #[test]
     fn personal_commands_accept_literal_arguments_in_hooks_and_the_minibuffer() {
         let dir = scratch("personal_commands");
-        let file = dir.join("myLeoSettings.leo");
+        let file = dir.join("mySettings.leo");
         let mut settings = Outline::new_empty();
         settings.set_headline(&[0], "@settings".into()).unwrap();
         let group = settings.insert_child(&[0], "Commands").unwrap();

@@ -36,8 +36,10 @@ Minibuffer、正文中的保存指令和命令补全使用同一套脚本查找�
 | 优先级 | 查找位置 | 补全提示中的来源 |
 | --- | --- | --- |
 | 1 | 当前大纲的 `@settings` 子树 | `This outline / @settings` |
-| 2 | `myLeoSettings.leo` 的 `@settings` 子树 | `myLeoSettings` |
+| 2 | `~/leo-nsh/mySettings.leo` 的 `@settings` 子树 | `mySettings.leo` |
 | 3 | 应用随附的脚本，如 `to_md` | `Built-in` |
+
+LeoNSH 首次启动时会创建个人设置文件。通过 **Settings → Open mySettings.leo** 可以打开它。LeoNSH 默认不读取 Leo Editor 的 `myLeoSettings.leo`。如需沿用其中的命令或保存钩子，将相应节点复制到新文件的 `@settings` 下，保存后重启 LeoNSH。
 
 为兼容旧大纲，前三处都找不到时，还会查找当前大纲中 `@settings` 之外的 `@command` 节点，提示为 `This outline`。如果旧脚本需要覆盖同名命令，请将它移入当前大纲的 `@settings`。放在 `@ignore` 分支中的命令会被跳过。
 

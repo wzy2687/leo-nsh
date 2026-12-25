@@ -194,7 +194,7 @@ export class LeoStore {
         name: cc.name,
         does: {
           document: "@command · This outline / @settings",
-          personal: "@command · myLeoSettings",
+          personal: `@command · ${displayName(this.personalSettingsPath())}`,
           builtin: "@command · Built-in",
           legacy: "@command · This outline",
         }[cc.source],
@@ -213,6 +213,7 @@ export class LeoStore {
     void this.restoreSession();
   }
 
+  readonly personalSettingsPath = signal("");
   private personalRevision = 0;
 
   connectPersonalSettings() {
@@ -309,7 +310,9 @@ export class LeoStore {
     const next = JSON.parse(this.engine.stateJson()) as WorkspaceStateDto;
     if (next.personalRevision !== this.personalRevision) {
       this.personalRevision = next.personalRevision;
-      settings.reloadPersonalSettings(JSON.parse(this.engine.personalSettingsJson()));
+      const personal = JSON.parse(this.engine.personalSettingsJson());
+      this.personalSettingsPath.set(personal.path ?? "");
+      settings.reloadPersonalSettings(personal);
       this.engine.setUserSettingsJson(settings.coreJson());
     }
     settings.setOutlineSettings(next.outlineSettings ?? {});
