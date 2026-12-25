@@ -96,6 +96,21 @@ An error thrown in `save1` stops the write. `save2` still runs with `hook.ok` an
 
 Local hooks require approval. **Trust and Save** applies to this tab, the current scripts and the destination. **Skip Local Hooks** saves once without running them. A script calling `c.save()` skips unapproved hooks. Global hooks load at startup and run automatically, so use trusted absolute command paths in global hooks. The loaded personal settings file itself is saved without hooks. Restart to apply changes to that file.
 
+#### Save actions in a node body
+
+For a node called `abook`, place a directive at the start of a body line. This example logs the number of direct children before each save, even if you are editing a different node.
+
+```text
+@language md
+@on-save1 g.es(p.h, p.numberOfChildren())
+```
+
+For a longer script, write `@on-save1 dosth` and put the script in a separate node titled `@command dosth` in the same outline. A matching command takes precedence. Otherwise the rest of the line runs as JavaScript or TypeScript. For Python, start the command body with `@language python`. To run only after a successful save, use a line such as `@on-save2 if (hook.ok) g.es(p.h, "saved")`.
+
+These actions use the same local permission prompt. Changing the expanded command script also requires approval. At each phase the document's settings hooks run before its body actions, which follow outline and line order. Each cloned node runs its actions once. Both `p` and `c.p` refer to the declaring node during its action. LeoNSH restores your selection afterwards.
+
+`@ignore` branches and fenced code examples are skipped. Markdown export omits action lines. Keep important actions outside externally regenerated trees, since reimporting changed Markdown can replace nodes and their local directives.
+
 ## Settings and themes
 
 Settings open with ⌘, (the gear in the toolbar, the app menu, or `show-settings` in the minibuffer). Changes apply at once and are kept between launches.

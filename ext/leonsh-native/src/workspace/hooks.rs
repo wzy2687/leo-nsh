@@ -8,6 +8,8 @@ pub(super) struct SaveHook {
     tag: &'static str,
     language: String,
     code: String,
+    // A body directive runs at its declaring node, even when another node is selected.
+    owner: Option<String>,
 }
 
 pub(super) fn collect(outline: &Outline) -> Vec<SaveHook> {
@@ -33,9 +35,71 @@ pub(super) fn collect(outline: &Outline) -> Vec<SaveHook> {
                 tag,
                 language,
                 code: code.to_owned(),
+                owner: None,
             });
         }
     });
+    hooks
+}
+
+/// Personal settings only supply explicitly declared global hook nodes.
+/// Body actions are local and always pass through the document trust check.
+fn collect_local(outline: &Outline) -> Vec<SaveHook> {
+    use crate::sentinels::{body_lines, save_directive};
+    use std::collections::{HashMap, HashSet};
+
+    let mut hooks = collect(outline);
+    let mut commands = HashMap::new();
+    let mut actions = Vec::new();
+    let mut seen = HashSet::new();
+    let mut stack: Vec<_> = outline.root_children.iter().rev().collect();
+    while let Some(gnx) = stack.pop() {
+        if !seen.insert(gnx) {
+            continue;
+        }
+        let Some(node) = outline.nodes.get(gnx) else {
+            continue;
+        };
+        if node.is_ignored() {
+            continue;
+        }
+        stack.extend(node.children.iter().rev());
+        if let Some(name) = node.command_name() {
+            commands.entry(name.to_lowercase()).or_insert(gnx);
+        }
+        if !node.body.contains("@on-save") {
+            continue;
+        }
+        for (line, literal) in body_lines(node.body.lines()) {
+            if !literal {
+                if let Some((tag, action)) = save_directive(line) {
+                    actions.push((gnx, tag, action));
+                }
+            }
+        }
+    }
+
+    for (owner, tag, action) in actions {
+        // Freeze the expanded command too. Editing a command or its @others
+        // must invalidate consent, even when the referencing line didn't change.
+        let (language, code) = if let Some(target) = commands.get(&action.to_lowercase()) {
+            let pos = outline.find_position_of_gnx(target).unwrap_or_default();
+            let language = match outline.detect_language(&pos).as_str() {
+                "python" => "python",
+                "typescript" => "typescript",
+                _ => "javascript",
+            };
+            (language, Workspace::compose_script(outline, target))
+        } else {
+            ("javascript", action.to_owned())
+        };
+        hooks.push(SaveHook {
+            tag,
+            language: language.into(),
+            code,
+            owner: Some(owner.clone()),
+        });
+    }
     hooks
 }
 
@@ -61,7 +125,7 @@ impl Workspace {
         let Some(doc) = self.docs.iter().find(|doc| doc.id == id) else {
             return String::new();
         };
-        let hooks = collect(&doc.outline);
+        let hooks = collect_local(&doc.outline);
         if hooks.is_empty() || self.editing_personal_settings(doc, target) {
             return String::new();
         }
@@ -92,7 +156,7 @@ impl Workspace {
             .find(|doc| doc.id == id)
             .ok_or("Outline is no longer open")?;
         // Freeze both phases before running any script. A script may edit the settings tree.
-        let mut local = collect(&doc.outline);
+        let mut local = collect_local(&doc.outline);
         if (local.is_empty() && self.personal.hooks.is_empty())
             || self.editing_personal_settings(doc, &target)
         {
@@ -124,6 +188,18 @@ impl Workspace {
     }
 
     fn invoke_hook(&mut self, hook: &SaveHook, event: &serde_json::Value) -> Result<(), String> {
+        let previous = if let Some(owner) = &hook.owner {
+            let outline = &mut self.active_doc_mut().ok_or("No active outline")?.outline;
+            let Some(pos) = outline.find_position_of_gnx(owner) else {
+                // A preceding hook removed this node.
+                return Ok(());
+            };
+            let trail = outline.trail_of(&outline.selected);
+            outline.selected = pos;
+            trail
+        } else {
+            None
+        };
         self.save_hook = Some(event.clone());
         let result = match hook.language.as_str() {
             "javascript" | "typescript" | "js" | "ts" | "python" => {
@@ -132,6 +208,16 @@ impl Workspace {
             lang => Err(format!("Unsupported hook language '{lang}'")),
         };
         self.save_hook = None;
+        if let (Some(trail), Some(doc)) = (previous, self.active_doc_mut()) {
+            let outline = &mut doc.outline;
+            if let Some(pos) = outline.follow_trail(&trail).or_else(|| {
+                trail
+                    .last()
+                    .and_then(|(id, _)| outline.find_position_of_gnx(id))
+            }) {
+                outline.selected = pos;
+            }
+        }
         result.map_err(|e| format!("{} hook: {e}", hook.tag))
     }
 }

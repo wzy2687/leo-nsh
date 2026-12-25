@@ -18,11 +18,7 @@ use std::path::{Path, PathBuf};
 pub fn is_ignored(outline: &Outline, pos: &[usize]) -> bool {
     for depth in 1..=pos.len() {
         if let Some(node) = outline.node_at(&pos[..depth]) {
-            let h = node.headline.trim();
-            if h == "@ignore" || h.starts_with("@ignore ") {
-                return true;
-            }
-            if node.body.lines().any(|l| l.trim() == "@ignore") {
+            if node.is_ignored() {
                 return true;
             }
         }
@@ -352,6 +348,14 @@ pub fn read_external_node_deferred(
         return Ok((target, 0)); // Written, never read.
     }
     let content = read_text(&target).map_err(|e| format!("Failed reading {}: {e}", target.display()))?;
+
+    // Reimporting identical Markdown would replace the saved outline with new
+    // nodes and lose local directives that the Markdown writer intentionally omits.
+    let markdown = matches!(kind.as_str(), "@auto-md" | "@auto-markdown")
+        || (kind == "@auto" && matches!(target.extension().and_then(|s| s.to_str()), Some("md" | "markdown")));
+    if markdown && !mark_dirty && crate::importer::compose_auto_markdown(outline, &gnx) == content.replace('\r', "") {
+        return Ok((target, 0));
+    }
 
     let updated = match kind.as_str() {
         "@edit" => {

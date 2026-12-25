@@ -77,6 +77,17 @@ impl VNode {
         }
     }
 
+    pub(crate) fn is_ignored(&self) -> bool {
+        self.headline.split_whitespace().next() == Some("@ignore")
+            || (self.body.contains("@ignore") && self.body.lines().any(|l| l.trim() == "@ignore"))
+    }
+
+    pub(crate) fn command_name(&self) -> Option<&str> {
+        let rest = self.headline.trim().strip_prefix("@command ")?;
+        let name = rest.split("@key").next()?.trim();
+        (!name.is_empty()).then_some(name)
+    }
+
     /// Returns the `@file`/`@clean`/`@edit`/`@auto`/`@auto-md` directive kind and relative path if present.
     pub fn at_file_directive(&self) -> Option<(&'static str, &str)> {
         let h = self.headline.trim();
@@ -1940,14 +1951,11 @@ impl Outline {
     pub fn scan_custom_commands(&self) -> Vec<CustomCommandDto> {
         let mut out = Vec::new();
         self.walk_unique(|_, gnx, node| {
-            if let Some(rest) = node.headline.trim().strip_prefix("@command ") {
-                let name = rest.split("@key").next().unwrap_or(rest).trim();
-                if !name.is_empty() {
-                    out.push(CustomCommandDto {
-                        name: name.to_lowercase(),
-                        gnx: gnx.to_string(),
-                    });
-                }
+            if let Some(name) = node.command_name() {
+                out.push(CustomCommandDto {
+                    name: name.to_lowercase(),
+                    gnx: gnx.to_string(),
+                });
             }
             true
         });

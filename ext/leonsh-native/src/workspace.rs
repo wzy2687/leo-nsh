@@ -1447,16 +1447,20 @@ impl Workspace {
         } else {
             gnx
         };
+        Self::compose_script(&doc.outline, target)
+    }
+
+    fn compose_script(outline: &Outline, target: &str) -> String {
         // A script is JavaScript or TypeScript unless it says it is Python, so that is how
         // its doc parts are written as comments.
-        let pos = doc.outline.find_position_of_gnx(target).unwrap_or_default();
-        let mut ctx = crate::sentinels::file_context(&doc.outline, &pos);
+        let pos = outline.find_position_of_gnx(target).unwrap_or_default();
+        let mut ctx = crate::sentinels::file_context(outline, &pos);
         if !matches!(ctx.language.as_str(), "python" | "javascript" | "typescript") {
             let tab_width = ctx.tab_width;
             ctx = crate::sentinels::FileContext::for_language("javascript");
             ctx.tab_width = tab_width;
         }
-        crate::sentinels::compose(&doc.outline, target, &ctx, false).public_text()
+        crate::sentinels::compose(outline, target, &ctx, false).public_text()
     }
 
     /// Runs the script of the node `gnx` (the selected node when empty): JavaScript or
@@ -3360,6 +3364,97 @@ mod tests {
         assert!(ws.decide_save_hooks(id, &path, ws.pending_save_hooks(id, &path), true));
         ws.save_active(Some(&path)).unwrap();
         assert_eq!(ws.active_doc().unwrap().outline.node_at(&[0]).unwrap().body, format!("save1 {path}"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn body_save_hooks_bind_p_once_per_gnx_and_restore_the_selected_clone() {
+        let dir = scratch("body_hook");
+        let path = dir.join("abook.leo").to_string_lossy().into_owned();
+        let mut ws = Workspace::new();
+        let id = ws.new_outline();
+        let o = &mut ws.active_doc_mut().unwrap().outline;
+        o.set_headline(&[0], "abook".into()).unwrap();
+        o.set_body(&[0], concat!(
+            "@language md\n@on-save1 dosth\n",
+            "@on-save2 if (hook.ok) g.es('after:' + c.p.h + ':' + p.numberOfChildren())\n",
+            "Ordinary Markdown\n",
+        ).into()).unwrap();
+        o.insert_child(&[0], "c1").unwrap();
+        o.insert_child(&[0], "c2").unwrap();
+        o.clone_node(&[0]).unwrap();
+        let cmd = o.insert_node(&[1], "@command dosth @key=Ctrl-D").unwrap();
+        o.set_body(&cmd, "@language javascript\n@others\n".into()).unwrap();
+        let part = o.insert_child(&cmd, "implementation").unwrap();
+        o.set_body(&part, "g.es('before:' + p.h); p.firstChild().b = 'written';".into()).unwrap();
+        o.selected = vec![1, 1];
+        let token = ws.pending_save_hooks(id, &path);
+        assert!(ws.decide_save_hooks(id, &path, token, true));
+        ws.save_active(Some(&path)).unwrap();
+        assert_eq!(ws.active_doc().unwrap().outline.selected, [1, 1]);
+        let events: Vec<_> = ws.logs.iter().map(|line| line.text.as_str())
+            .filter(|line| line.starts_with("before:") || line.starts_with("after:")).collect();
+        assert_eq!(events, ["before:abook", "after:abook:2"]);
+        let written = xml::parse_leo_xml(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(written.node_at(&[0, 0]).unwrap().body, "written");
+        assert!(ws.pending_save_hooks(id, &path).is_empty());
+        ws.active_doc_mut().unwrap().outline.set_body(&part, "g.es('changed')".into()).unwrap();
+        assert!(!ws.pending_save_hooks(id, &path).is_empty());
+        ws.save_active(None).unwrap();
+        assert!(!ws.logs.iter().any(|line| line.text == "changed"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn body_save_hooks_skip_examples_and_ignored_trees_and_restore_focus_on_error() {
+        let mut ws = Workspace::new();
+        let id = ws.new_outline();
+        let o = &mut ws.active_doc_mut().unwrap().outline;
+        let examples = concat!(
+            "@language md\n````js\n```\n@on-save1 example\n````\n",
+            "~~~\n@on-save2 example\n~~~\n@verbatim\n@on-save1 example\n",
+            "@on-save12 nope\n@on-save2\n@@on-save1 example\n  @on-save1 example\n",
+        );
+        o.set_body(&[0], examples.into()).unwrap();
+        let ignored = o.insert_child(&[0], "@ignore disabled").unwrap();
+        let child = o.insert_child(&ignored, "ignored").unwrap();
+        o.set_body(&child, "@on-save2 ignoreMe".into()).unwrap();
+        let dir = scratch("body_hook_error");
+        let dest = dir.join("ignored.leo");
+        let path = dest.to_str().unwrap();
+        assert!(ws.pending_save_hooks(id, path).is_empty());
+        let o = &mut ws.active_doc_mut().unwrap().outline;
+        o.set_body(&[0], "@on-save1 throw Error('cancel')".into()).unwrap();
+        assert!(ws.decide_save_hooks(id, path, ws.pending_save_hooks(id, path), true));
+        assert!(ws.save_active(Some(path)).unwrap_err().contains("cancel"));
+        assert_eq!(ws.active_doc().unwrap().outline.selected, child);
+        assert!(!dest.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn body_save_hooks_stay_in_the_outline_on_markdown_round_trip() {
+        let dir = scratch("markdown_save_hook");
+        let path = dir.join("book.leo").to_string_lossy().into_owned();
+        let mut ws = Workspace::new();
+        let id = ws.new_outline();
+        let o = &mut ws.active_doc_mut().unwrap().outline;
+        o.set_headline(&[0], "@auto-md book.md".into()).unwrap();
+        o.set_body(&[0], "@language md\n@on-save1 g.es('root')\nIntro\n".into()).unwrap();
+        let child = o.insert_child(&[0], "chapter").unwrap();
+        let body = "@on-save2 g.es('chapter')\nText\n```\n@on-save1 example\n```\n";
+        o.set_body(&child, body.into()).unwrap();
+        ws.save_active(Some(&path)).unwrap();
+        assert!(!ws.logs.iter().any(|l| l.text == "chapter" || l.text == "root"));
+        assert_eq!(std::fs::read_to_string(dir.join("book.md")).unwrap(),
+            "Intro\n# chapter\nText\n```\n@on-save1 example\n```\n");
+        ws.close_file(id);
+        let reopened = ws.open_file(&path).unwrap();
+        assert_eq!(ws.active_doc().unwrap().outline.node_at(&child).unwrap().body, body);
+        assert!(ws.decide_save_hooks(reopened, &path, ws.pending_save_hooks(reopened, &path), true));
+        ws.save_active(None).unwrap();
+        assert!(ws.logs.iter().any(|l| l.text == "root"));
+        assert!(ws.logs.iter().any(|l| l.text == "chapter"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

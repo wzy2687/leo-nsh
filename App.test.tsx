@@ -595,6 +595,24 @@ test("save: local hooks require consent and edits invalidate it", async () => {
   expect(app.texts()).not.toContain("changed hook");
 });
 
+test("save: a Markdown body hook sees its own children while a child is selected", async () => {
+  const app = await openMac();
+  await app.type("id:minibuffer-input", "new-outline\n");
+  await app.keyboard.press("f2");
+  await app.type("id:inline-headline-input", "abook\n");
+  await app.type("id:body-editor", "@language md\n@on-save1 g.es(p.h + ' children: ' + p.numberOfChildren())");
+  await app.type("id:minibuffer-input", "insert-child c1\n");
+  await app.type("id:minibuffer-input", "insert-node c2\n");
+  app.onDialog((dialog) => dialog.title?.includes("local save hooks") ? "Trust and Save" : null);
+  const file = "target/ui-test-body-hook-" + Date.now() + "/abook.leo";
+  await app.type("id:minibuffer-input", "save-as " + file + "\n");
+  await app.waitFor("text:abook children: 2");
+  await app.type("id:minibuffer-input", "insert-node c3\n");
+  await app.keyboard.press("mod+s");
+  await app.waitFor("text:abook children: 3");
+  expect(app.dialogs().length).toBe(1);
+});
+
 test("save: Overwrite writes the outline over a file that changed outside", async () => {
   const app = await openMac();
   const dir = `target/ui-test-overwrite-${Date.now()}`;

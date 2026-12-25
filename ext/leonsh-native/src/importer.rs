@@ -107,8 +107,10 @@ fn parse_atx_heading(line: &str) -> Option<(usize, String)> {
 
 /// Leo's Markdown writer skips directive lines in both the root and its descendants.
 fn emit_md_body(body: &str, out: &mut String) {
-    for line in body.lines() {
-        if !crate::sentinels::is_leo_directive(line) {
+    for (line, literal) in crate::sentinels::body_lines(body.lines()) {
+        if !crate::sentinels::is_leo_directive(line)
+            && (literal || crate::sentinels::save_directive(line).is_none())
+        {
             out.push_str(line);
             out.push('\n');
         }

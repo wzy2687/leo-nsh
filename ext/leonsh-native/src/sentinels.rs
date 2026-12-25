@@ -30,6 +30,45 @@ fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
+/// A LeoNSH save action occupies one line at column zero. Require a complete
+/// directive name and an action so that near matches remain ordinary text.
+pub(crate) fn save_directive(line: &str) -> Option<(&'static str, &str)> {
+    if !line.starts_with("@on-save") {
+        return None;
+    }
+    let (name, action) = line.split_once([' ', '\t'])?;
+    let tag = match name {
+        "@on-save1" => "save1",
+        "@on-save2" => "save2",
+        _ => return None,
+    };
+    let action = action.trim();
+    (!action.is_empty()).then_some((tag, action))
+}
+
+/// Both hook discovery and Markdown export must leave examples in code fences alone.
+pub(crate) fn body_lines<'a>(lines: impl Iterator<Item = &'a str>) -> impl Iterator<Item = (&'a str, bool)> {
+    let mut fence = None;
+    let mut verbatim = false;
+    lines.map(move |line| {
+        let s = line.trim_start();
+        let literal = verbatim || fence.is_some();
+        verbatim = false;
+        if let Some((ch, width)) = fence {
+            if s.trim_end().len() >= width && s.trim_end().trim_matches(ch).is_empty() {
+                fence = None;
+            }
+        } else if !literal {
+            if s.starts_with("```") || s.starts_with("~~~") {
+                let ch = s.chars().next().unwrap();
+                fence = Some((ch, s.len() - s.trim_start_matches(ch).len()));
+            }
+            verbatim = line.trim_end() == "@verbatim";
+        }
+        (line, literal)
+    })
+}
+
 /// Leo's `g.isDirective` (used by the Markdown writer). Unlike the sentinel
 /// writer, it accepts indentation and requires a named directive even for `@`.
 pub(crate) fn is_leo_directive(line: &str) -> bool {
@@ -544,8 +583,12 @@ impl<'a> Writer<'a> {
         self.doc_indent = 0;
         let mut in_code = true;
         let mut has_others = false;
-        for line in body.split_inclusive('\n') {
-            let kind = directive_kind(line, self.ctx.language == "cweb");
+        for (line, literal) in body_lines(body.split_inclusive('\n')) {
+            let kind = if !literal && save_directive(line).is_some() {
+                Kind::Misc
+            } else {
+                directive_kind(line, self.ctx.language == "cweb")
+            };
             self.put_line(line, kind, gnx, level, &mut in_code, &mut has_others);
         }
         if !in_code {
