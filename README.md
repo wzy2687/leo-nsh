@@ -39,7 +39,7 @@ Outlines and external files go both ways between Leo NSH and Leo (Python):
 - An external file that is not there when its outline is opened is named in the log.
 - `@auto-md` writes back the file it read: a heading's level is its depth in the outline, with Leo's `placeholder level N` nodes where the file skips a level. `import-file` makes a node for the file where it is (`@clean sub/x.py`; Markdown as `@auto-md`).
 
-Not carried over from Leo: Python scripts and plugins (below), `@shadow`, `@asis`, and Leo's settings files beyond the `@settings` tree of the outline itself. `@auto` uses simpler importers than Leo's.
+Not carried over from Leo: Python scripts and plugins (below), `@shadow`, `@asis`, and Leo's bundled `leoSettings.leo` and plugin configuration. `@auto` uses simpler importers than Leo's.
 
 ## Scripts
 
@@ -86,13 +86,16 @@ A setting's value comes from, in this order:
 
 1. the open outline's `@settings` tree, as in Leo: a node `@int editor_font_size = 15`, `@bool body_pane_wraps = True`, `@string theme = solarized` or `@color accent_color = #268bd2` under a node `@settings`. It holds while that outline is the one shown. `@ignore` hides a tree of them. Where a name is set twice, the last one counts, as in Leo.
 2. what the user chose in the settings window;
-3. the default.
+3. the personal `@settings` tree in `myLeoSettings.leo`,
+4. the built-in default.
+
+At startup LeoNSH looks in your home directory, then in `~/.leo/`. It tries `myLeoSettings.leo` before `myLeoSettings.leojs` in each directory, then repeats the search with the machine name prefixed. The first match wins. For a custom file set `LEONSH_SETTINGS_FILE` to its full path. LeoNSH skips project directories, reads only the settings outline itself, and logs the path or any loading error. Restart after editing the file. Resetting a setting in the UI removes the UI override. This also works for custom scalar settings read by scripts via `c.config`.
 
 Names compare as Leo's do (`tab_width`, `tab-width` and `TabWidth` are one setting), and Leo's own names are kept where Leo has the setting: `tab_width`, `body_pane_wraps`, `target_language`. Four settings are the user's alone and an outline cannot set them: `restore_session`, `check_external_changes`, `leo_id` and `python_path`. Scripts read settings with `c.config`.
 
 The names: `color_scheme` (system, light, dark), `theme`, `accent_color`, `editor_font_family`, `editor_font_size`, `editor_line_height`, `editor_line_numbers`, `body_pane_wraps`, `tab_width`, `target_language`, `editor_syntax_highlighting`, `editor_active_line`, `editor_indent_guides`, `editor_folding`, `editor_show_whitespace`, `editor_rulers`, `editor_auto_close`, `editor_auto_indent`, `editor_scroll_beyond_last_line`, `outline_font_size`, `outline_row_height`, `outline_indent`, `outline_show_icons`.
 
-Not there: Leo's own `myLeoSettings.leo` is not read, and the colors of syntax highlighting are the editor's own (they follow light and dark, not the theme).
+The colors of syntax highlighting are the editor's own (they follow light and dark, not the theme).
 
 ## Usage
 

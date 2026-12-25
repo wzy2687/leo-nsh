@@ -52,9 +52,14 @@ pub struct LeoEngine {
 impl LeoEngine {
     /// Creates a new workspace preloaded with `demo.leo`.
     pub fn new() -> Self {
-        Self {
-            ws: Workspace::new(),
-        }
+        let mut ws = Workspace::new();
+        ws.load_personal_settings();
+        Self { ws }
+    }
+
+    /// Scalar settings from the personal outline, before UI and document overrides.
+    pub fn personal_settings_json(&self) -> String {
+        serde_json::to_string(self.ws.personal_values()).unwrap_or_else(|_| "{}".into())
     }
 
     /// Serializes the full workspace UI state as JSON.

@@ -10,7 +10,8 @@ import { BUILT_IN_THEMES, composeTheme, DEFAULT_THEME, isHexColor, parseThemeTex
  * 1. the open outline's `@settings` tree (`@int editor_font_size = 15`), as in Leo, for the settings
  *    an outline may set;
  * 2. what the user chose in the settings window, kept in the app's storage;
- * 3. the default.
+ * 3. the personal settings outline loaded at startup,
+ * 4. the built-in default.
  *
  * Names compare as Leo's do: case, `-` and `_` do not count.
  */
@@ -192,7 +193,7 @@ function normalize(raw: unknown): Stored {
     const def = BY_CANONICAL.get(canonicalName(name));
     if (!def) continue;
     const v = coerce(def, value);
-    if (v !== undefined && v !== def.default) out.values[def.key] = v;
+    if (v !== undefined && v !== personalDefault(def.key)) out.values[def.key] = v;
   }
   if (src.shortcuts && typeof src.shortcuts === "object") {
     for (const [name, keys] of Object.entries(src.shortcuts as Record<string, unknown>)) {
@@ -211,6 +212,7 @@ function normalize(raw: unknown): Stored {
 }
 
 const stored = signal<Stored>(empty());
+const personal = signal<Record<string, string>>({});
 /** The open outline's `@settings`: canonical name to the value as written. */
 const outline = signal<Record<string, string>>({});
 const ready = signal(false);
@@ -237,6 +239,12 @@ function def(key: string): SettingDef {
   return d;
 }
 
+function personalDefault(key: string): SettingValue {
+  const d = def(key);
+  const raw = personal()[canonicalName(key)];
+  return (raw === undefined ? undefined : coerce(d, raw)) ?? d.default;
+}
+
 /** What the open outline's `@settings` say for `key`, when it may say and the value reads. */
 function outlineValue(key: string): SettingValue | undefined {
   const d = def(key);
@@ -248,7 +256,7 @@ function outlineValue(key: string): SettingValue | undefined {
 /** The user's own value: what the settings window shows and changes. */
 function userValue(key: string): SettingValue {
   const v = stored().values[key];
-  return v === undefined ? def(key).default : v;
+  return v ?? personalDefault(key);
 }
 
 /** The value in effect. */
@@ -317,7 +325,7 @@ export const settings = {
     if (v === undefined) return false;
     change((s) => {
       const values = { ...s.values };
-      if (v === d.default) delete values[key];
+      if (v === personalDefault(key)) delete values[key];
       else values[key] = v;
       return { ...s, values };
     });
@@ -335,6 +343,10 @@ export const settings = {
   /** Back to the defaults: values, shortcuts and colors. Themes the user added stay. */
   resetAll() {
     change((s) => ({ ...empty(), customThemes: s.customThemes }));
+  },
+
+  setPersonalSettings(values: Record<string, string>) {
+    personal.set(values);
   },
 
   /** The `@settings` of the outline that is open (the store passes them on as they change). */

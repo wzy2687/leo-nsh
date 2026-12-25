@@ -321,6 +321,31 @@ fn not_found_note(outline: &Outline, pos: &[usize], file: &Path) -> String {
 /// that never ends would hold the program for good.
 const PYTHON_SECONDS: f64 = 120.0;
 
+#[derive(Default)]
+struct PersonalSettings {
+    path: Option<PathBuf>,
+    values: BTreeMap<String, String>,
+}
+
+fn personal_settings_path(home: &Path, machine: &str) -> Option<PathBuf> {
+    // An outline's directory is never a trusted source of global scripts.
+    let dirs = [home.to_owned(), home.join(".leo")];
+    for prefix in ["", machine] {
+        if prefix.contains(['/', '\\', ':']) {
+            continue;
+        }
+        for dir in &dirs {
+            for extension in ["leo", "leojs"] {
+                let path = dir.join(format!("{prefix}myLeoSettings.{extension}"));
+                if path.is_file() {
+                    return Some(path);
+                }
+            }
+        }
+    }
+    None
+}
+
 pub struct Workspace {
     pub docs: Vec<OpenDoc>,
     pub active_id: Option<u32>,
@@ -330,7 +355,8 @@ pub struct Workspace {
     pub clipboard: Option<SubtreeClip>,
     pub logs: Vec<LogLineDto>,
     next_log_id: u64,
-    /// The user's settings as the app hands them over: canonical name to value.
+    personal: PersonalSettings,
+    /// Personal settings overlaid with the values from the app, by canonical name.
     pub user_settings: BTreeMap<String, String>,
     /// Those of them the core uses where an outline's `@settings` say nothing.
     defaults: OutlineSettings,
@@ -355,6 +381,7 @@ impl Workspace {
             clipboard: None,
             logs: Vec::new(),
             next_log_id: 1,
+            personal: PersonalSettings::default(),
             user_settings: BTreeMap::new(),
             defaults: OutlineSettings::default(),
             python_seconds: PYTHON_SECONDS,
@@ -365,6 +392,40 @@ impl Workspace {
         ws.docs.push(doc);
         ws.log_info("Leo NSH ready (Rust core + native NSH UI).");
         ws
+    }
+
+    pub fn load_personal_settings(&mut self) {
+        let path = match std::env::var_os("LEONSH_SETTINGS_FILE") {
+            Some(path) => (!path.is_empty()).then(|| PathBuf::from(path)),
+            None => {
+                let machine = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_default();
+                std::env::home_dir().and_then(|home| personal_settings_path(&home, &machine))
+            }
+        };
+        if let Some(path) = path {
+            self.read_personal_settings(&path);
+        }
+    }
+
+    fn read_personal_settings(&mut self, path: &Path) {
+        // Parse only the settings outline itself. Do not open a tab or read external nodes.
+        let name = path.to_string_lossy();
+        let parsed = atfile::read_text(path).map_err(|e| e.to_string())
+            .and_then(|text| parse_outline(&text, &name));
+        match parsed {
+            Ok((outline, _, _)) => {
+                self.personal.path = Some(path.to_owned());
+                self.personal.values = outline.own_settings().values.into_iter()
+                    .map(|(key, setting)| (key, setting.value)).collect();
+                self.set_user_settings(&BTreeMap::new());
+                self.log_info(format!("Loaded personal settings: {name}"));
+            }
+            Err(err) => self.log_err(format!("Could not load personal settings {name}: {err}")),
+        }
+    }
+
+    pub fn personal_values(&self) -> &BTreeMap<String, String> {
+        &self.personal.values
     }
 
     fn alloc_doc_id(&mut self) -> u32 {
@@ -447,7 +508,8 @@ impl Workspace {
     /// Takes the user's settings (name to value, as text) in place of those it had. Names
     /// compare as Leo's do. Open outlines follow at once.
     pub fn set_user_settings(&mut self, settings: &BTreeMap<String, String>) {
-        self.user_settings = settings.iter().map(|(k, v)| (canonical_setting_name(k), v.clone())).collect();
+        self.user_settings.clone_from(&self.personal.values);
+        self.user_settings.extend(settings.iter().map(|(k, v)| (canonical_setting_name(k), v.clone())));
         let mut defaults = OutlineSettings::default();
         for (name, value) in &self.user_settings {
             defaults.take(name, value);
@@ -3110,6 +3172,53 @@ mod tests {
         ws.close_file(id_a);
         assert!(ws.save_doc(id_a, Some(target_a.to_str().unwrap())).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn personal_settings_discovery_priority_and_overrides() {
+        let home = scratch("personal_settings");
+        let dir = home.join(".leo");
+        std::fs::create_dir_all(&dir).unwrap();
+        let find = || personal_settings_path(&home, "host");
+        assert_eq!(find(), None);
+        let mut outline = Outline::new_empty();
+        outline.set_headline(&[0], "@settings".into()).unwrap();
+        outline.insert_child(&[0], "@int tab-width = 6").unwrap();
+        outline.insert_child(&[0], "@string leo_id = TestUser").unwrap();
+        outline.insert_child(&[0], "@string my-key = personal").unwrap();
+        let machine = dir.join("hostmyLeoSettings.leo");
+        let xml = xml::write_leo_xml(&outline).unwrap();
+        std::fs::write(&machine, &xml).unwrap();
+        assert_eq!(find(), Some(machine));
+        let js = dir.join("myLeoSettings.leojs");
+        std::fs::write(&js, leojs::write_leojs(&outline).unwrap()).unwrap();
+        assert_eq!(find(), Some(js.clone()));
+        let path = dir.join("myLeoSettings.leo");
+        std::fs::write(&path, &xml).unwrap();
+        assert_eq!(find(), Some(path.clone()));
+        let top = home.join("myLeoSettings.leo");
+        std::fs::write(&top, "<leo_file></bad>").unwrap();
+        assert_eq!(find(), Some(top.clone()));
+        let mut ws = Workspace::new();
+        ws.read_personal_settings(&top);
+        assert!(ws.personal_values().is_empty());
+        assert_eq!(ws.logs.last().unwrap().kind, "error");
+        for file in [&path, &js] {
+            ws.read_personal_settings(file);
+            assert_eq!(ws.setting("tab_width").as_deref(), Some("6"));
+        }
+        assert_eq!(ws.docs.len(), 1);
+        assert!(ws.recent_files.is_empty());
+        ws.set_user_settings(&BTreeMap::from([("tab_width".into(), "2".into())]));
+        ws.new_outline();
+        assert_eq!(ws.setting("my_key").as_deref(), Some("personal"));
+        assert_eq!(ws.setting("TabWidth").as_deref(), Some("2"));
+        let o = &mut ws.active_doc_mut().unwrap().outline;
+        assert!(o.root_children[0].starts_with("TestUser."));
+        o.set_headline(&[0], "@settings".into()).unwrap();
+        o.insert_child(&[0], "@int tab_width = 8").unwrap();
+        assert_eq!(ws.setting("tab-width").as_deref(), Some("8"));
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     fn scratch(name: &str) -> PathBuf {

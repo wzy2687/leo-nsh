@@ -151,6 +151,7 @@ export class LeoStore {
 
   constructor() {
     this.engine = new LeoEngine();
+    settings.setPersonalSettings(JSON.parse(this.engine.personalSettingsJson()));
     const initial = JSON.parse(this.engine.stateJson()) as WorkspaceStateDto;
     this.state = signal<WorkspaceStateDto>(initial);
     this.leoCommands = signal<LeoCommandDto[]>(JSON.parse(this.engine.commandsJson()) as LeoCommandDto[]);
