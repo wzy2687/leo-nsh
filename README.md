@@ -111,9 +111,25 @@ These actions use the same local permission prompt. Changing the expanded comman
 
 `@ignore` branches and fenced code examples are skipped. Markdown export omits action lines. Keep important actions outside externally regenerated trees, since reimporting changed Markdown can replace nodes and their local directives.
 
+#### Commands with arguments
+
+To make a command available to every outline, put an `@command` node under `@settings` in `myLeoSettings.leo`. For example, create `@command report` with this body and restart LeoNSH.
+
+```js
+@language javascript
+const [label, limit] = script_args
+g.es(label, p.h, p.children().slice(0, limit).map(child => child.h))
+```
+
+Run `report("Chapters", 3)` in the minibuffer or put `@on-save1 @command report("Chapters", 3)` on a line in a document body. The minibuffer uses the selected position. The save directive uses the position where the directive is written.
+
+JavaScript, TypeScript and Python commands receive the arguments as `script_args` (also `args`). Use literal JSON values. Single-quoted strings are accepted too. Expressions in the argument list are rejected. Lookup checks the document, then personal settings, then bundled scripts. Approval for an automatic command includes its script, arguments and any declared output.
+
+To declare an output file, start the script after its language directive with `// @output script_args[0]` (Python uses `# @output script_args[0]`). This makes the first argument a path, shows the resolved destination when asking for approval and exposes it as `script_output`. JavaScript's `g.writeOutput(text)` creates parent directories, writes only changed content and returns whether it wrote the file.
+
 #### Export a subtree as a Markdown document
 
-Keep the ordinary headline `abook` and add these lines to its body. The built-in `to_md` command needs no separate script node.
+Keep the ordinary headline `abook` and add these lines to its body. The bundled [to_md script](ext/leonsh-native/scripts/to_md.js) works without configuration. To customize it, put `@language javascript` followed by the script in the body of `@command to_md` under your personal `@settings`. Save and restart to use your version.
 
 ```text
 @language md
@@ -131,6 +147,8 @@ title: "abook"
 ## First section
 # c2
 ```
+
+The script uses `node.isSectionDefinition()` to skip section definitions when building headings. `node.expandedBody()` expands a standalone `<< Topic >>` line with the body of its first matching descendant. Matching follows Leo's case and whitespace rules. Nested and repeated references preserve indentation. Inline mentions and fenced code examples remain literal. An undefined section stops export before the output file is touched.
 
 This is a one-way export. Saving replaces the output file if its contents differ. Reopening the outline never imports edits from that file. Use a dedicated output path. Relative paths start at the destination outline's directory, including on Save As, and follow `@path` directives. Use forward slashes in quoted paths. Review the output path in the local hook prompt before choosing **Trust and Save**.
 

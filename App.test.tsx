@@ -204,6 +204,15 @@ test("discovers and executes @command node from Minibuffer", async () => {
   expect(app.texts()).toContain("hello-from-command");
 });
 
+test("minibuffer passes literal arguments to a named script", async () => {
+  const app = await openDesktop();
+  await app.press("id:btn-insert");
+  await app.type("id:inline-headline-input", "@command greet\n");
+  await app.type("id:body-editor", 'g.es(script_args[0], args[1] + 1)');
+  await app.type("id:minibuffer-input", 'greet("hello, world", 4)\n');
+  await app.waitFor("text:hello, world 5");
+});
+
 test("script API supports p.insertAsLastChild and p.children()", async () => {
   const app = await openDesktop();
 
@@ -621,14 +630,18 @@ test("save: to_md exports a normal subtree with the approved file name", async (
   await app.type("id:inline-headline-input", "abook\n");
   await app.type("id:body-editor", '@language md\n@on-save1  @command to_md("./abook.md")\nIntro');
   await app.type("id:minibuffer-input", "insert-child c1\n");
+  await app.type("id:body-editor", "head\n<< Topic >>\ntail");
+  await app.type("id:minibuffer-input", "insert-child << Topic >>\n");
   await app.type("id:body-editor", "Chapter one");
+  await app.press("text:c1");
+  await app.type("id:minibuffer-input", "contract-all\n");
   await app.type("id:minibuffer-input", "insert-node c2\n");
   app.onDialog((dialog) => dialog.message?.includes("abook.md") ? "Trust and Save" : null);
   await app.type("id:minibuffer-input", "save-as " + dir + "/book.leo\n");
   await app.waitFor("text:saved: book.leo");
   await app.type("id:body-editor", "g.es(JSON.stringify(g.readFile('abook.md')));");
   await app.press("id:btn-run-script");
-  const expected = '---\ntitle: "abook"\n---\n\nIntro\n# c1\nChapter one\n# c2\n';
+  const expected = '---\ntitle: "abook"\n---\n\nIntro\n# c1\nhead\nChapter one\ntail\n# c2\n';
   await app.waitFor("text:" + JSON.stringify(expected));
 });
 

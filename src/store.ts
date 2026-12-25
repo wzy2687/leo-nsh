@@ -400,7 +400,8 @@ export class LeoStore {
     }
     const custom = this.customCommands().find((cc) => cc.name === clean.toLowerCase());
     if (custom) {
-      this.runScript(custom.gnx);
+      this.engine.runCommand("@command " + clean);
+      this.refresh();
       return;
     }
     this.engine.runCommand(clean);
@@ -563,9 +564,9 @@ export class LeoStore {
   private async saveTo(docId: number, path: string): Promise<boolean> {
     const snapshot = this.engine.pendingSaveHooks(docId, path);
     if (snapshot) {
-      const [, hooks] = JSON.parse(snapshot) as [string, { action: { kind: string; path?: string } }[]];
-      const exports = hooks.filter((h) => h.action.kind === "markdown").map((h) => h.action.path);
-      const warning = exports.length ? `\nMarkdown export replaces existing files at\n${exports.join("\n")}` : "";
+      const [, hooks] = JSON.parse(snapshot) as [string, { action: { params?: { output: string | null } } }[]];
+      const exports = hooks.map((h) => h.action.params?.output).filter(Boolean);
+      const warning = exports.length ? `\nScript output replaces existing files at\n${exports.join("\n")}` : "";
       const res = await AlertDialog.show({
         title: `Run local save hooks for "${displayName(path)}"?`,
         description: `These scripts can run commands and change files. Only trust scripts you have reviewed. Trust lasts for this tab, unchanged scripts and this destination.\n${path}${warning}`,

@@ -150,6 +150,61 @@ pub fn find_section_name(line: &str) -> Option<&str> {
     }
 }
 
+/// Leo's `g.findReference`: the first node below `gnx`, in outline order, whose headline
+/// matches the section name.
+fn find_reference(outline: &Outline, name: &str, gnx: &str, level: usize) -> Option<(String, usize)> {
+    fn walk(o: &Outline, name: &str, gnx: &str, level: usize, depth: usize) -> Option<(String, usize)> {
+        if depth > MAX_DEPTH {
+            return None;
+        }
+        let node = o.nodes.get(gnx)?;
+        for ch in &node.children {
+            if let Some(c) = o.nodes.get(ch) {
+                if headline_matches_section(&c.headline, name) && !is_at_ignore_node(c) {
+                    return Some((ch.clone(), level + 1));
+                }
+                if let Some(found) = walk(o, name, ch, level + 1, depth + 1) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+    walk(outline, name, gnx, level, 0)
+}
+
+/// A single body as plain text for scripts. Expand references in place using
+/// the same lookup as @file, leaving the caller in charge of ordinary children.
+pub(crate) fn expanded_body(outline: &Outline, gnx: &str) -> Result<String, String> {
+    fn emit(o: &Outline, gnx: &str, indent: &str, depth: usize, out: &mut String) -> Result<(), String> {
+        let node = o.nodes.get(gnx).ok_or("Missing node")?;
+        if depth > MAX_DEPTH {
+            return Err(format!("Section nesting too deep in {}", node.headline));
+        }
+        for (line, literal) in body_lines(node.body.lines()) {
+            if !literal {
+                if is_leo_directive(line) || save_directive(line).is_some() || line.trim() == "@verbatim" {
+                    continue;
+                }
+                if let Some(name) = find_section_name(line) {
+                    let (child, _) = find_reference(o, name, gnx, 0)
+                        .ok_or_else(|| format!("undefined section: {name} (referenced from: {})", node.headline))?;
+                    let prefix = format!("{indent}{}", &line[..skip_ws(line)]);
+                    emit(o, &child, &prefix, depth + 1, out)?;
+                    continue;
+                }
+            }
+            if !line.is_empty() { out.push_str(indent); }
+            out.push_str(line);
+            out.push('\n');
+        }
+        Ok(())
+    }
+    let mut out = String::new();
+    emit(outline, gnx, "", 0, &mut out)?;
+    Ok(out)
+}
+
 /// A directive at the start of some line of `body` (Leo's `g.is_special`).
 fn has_directive(body: &str, directive: &str) -> bool {
     body.lines().any(|l| match_word(l, directive))
@@ -692,7 +747,7 @@ impl<'a> Writer<'a> {
 
     /// Leo's `at.putRefLine`.
     fn put_ref_line(&mut self, line: &str, name: &str, gnx: &str, level: usize) {
-        match self.find_reference(name, gnx, level) {
+        match find_reference(self.o, name, gnx, level) {
             Some((ref_gnx, ref_level)) => {
                 let delta = leading_ws(line, self.ctx.tab_width).1;
                 self.indent += delta;
@@ -708,29 +763,6 @@ impl<'a> Writer<'a> {
                 self.put_code_line(line);
             }
         }
-    }
-
-    /// Leo's `g.findReference`: the first node below `gnx`, in outline order, whose headline
-    /// matches the section name.
-    fn find_reference(&self, name: &str, gnx: &str, level: usize) -> Option<(String, usize)> {
-        fn walk(o: &Outline, name: &str, gnx: &str, level: usize, depth: usize) -> Option<(String, usize)> {
-            if depth > MAX_DEPTH {
-                return None;
-            }
-            let node = o.nodes.get(gnx)?;
-            for ch in &node.children {
-                if let Some(c) = o.nodes.get(ch) {
-                    if headline_matches_section(&c.headline, name) && !is_at_ignore_node(c) {
-                        return Some((ch.clone(), level + 1));
-                    }
-                    if let Some(found) = walk(o, name, ch, level + 1, depth + 1) {
-                        return Some(found);
-                    }
-                }
-            }
-            None
-        }
-        walk(self.o, name, gnx, level, 0)
     }
 
     /// Leo's `at.putAtOthersLine`.

@@ -417,6 +417,17 @@ fn host_op(ws: &mut Workspace, op: &str, a: &str, b: &str, c: &str) -> Result<St
     // What does not need an outline.
     match op {
         "hook" => return serde_json::to_string(&ws.save_hook).map_err(|e| e.to_string()),
+        "params" => return serde_json::to_string(&ws.script_params).map_err(|e| e.to_string()),
+        "write_output" => {
+            let path = ws.script_params.output.as_ref().ok_or("No declared script output")?;
+            let output = crate::atfile::ExternalText {
+                kind: "script",
+                path: path.clone(),
+                content: a.to_owned(),
+                errors: Vec::new(),
+            };
+            return crate::atfile::write_composed(&output).map(flag);
+        }
         "log" => {
             LOGGED.with(|m| m.set(true));
             ws.log_msg(if a.is_empty() { "log" } else { a }, b);
@@ -602,6 +613,8 @@ fn host_op(ws: &mut Workspace, op: &str, a: &str, b: &str, c: &str) -> Result<St
             o.changed = !a.is_empty();
             Ok(String::new())
         }
+        "expanded_body" => crate::sentinels::expanded_body(o, a),
+        "is_section" => Ok(flag(crate::sentinels::is_section_definition(a))),
         "script" => {
             // The text of a node's tree as a script: @others and sections expanded.
             Ok(crate::atfile::compose_clean_text(o, a))
@@ -645,6 +658,8 @@ const PRELUDE: &str = r#"
     get b() { return leo("b", this.gnx); }
     set b(text) { leo("set_b", this.gnx, String(text)); }
     get script() { return leo("script", this.gnx); }
+    expandedBody() { return leo("expanded_body", this.gnx); }
+    isSectionDefinition() { return on(leo("is_section", this.h)); }
 
     exists() { return on(leo("has", this.gnx)); }
     copy() { return new Position(this._path, this.gnx); }
@@ -764,6 +779,7 @@ const PRELUDE: &str = r#"
     readFile(path) { return leo("read_file", String(path)); },
     readFileIntoUnicodeString(path) { try { return leo("read_file", String(path)); } catch (e) { return null; } },
     writeFile(path, text) { leo("write_file", String(path), String(text)); return true; },
+    writeOutput(text) { return on(leo("write_output", String(text))); },
     os_path_exists(path) { return on(leo("exists", String(path))); },
     os_path_isdir(path) { return on(leo("is_dir", String(path))); },
     os_path_abspath(path) { return leo("abs_path", String(path)); },
@@ -807,6 +823,9 @@ const PRELUDE: &str = r#"
 
   globalThis.g = g;
   globalThis.hook = JSON.parse(leo("hook"));
+  const params = JSON.parse(leo("params"));
+  globalThis.args = globalThis.script_args = params.args;
+  globalThis.script_output = params.output;
   globalThis.c = c;
   globalThis.console = { log: out("log"), info: out("info"), debug: out("info"), warn: out("error"), error: out("error") };
   globalThis.__leo_run = function () {

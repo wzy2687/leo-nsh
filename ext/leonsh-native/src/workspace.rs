@@ -2,6 +2,7 @@
 //! visited history, `@button` / `+ script-button` script buttons, structured log lines,
 //! and the complete Minibuffer command registry.
 
+mod commands;
 mod hooks;
 
 use crate::atfile;
@@ -328,6 +329,7 @@ const PYTHON_SECONDS: f64 = 120.0;
 #[derive(Default)]
 struct PersonalSettings {
     hooks: Vec<hooks::SaveHook>,
+    commands: commands::Registry,
     path: Option<PathBuf>,
     values: BTreeMap<String, String>,
 }
@@ -362,6 +364,7 @@ pub struct Workspace {
     next_log_id: u64,
     personal: PersonalSettings,
     pub(crate) save_hook: Option<serde_json::Value>,
+    pub(crate) script_params: commands::Parameters,
     /// Personal settings overlaid with the values from the app, by canonical name.
     pub user_settings: BTreeMap<String, String>,
     /// Those of them the core uses where an outline's `@settings` say nothing.
@@ -387,7 +390,8 @@ impl Workspace {
             clipboard: None,
             logs: Vec::new(),
             next_log_id: 1,
-            personal: PersonalSettings::default(),
+            personal: PersonalSettings { commands: commands::defaults(), ..Default::default() },
+            script_params: commands::Parameters::default(),
             save_hook: None,
             user_settings: BTreeMap::new(),
             defaults: OutlineSettings::default(),
@@ -423,6 +427,7 @@ impl Workspace {
             Ok((outline, _, _)) => {
                 self.personal.path = Some(path.to_owned());
                 self.personal.hooks = hooks::collect(&outline);
+                self.personal.commands = commands::personal(&outline);
                 self.personal.values = outline.own_settings().values.into_iter()
                     .map(|(key, setting)| (key, setting.value)).collect();
                 self.set_user_settings(&BTreeMap::new());
@@ -1087,7 +1092,7 @@ impl Workspace {
                 node_count: doc.outline.nodes.len(),
                 clone_count,
                 script_buttons: doc.build_script_buttons(),
-                custom_commands: doc.outline.scan_custom_commands(),
+                custom_commands: self.available_commands(&doc.outline),
                 chapters: doc.outline.scan_chapters(),
                 active_chapter: hoist_label
                     .as_deref()
@@ -1577,6 +1582,7 @@ impl Workspace {
         let payload = serde_json::json!({
             "code": code,
             "hook": self.save_hook,
+            "params": self.script_params,
             "selectedGnx": selected_gnx,
             "selectedPos": selected_pos,
             "filePath": file_path,
@@ -1706,7 +1712,9 @@ old_stdout = sys.stdout
 sys.stdout = buf
 err = None
 try:
-    exec(compile(data["code"], "<leo-script>", "exec"), {"g": g, "c": c, "p": p, "hook": data["hook"], "__name__": "__main__"})
+    exec(compile(data["code"], "<leo-script>", "exec"), {"g": g, "c": c, "p": p, "hook": data["hook"],
+        "script_args": data["params"]["args"], "args": data["params"]["args"],
+        "script_output": data["params"]["output"], "__name__": "__main__"})
 except Exception:
     err = traceback.format_exc()
 finally:
@@ -2099,6 +2107,7 @@ print(json.dumps({"logs": logs, "mutations": mutations, "ops": ops, "error": err
             return Err(format!("{cmd} is unavailable inside a save hook"));
         }
         match cmd.as_str() {
+            "@command" => self.run_custom_command(arg),
             "new-outline" => {
                 self.new_outline();
                 Ok("Created new outline".to_string())
@@ -2541,6 +2550,7 @@ print(json.dumps({"logs": logs, "mutations": mutations, "ops": ops, "error": err
                 self.log_info(format!("chapter: {target}"));
                 Ok(format!("Chapter: {target}"))
             }
+            _ if self.save_hook.is_none() => self.run_custom_command(trimmed),
             other => Err(format!("Unknown command: {other}")),
         }
     }
@@ -3550,6 +3560,107 @@ mod tests {
         ws.save_active(Some(&path)).unwrap();
         assert_eq!(std::fs::read_to_string(dir.join("after.md")).unwrap(),
             "---\ntitle: \"New Outline\"\n---\n\nHello\n");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn personal_commands_accept_literal_arguments_in_hooks_and_the_minibuffer() {
+        let dir = scratch("personal_commands");
+        let file = dir.join("myLeoSettings.leo");
+        let mut settings = Outline::new_empty();
+        settings.set_headline(&[0], "@settings".into()).unwrap();
+        let group = settings.insert_child(&[0], "Commands").unwrap();
+        let cmd = settings.insert_child(&group, "@command greet").unwrap();
+        settings.set_body(&cmd, "@language typescript\nconst n: number = args[1]; g.es(p.h, script_args[0], n, args[2].flag);".into()).unwrap();
+        let override_cmd = settings.insert_child(&group, "@command to_md").unwrap();
+        settings.set_body(&override_cmd, "g.es('personal', script_args[0])".into()).unwrap();
+        let hidden = settings.insert_child(&[0], "@ignore disabled").unwrap();
+        settings.insert_child(&hidden, "@command hidden").unwrap();
+        std::fs::write(&file, xml::write_leo_xml(&settings).unwrap()).unwrap();
+        let mut ws = Workspace::new();
+        ws.read_personal_settings(&file);
+        let id = ws.new_outline();
+        let path = dir.join("book.leo").to_string_lossy().into_owned();
+        let o = &mut ws.active_doc_mut().unwrap().outline;
+        o.set_headline(&[0], "book".into()).unwrap();
+        o.set_body(&[0], r#"@on-save1 @command greet("some, text", 7, {"flag":true})"#.into()).unwrap();
+        o.insert_child(&[0], "chapter").unwrap();
+        let names: Vec<_> = ws.state_dto().custom_commands.into_iter().map(|c| c.name).collect();
+        assert_eq!(names, ["greet", "to_md"]);
+        ws.run_command(r#"greet('a,b', 3, {"flag":false})"#).unwrap();
+        assert!(ws.logs.iter().any(|l| l.text == "chapter a,b 3 false"));
+        ws.run_command("@command to_md('override')").unwrap();
+        assert!(ws.logs.iter().any(|l| l.text == "personal override"));
+        assert!(ws.run_command("greet(g.es('should not run'))").is_err());
+        assert!(!ws.logs.iter().any(|l| l.text == "should not run"));
+        let token = ws.pending_save_hooks(id, &path);
+        assert!(ws.decide_save_hooks(id, &path, token, true));
+        ws.save_active(Some(&path)).unwrap();
+        assert!(ws.logs.iter().any(|l| l.text == "book some, text 7 true"));
+        assert!(ws.script_params.args.is_empty());
+        assert!(ws.pending_save_hooks(id, &path).is_empty());
+        settings.set_body(&cmd, "g.es('new')".into()).unwrap();
+        std::fs::write(&file, xml::write_leo_xml(&settings).unwrap()).unwrap();
+        ws.read_personal_settings(&file);
+        assert!(!ws.pending_save_hooks(id, &path).is_empty());
+        let o = &mut ws.active_doc_mut().unwrap().outline;
+        let local = o.insert_child(&[0], "@command greet").unwrap();
+        o.set_body(&local, "g.es('local', script_args[0])".into()).unwrap();
+        ws.run_command(r#"greet("first")"#).unwrap();
+        assert!(ws.logs.iter().any(|l| l.text == "local first"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn python_personal_command_receives_script_args() {
+        if !has_python() { return; }
+        let mut settings = Outline::new_empty();
+        settings.set_headline(&[0], "@settings".into()).unwrap();
+        let cmd = settings.insert_child(&[0], "@command note").unwrap();
+        settings.set_body(&cmd, "@language python\np.b = script_args[0] * args[1]".into()).unwrap();
+        let mut ws = Workspace::new();
+        ws.personal.commands = commands::personal(&settings);
+        ws.new_outline();
+        ws.run_command("note('ha', 2)").unwrap();
+        assert_eq!(ws.active_doc().unwrap().outline.node_at(&[0]).unwrap().body, "haha");
+    }
+
+    #[test]
+    fn personal_to_md_expands_sections_in_place_and_preserves_previous_output_on_error() {
+        let dir = scratch("sections_to_md");
+        let mut settings = Outline::new_empty();
+        settings.set_headline(&[0], "@settings".into()).unwrap();
+        let cmd = settings.insert_child(&[0], "@command to_md").unwrap();
+        let code = include_str!("../scripts/to_md.js");
+        settings.set_body(&cmd, format!("@language javascript\n{code}\ng.es('customized')")).unwrap();
+        let mut ws = Workspace::new();
+        ws.personal.commands = commands::personal(&settings);
+        let id = ws.new_outline();
+        let path = dir.join("source.leo").to_string_lossy().into_owned();
+        let md = dir.join("book.md");
+        let o = &mut ws.active_doc_mut().unwrap().outline;
+        o.set_headline(&[0], "Book: \"One\" #notes".into()).unwrap();
+        o.set_body(&[0], "@language md\n@on-save1 @command to_md(\"./book.md\")".into()).unwrap();
+        let chapter = o.insert_child(&[0], "c1").unwrap();
+        let section = o.insert_child(&chapter, "First").unwrap();
+        o.set_body(&section, concat!("head\n\n<< Topic >>\n\ntail\n  <<topic>>\n",
+            "inline << Topic >>\n```\n<<literal>>\n```").into()).unwrap();
+        let topic = o.insert_child(&section, "<< topic >>").unwrap();
+        o.set_body(&topic, "@language md\none\n  <<inside>>\ntwo".into()).unwrap();
+        let sub = o.insert_child(&topic, "<< inside >>").unwrap();
+        o.set_body(&sub, "middle".into()).unwrap();
+        o.insert_child(&section, "<< unused >>").unwrap();
+        o.insert_child(&[0], "c2").unwrap();
+        assert!(ws.decide_save_hooks(id, &path, ws.pending_save_hooks(id, &path), true));
+        ws.save_active(Some(&path)).unwrap();
+        assert!(ws.logs.iter().any(|l| l.text == "customized"));
+        let output = std::fs::read_to_string(&md).unwrap();
+        assert_eq!(output, concat!("---\ntitle: \"Book: \\\"One\\\" #notes\"\n---\n\n# c1\n## First\n",
+            "head\n\none\n  middle\ntwo\n\ntail\n  one\n    middle\n  two\n",
+            "inline << Topic >>\n```\n<<literal>>\n```\n# c2\n"));
+        ws.active_doc_mut().unwrap().outline.set_body(&section, "<<missing>>".into()).unwrap();
+        assert!(ws.save_active(None).unwrap_err().contains("undefined section"));
+        assert_eq!(std::fs::read_to_string(&md).unwrap(), output);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

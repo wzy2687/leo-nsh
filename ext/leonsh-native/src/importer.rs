@@ -124,17 +124,6 @@ pub fn compose_auto_markdown(outline: &Outline, root_gnx: &str) -> String {
     out
 }
 
-/// One-way to_md export. The root headline is metadata, so the first
-/// level of children retains the same heading depth as in @auto-md.
-pub(crate) fn compose_markdown_document(outline: &Outline, root_gnx: &str) -> String {
-    let Some(root) = outline.nodes.get(root_gnx) else { return String::new() };
-    // A JSON string is a quoted YAML scalar, including for titles like "true" or "a: b".
-    let title = serde_json::to_string(&root.headline).expect("a string is valid JSON");
-    let mut out = format!("---\ntitle: {title}\n---\n\n");
-    emit_md_tree(outline, root_gnx, &mut out);
-    out
-}
-
 fn emit_md_tree(outline: &Outline, root_gnx: &str, out: &mut String) {
     if let Some(root) = outline.nodes.get(root_gnx) {
         emit_md_body(&root.body, out);
@@ -429,7 +418,7 @@ mod tests {
     }
 
     #[test]
-    fn markdown_document_quotes_the_title_without_demoting_children() {
+    fn auto_markdown_omits_the_root_headline() {
         let mut o = Outline::new_empty();
         o.set_headline(&[0], "Book: \"One\" #notes".into()).unwrap();
         o.set_body(&[0], "@language md\n@on-save1 @command to_md(\"./abook.md\")".into()).unwrap();
@@ -437,8 +426,6 @@ mod tests {
         o.insert_child(&first, "detail").unwrap();
         o.insert_child(&[0], "c2").unwrap();
         let root = o.gnx_at(&[0]).unwrap();
-        assert_eq!(compose_markdown_document(&o, root),
-            "---\ntitle: \"Book: \\\"One\\\" #notes\"\n---\n\n# c1\n## detail\n# c2\n");
         assert_eq!(compose_auto_markdown(&o, root), "# c1\n## detail\n# c2\n");
     }
 
