@@ -626,7 +626,7 @@ test("save: a Markdown body hook sees its own children while a child is selected
   expect(app.dialogs().length).toBe(1);
 });
 
-test("save: to_md exports a normal subtree with the approved file name", async () => {
+test("save: to_md expands sections and indents the whole referenced code block", async () => {
   const app = await openMac();
   const dir = "target/ui-test-to-md-" + Date.now();
   await app.type("id:minibuffer-input", "new-outline\n");
@@ -634,9 +634,11 @@ test("save: to_md exports a normal subtree with the approved file name", async (
   await app.type("id:inline-headline-input", "abook\n");
   await app.type("id:body-editor", '@language md\n@on-save1  @command to_md("./abook.md")\nIntro');
   await app.type("id:minibuffer-input", "insert-child c1\n");
-  await app.type("id:body-editor", "head\n<< Topic >>\ntail");
+  await app.paste("id:body-editor", { text: "head\n<< Topic >>\ntail\nBEGIN:\n\n    <<code>>\n\nEND" });
   await app.type("id:minibuffer-input", "insert-child << Topic >>\n");
   await app.type("id:body-editor", "Chapter one");
+  await app.type("id:minibuffer-input", "insert-node <<code>>\n");
+  await app.paste("id:body-editor", { text: "```c\nvoid main(){\n\n   return;\n}\n```" });
   await app.press("text:c1");
   await app.type("id:minibuffer-input", "contract-all\n");
   await app.type("id:minibuffer-input", "insert-node c2\n");
@@ -645,7 +647,9 @@ test("save: to_md exports a normal subtree with the approved file name", async (
   await app.waitFor("text:saved: book.leo");
   await app.type("id:body-editor", "g.es(JSON.stringify(g.readFile('abook.md')));");
   await app.press("id:btn-run-script");
-  const expected = '---\ntitle: "abook"\n---\n\nIntro\n# c1\nhead\nChapter one\ntail\n# c2\n';
+  // Four spaces on every nonempty line, plus the three already before return.
+  const expected = '---\ntitle: "abook"\n---\n\nIntro\n# c1\nhead\nChapter one\ntail\nBEGIN:\n\n'
+    + '    ```c\n    void main(){\n\n       return;\n    }\n    ```\n\nEND\n# c2\n';
   await app.waitFor("text:" + JSON.stringify(expected));
 });
 
