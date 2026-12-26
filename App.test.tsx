@@ -343,6 +343,37 @@ test("preview follows edits, toggling and changes of outline", async () => {
   expect(app.texts()).toContain("Leo NSH — Native Rust + NSH Rewrite of Leo Editor");
 });
 
+test("preview renders Markdown table cells, including Leo's syntax without outer pipes", async () => {
+  const app = await openDesktop();
+  await app.press("id:btn-new");
+  await app.press("id:btn-preview");
+  const table = "| 名称 | 数量 |\n| :--- | ---: |\n| 苹果 | 12 |";
+  const body = "@language md\n" + table + "\n\nFirst Header | Second Header\n--- | ---\nA\\|B | **Bold**";
+  await app.paste("id:body-editor", { text: body });
+  expect(app.texts()).toContain("苹果");
+  expect(app.texts()).toContain("A|B");
+  expect(app.texts()).toContain("Bold");
+  const header = app.layout("text:名称")!;
+  const next = app.layout("text:数量")!;
+  const cell = app.layout("text:苹果")!;
+  expect(next.x > header.x && cell.y > header.y && cell.x === header.x).toBe(true);
+  await app.press("id:btn-preview-composed");
+  expect(app.value("id:preview-code")?.includes(table)).toBe(true);
+  expect(app.value("id:body-editor")).toBe(body);
+});
+
+test("preview keeps fenced table examples literal and updates a live table", async () => {
+  const app = await openDesktop();
+  await app.press("id:btn-new");
+  await app.press("id:btn-preview");
+  const example = "Fruit | Count\n--- | ---\nPear | 4";
+  await app.paste("id:body-editor", { text: "```md\n" + example + "\n```\n\nName | Qty\n--- | ---\nPlum | 5" });
+  expect(app.texts()).not.toContain("Pear");
+  expect(app.texts()).toContain("Plum");
+  await app.type("id:body-editor", "6");
+  expect(app.texts()).toContain("56");
+});
+
 test("preview controls remain reachable at the minimum window size", async () => {
   const app = await openDesktop();
   await app.setViewport(760, 500);
