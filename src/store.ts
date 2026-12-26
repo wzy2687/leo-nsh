@@ -78,6 +78,7 @@ export class LeoStore {
   readonly leoCommands: Signal<LeoCommandDto[]>;
   readonly lowerTab = signal<"log" | "nav" | "find">("log");
   readonly previewOpen = signal(false);
+  readonly browserPreviewOpen = signal(false);
   readonly editingId = signal<string | null>(null);
   /** The text of the headline that is being typed: its editor sets this while it is there. */
   renameDraft: (() => string) | null = null;
@@ -288,6 +289,7 @@ export class LeoStore {
     settings.setOutlineSettings(next.outlineSettings ?? {});
     this.state.set(next);
     this.bodyTabs.sync(next, { reset: forceBodyReset });
+    this.syncBrowserPreview();
     // The Nav tab's results are of the outline they were found in: another one has none of them.
     const active = next.files.find((f) => f.active)?.id ?? null;
     if (this.navFile !== null && this.navFile !== active) this.clearNav();
@@ -300,6 +302,32 @@ export class LeoStore {
 
   togglePreview() {
     this.previewOpen.update((open) => !open);
+  }
+
+  async previewSubtree() {
+    this.takeRename();
+    const url = this.engine.startBrowserPreview();
+    if (!url) {
+      this.lowerTab.set("log");
+      this.refresh();
+      return;
+    }
+    this.browserPreviewOpen.set(true);
+    const result = await openUrl(url).catch(() => ({ opened: false }));
+    if (!result.opened && this.browserPreviewOpen()) {
+      this.engine.appendLog("error", "Open the Markdown preview in your browser: " + url);
+      this.lowerTab.set("log");
+      this.refresh();
+    }
+  }
+
+  private syncBrowserPreview() {
+    if (this.browserPreviewOpen() && !this.engine.syncBrowserPreview()) this.browserPreviewOpen.set(false);
+  }
+
+  stopBrowserPreview() {
+    this.engine.stopBrowserPreview();
+    this.browserPreviewOpen.set(false);
   }
 
   editBody(session: BodySession, value: string) {
@@ -316,6 +344,7 @@ export class LeoStore {
     settings.setOutlineSettings(next.outlineSettings ?? {});
     this.state.set(next);
     tabs.sync(next, { typing: true });
+    this.syncBrowserPreview();
   }
 
   select(id: string) {
@@ -602,7 +631,10 @@ export class LeoStore {
   confirmLeaving(): Promise<boolean> {
     // One round of questions at a time, whoever asks (the window's close button, Quit).
     this.leaving ??= this.askAboutUnsaved().then(async (ok) => {
-      if (ok) await this.bodyTabs.flush();
+      if (ok) {
+        this.stopBrowserPreview();
+        await this.bodyTabs.flush();
+      }
       return ok;
     }).finally(() => {
       this.leaving = null;

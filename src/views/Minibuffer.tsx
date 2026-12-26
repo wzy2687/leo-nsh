@@ -138,6 +138,12 @@ export function StatusBar() {
       <Text style={{ numberOfLines: 1 }} class="text-xs text-muted-foreground">
         Rust Core
       </Text>
+      <If when={store.browserPreviewOpen()}>
+        <Button testID="stop-browser-preview" accessibilityLabel="Stop Browser Preview"
+          onPress={() => store.stopBrowserPreview()} class="rounded px-1.5 text-xs text-primary hover:bg-accent">
+          Stop Browser Preview
+        </Button>
+      </If>
       <Text style={{ numberOfLines: 1 }} class="min-w-0 flex-1 text-xs text-foreground">
         {store.selectedPath()}
       </Text>

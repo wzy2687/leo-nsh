@@ -15,9 +15,12 @@ export function showNodeMenu(id: string, at: Point) {
   if (!node) return;
   store.select(id);
   const hasChildren = node.has_children;
+  const markdown = store.bodyLanguage() === "markdown" || /^@auto-(md|markdown)\b/.test(node.label.trim());
   Menu.popup(
     [
       item("Edit Headline", () => store.startRename(id), "editHeadline"),
+      ...(markdown ? [item("Preview Subtree in Browser", () => void store.previewSubtree())] : []),
+      ...(store.browserPreviewOpen() ? [item("Stop Browser Preview", () => store.stopBrowserPreview())] : []),
       SEPARATOR,
       item("Insert Node", () => store.insertNode(), "insertNode"),
       item("Insert Child", () => store.insertChildNode()),

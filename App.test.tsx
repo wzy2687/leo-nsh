@@ -374,6 +374,42 @@ test("preview keeps fenced table examples literal and updates a live table", asy
   expect(app.texts()).toContain("56");
 });
 
+test("browser preview: right-click a Markdown root, keep it pinned and stop from another outline", async () => {
+  const app = await openMac();
+  await app.press("id:btn-new");
+  await app.type("id:body-editor", "@language md\nIntro");
+  await app.type("id:minibuffer-input", "insert-child Chapter\n");
+  await app.rightClick("label:New Outline");
+  await app.chooseMenuItem("Preview Subtree in Browser");
+  const url = app.openedUrls()[0];
+  expect(/^http:\/\/127\.0\.0\.1:\d+\/[0-9a-f]{32}\/$/.test(url)).toBe(true);
+  await app.press("label:Chapter");
+  await app.type("id:body-editor", "unsaved");
+  await app.press("id:btn-new");
+  await app.rightClick("label:New Outline");
+  expect(app.menu()?.some(item => item.label === "Preview Subtree in Browser")).toBe(false);
+  await app.chooseMenuItem("Stop Browser Preview");
+  expect(app.count("id:stop-browser-preview")).toBe(0);
+  expect(app.openedUrls()).toEqual([url]);
+});
+
+test("browser preview: inherited Markdown, status bar stop and root deletion", async () => {
+  const app = await openMac();
+  await app.press("id:btn-new");
+  await app.type("id:body-editor", "@language markdown\n");
+  await app.type("id:minibuffer-input", "insert-child Topic\n");
+  await app.rightClick("label:Topic");
+  await app.chooseMenuItem("Preview Subtree in Browser");
+  await app.press("id:stop-browser-preview");
+  expect(app.count("id:stop-browser-preview")).toBe(0);
+  await app.rightClick("label:Topic");
+  await app.chooseMenuItem("Preview Subtree in Browser");
+  expect(app.openedUrls().length).toBe(2);
+  expect(app.openedUrls()[0] === app.openedUrls()[1]).toBe(false);
+  await app.press("id:btn-delete");
+  expect(app.count("id:stop-browser-preview")).toBe(0);
+});
+
 test("preview controls remain reachable at the minimum window size", async () => {
   const app = await openDesktop();
   await app.setViewport(760, 500);

@@ -37,6 +37,14 @@ On desktop, keep at least one tab in the main window. Drag another tab outside t
 
 Click an editor to make its node current for the outline and Preview. Closing a node tab leaves its edits in the outline. Saving writes the changes from all groups and floating editors.
 
+## Live Markdown preview in a browser
+
+Right-click a Markdown node in the outline and choose **Preview Subtree in Browser**. Use `@language md` or `@language markdown` in the body or an ancestor, or select an `@auto-md` tree. The default browser opens a read-only page with a table of contents. The selected node is the document title. Its children start at heading level one, including those in collapsed branches. Section definitions such as `<< topic >>` expand at their references. The preview skips `@ignore` branches and renders each body as a separate Markdown block.
+
+Edit any descendant without saving. Changes to text, headings and tree order appear on the same page. Switching tabs keeps the original root pinned. Starting a preview for another root replaces the previous preview. Choose **Stop Browser Preview** in the status bar or an outline node's context menu to disconnect. Closing the source file or removing the last occurrence of the root also stops the service.
+
+The service listens only on `127.0.0.1` at a temporary URL. Keep the URL private. The page renders Markdown tables and fenced code. It does not run node scripts, serve files from disk or download external images.
+
 ## Compatibility with Leo
 
 Outlines and external files go both ways between Leo NSH and Leo (Python):

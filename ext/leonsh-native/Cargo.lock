@@ -995,6 +995,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "httparse"
+version = "1.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
+
+[[package]]
 name = "httpdate"
 version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1358,7 +1364,10 @@ version = "0.1.0"
 dependencies = [
  "boa_engine",
  "chrono",
+ "getrandom",
+ "httparse",
  "imbl",
+ "markdown",
  "nsh-base",
  "nsh-core",
  "oxc",
@@ -1368,6 +1377,7 @@ dependencies = [
  "serde",
  "serde_json",
  "similar",
+ "tokio",
 ]
 
 [[package]]

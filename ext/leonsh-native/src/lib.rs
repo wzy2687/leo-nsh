@@ -1,6 +1,7 @@
 //! `leonsh-native`: Pure Rust Leo Editor workspace engine & cross-platform dialogs exposed to NSH TSX.
 
 pub mod atfile;
+mod browser_preview;
 pub mod dialogs;
 pub mod find;
 pub mod importer;
@@ -46,13 +47,47 @@ impl NativeDialogs {
 #[class]
 pub struct LeoEngine {
     ws: Workspace,
+    preview: Option<browser_preview::BrowserPreview>,
 }
 
 #[class]
 impl LeoEngine {
     /// Creates a new workspace preloaded with `demo.leo`.
     pub fn new() -> Self {
-        Self { ws: Workspace::new() }
+        Self { ws: Workspace::new(), preview: None }
+    }
+
+    /// Pin the selected subtree. A new root always gets its own private URL.
+    pub fn start_browser_preview(&mut self) -> String {
+        let Some(doc) = self.ws.active_doc() else { return String::new() };
+        if let Some(active) = self.preview.as_ref().filter(|p| p.matches(doc)) {
+            return active.url.clone();
+        }
+        match browser_preview::BrowserPreview::start(doc) {
+            Ok(preview) => {
+                let url = preview.url.clone();
+                self.preview = Some(preview);
+                url
+            }
+            Err(error) => {
+                self.ws.log_err(format!("Could not start Markdown preview: {error}"));
+                String::new()
+            }
+        }
+    }
+
+    /// Publish the latest in-memory outline. False means the pinned root is gone.
+    pub fn sync_browser_preview(&mut self) -> bool {
+        if self.preview.as_mut().is_some_and(|p| p.sync(&self.ws)) {
+            return true;
+        }
+        self.stop_browser_preview();
+        false
+    }
+
+    /// Close the local listener and disconnect its browser clients.
+    pub fn stop_browser_preview(&mut self) {
+        self.preview = None;
     }
 
     /// Load trusted personal settings and scripts at application startup.

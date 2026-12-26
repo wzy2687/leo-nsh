@@ -613,7 +613,7 @@ fn host_op(ws: &mut Workspace, op: &str, a: &str, b: &str, c: &str) -> Result<St
             o.changed = !a.is_empty();
             Ok(String::new())
         }
-        "expanded_body" => crate::sentinels::expanded_body(o, a),
+        "expanded_body" => crate::sentinels::expanded_body(&o.nodes, a),
         "is_section" => Ok(flag(crate::sentinels::is_section_definition(a))),
         "script" => {
             // The text of a node's tree as a script: @others and sections expanded.

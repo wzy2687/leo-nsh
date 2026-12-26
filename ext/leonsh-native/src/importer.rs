@@ -10,7 +10,7 @@ fn placeholder_headline(level: usize) -> String {
     format!("placeholder level {level}")
 }
 
-fn is_placeholder(headline: &str) -> bool {
+pub(crate) fn is_placeholder(headline: &str) -> bool {
     headline
         .strip_prefix("placeholder level ")
         .is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit()))
