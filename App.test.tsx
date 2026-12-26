@@ -135,7 +135,7 @@ test("minibuffer runs hoist, dehoist, and opens real LeoPyRef.leo in a new tab",
   await app.press("id:btn-exit-hoist");
   expect(app.texts()).not.toContain("Exit Hoist");
 
-  await app.type("id:minibuffer-input", "open ../leo-editor/leo/core/LeoPyRef.leo\n");
+  await app.type("id:minibuffer-input", "open tests/fixtures/LeoPyRef.leo\n");
   const texts = app.texts();
   expect(texts).toContain("LeoPyRef.leo");
   expect(texts).toContain("Startup");

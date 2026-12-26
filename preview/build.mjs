@@ -15,14 +15,25 @@ function asset(name, data) {
 
 const result = await build({
   stdin: {
-    contents: 'export {render} from "./render.mjs"; export {default as purify} from "dompurify";',
+    contents: 'export {render} from "./render.mjs"; export {diagramKind, renderDiagram} from "./diagrams/index.mjs"; export {default as purify} from "dompurify";',
     resolveDir: process.cwd(),
   },
   bundle: true, write: false, minify: true, platform: "browser",
+  external: ["./boards.js", "./infographic.js"],
   format: "iife", globalName: "LeoMarkdown", target: "es2022",
 });
 asset("renderer.js", result.outputFiles[0].contents);
 asset("mermaid.js", readFileSync("node_modules/mermaid/dist/mermaid.min.js"));
+
+// The worker scripts have no imports or network access. DOM renderers are lazy ES modules.
+for (const name of ["layout", "vega", "echarts", "boards", "infographic"]) {
+  const worker = ["layout", "vega", "echarts"].includes(name);
+  const result = await build({
+    absWorkingDir: process.cwd(), entryPoints: ["./diagrams/" + name + ".mjs"], platform: "browser", target: "es2022",
+    bundle: true, minify: true, write: false, format: worker ? "iife" : "esm",
+  });
+  asset(name + ".js", result.outputFiles[0].contents);
+}
 
 const fonts = new Set();
 const css = read("node_modules/katex/dist/katex.min.css")
@@ -39,9 +50,15 @@ const notices = [];
 const lock = JSON.parse(read("package-lock.json"));
 for (const [dir, dep] of Object.entries(lock.packages)) {
   if (!dir || dep.dev || dep.optional || dir.includes("@types/") || dir === "node_modules/esbuild") continue;
-  const files = readdirSync(dir).filter(name => /^(license|copying)(\.md|\.txt)?$/i.test(name));
+  const files = readdirSync(dir).filter(name => /^(license|license-mit|copying)(\.md|\.txt)?$/i.test(name));
   const pkg = JSON.parse(read(dir + "/package.json"));
   let license = files.map(f => read(dir + "/" + f)).join("\n");
+  if (pkg.name === "@viz-js/viz") license = read("graphviz-notices.txt");
+  if (!license && ["@antv/event-emitter", "measury"].includes(pkg.name) && dep.license === "MIT") {
+    const project = pkg.name === "measury" ? "Aarebecca/measury" : "antvis/event-emitter";
+    license = "https://github.com/" + project + "\n" +
+      read("node_modules/katex/LICENSE").replace(/^Copyright.*$/m, "Copyright (c) " + project + " contributors");
+  }
   if (!license && ["strictdom", "fastdom"].includes(pkg.name)) {
     license = read(dir + "/README.md").split("## License")[1];
   }

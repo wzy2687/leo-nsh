@@ -1,4 +1,5 @@
 // The same pipeline is used by the offline browser bundle and the Node tests.
+import { diagramLanguages } from "./diagrams/index.mjs";
 import { unified } from "unified";
 import remarkParse from "remark-parse";
 import remarkGfm from "remark-gfm";
@@ -114,7 +115,7 @@ const processor = unified()
   .use(remarkRehype, { footnoteLabel: "脚注", footnoteBackLabel: "返回正文" })
   .use(resources)
   .use(rehypeKatex, { trust: false, maxSize: 20, maxExpand: 1000 })
-  .use(rehypeHighlight, { languages: all, plainText: ["mermaid", "text", "plain"] })
+  .use(rehypeHighlight, { languages: all, plainText: [...diagramLanguages, "text", "plain"] })
   .use(rehypeStringify)
   .freeze();
 

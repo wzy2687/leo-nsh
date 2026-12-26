@@ -291,7 +291,9 @@ pub(crate) struct ChildOutput {
 /// what it started, since the program waits for it (0 or less: it is waited for for ever).
 pub(crate) fn run_child(mut command: std::process::Command, input: Option<Vec<u8>>, seconds: f64) -> Result<ChildOutput, String> {
     use std::io::{Read, Write};
-    use std::process::{Command, Stdio};
+    #[cfg(unix)]
+    use std::process::Command;
+    use std::process::Stdio;
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 

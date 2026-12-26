@@ -492,10 +492,7 @@ mod tests {
     #[test]
     fn parses_and_roundtrips_real_leopyref_leo() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../leo-editor/leo/core/LeoPyRef.leo");
-        if !path.exists() {
-            return;
-        }
+            .join("../../tests/fixtures/LeoPyRef.leo");
         let xml = std::fs::read_to_string(&path).expect("read LeoPyRef.leo");
         let parsed = parse_leo_xml(&xml).expect("parse LeoPyRef.leo");
         assert!(parsed.nodes.len() > 200, "expected hundreds of nodes in LeoPyRef.leo");

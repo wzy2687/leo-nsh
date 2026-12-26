@@ -56,6 +56,23 @@ The browser renders Markdown locally, including the following extensions.
 
 The service listens only on `127.0.0.1` at a temporary URL. Keep the URL private. The preview serves only explicitly referenced local images, displays raw HTML as text, and never runs node scripts or fetches remote images. These extensions apply to the browser preview. The native Preview pane retains its own renderer.
 
+### Diagrams and charts
+
+Open [the diagram examples](docs/professional-diagrams.leo) in LeoNSH and preview the root. Each child contains a working example. Use a fenced code block with the language below, then edit the source to update its diagram. For example, change a number in the first child's `series` to move a point on the line.
+
+| Fence language | Input |
+| --- | --- |
+| `echarts` | Apache ECharts option object in JSON |
+| `vega-lite`, `vegalite`, `vega` | Vega-Lite or Vega JSON with inline data |
+| `dot`, `graphviz` | Graphviz DOT graph or digraph |
+| `plantuml`, `puml` | PlantUML text, with optional `@startuml` and `@enduml` |
+| `infographic` | AntV Infographic template and data in its text syntax or JSON |
+| `drawio`, `draw.io` | First page of a draw.io XML file or a single `mxGraphModel` |
+| `canvas`, `json-canvas`, `jsoncanvas` | JSON Canvas nodes, groups and edges |
+| `mermaid` | Mermaid diagram source |
+
+The browser loads engines from LeoNSH on demand and displays static SVG images. No Java installation, Graphviz executable or cloud service is needed. Use literal JSON and inline data. JavaScript callbacks, external datasets, PlantUML includes and online icons are unavailable. Canvas file and URL nodes display their labels. draw.io supports common shapes, connectors and plain labels. Specialized stencils and rich formatting may render differently. If a diagram fails, hover over the message above its source for details and edit the block to retry.
+
 ## Compatibility with Leo
 
 Outlines and external files go both ways between Leo NSH and Leo (Python):
@@ -282,3 +299,5 @@ npm run build
 - **NSH 0.10.1** ([Apache-2.0](third-party-licenses/NSH-LICENSE-APACHE.txt)) — Leo NSH uses the NSH runtime and native UI components.
 
 The browser preview bundles its [dependency notices](preview/dist/licenses.txt.gz). Open **开源许可** under the table of contents to read them. When distributing Leo NSH, include the [third-party license files](third-party-licenses/) with the application.
+
+The minibuffer and XML tests use a pinned [LeoPyRef.leo](tests/fixtures/LeoPyRef.leo) from [Leo Editor at 6721deac79](https://github.com/leo-editor/leo-editor/blob/6721deac79/leo/core/LeoPyRef.leo), covered by the [Leo Editor MIT license](third-party-licenses/Leo-Editor-LICENSE.txt).

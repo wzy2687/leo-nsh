@@ -4,10 +4,17 @@
   "type": "module",
   "scripts": {
     "build": "node build.mjs",
-    "test": "node --test render.test.mjs"
+    "test": "node --test render.test.mjs diagrams.test.mjs"
   },
   "dependencies": {
+    "@antv/infographic": "0.2.20",
+    "@maxgraph/core": "0.25.3",
+    "@open-pencil/drawio": "0.19.0",
+    "@plantuml/core": "1.2026.10",
+    "@viz-js/viz": "3.32.0",
+    "@xmldom/xmldom": "0.9.12",
     "dompurify": "3.5.2",
+    "echarts": "6.1.0",
     "esbuild": "0.28.2",
     "katex": "0.16.47",
     "lowlight": "3.3.0",
@@ -22,6 +29,9 @@
     "remark-parse": "11.0.0",
     "remark-rehype": "11.1.2",
     "unified": "11.0.5",
-    "unist-util-visit": "5.2.0"
+    "unist-util-visit": "5.2.0",
+    "vega": "6.4.5",
+    "vega-interpreter": "2.3.5",
+    "vega-lite": "6.5.0"
   }
 }

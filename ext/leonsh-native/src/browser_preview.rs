@@ -355,6 +355,31 @@ async fn respond(
             include_bytes!("../../../preview/dist/mermaid.js.gz"),
             true,
         ),
+        Some("vega.js") => (
+            "text/javascript",
+            include_bytes!("../../../preview/dist/vega.js.gz"),
+            true,
+        ),
+        Some("echarts.js") => (
+            "text/javascript",
+            include_bytes!("../../../preview/dist/echarts.js.gz"),
+            true,
+        ),
+        Some("layout.js") => (
+            "text/javascript",
+            include_bytes!("../../../preview/dist/layout.js.gz"),
+            true,
+        ),
+        Some("infographic.js") => (
+            "text/javascript",
+            include_bytes!("../../../preview/dist/infographic.js.gz"),
+            true,
+        ),
+        Some("boards.js") => (
+            "text/javascript",
+            include_bytes!("../../../preview/dist/boards.js.gz"),
+            true,
+        ),
         Some("katex.css") => (
             "text/css",
             include_bytes!("../../../preview/dist/katex.css.gz"),
@@ -395,10 +420,15 @@ async fn respond(
         format!("{mime}; charset=utf-8")
     };
     let encoding = if gzip { "Content-Encoding: gzip\r\n" } else { "" };
-    let policy = if mime.starts_with("image/") {
+    // Only the isolated layout worker needs WebAssembly. Chart workers cannot fetch data.
+    let policy = if route == Some("layout.js") {
+        "default-src 'none'; script-src 'wasm-unsafe-eval'"
+    } else if matches!(route, Some("vega.js" | "echarts.js")) {
+        "default-src 'none'"
+    } else if mime.starts_with("image/") {
         "sandbox; default-src 'none'; style-src 'unsafe-inline'"
     } else {
-        "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src data:; \
+        "default-src 'none'; script-src 'self'; worker-src 'self'; style-src 'self' 'unsafe-inline'; font-src data:; \
          connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
     };
     let headers = format!(

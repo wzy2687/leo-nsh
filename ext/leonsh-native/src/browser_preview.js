@@ -15,7 +15,7 @@ document.documentElement.dataset.theme = theme.value;
 
 let mermaidReady;
 let diagramId = 0;
-let diagramQueue = Promise.resolve();
+const diagramQueues = new Map();
 const diagramSources = new WeakMap();
 
 function loadMermaid() {
@@ -28,35 +28,47 @@ function loadMermaid() {
   });
 }
 
-function drawDiagram(pre) {
+async function mermaidSVG(source, variant) {
+  const mermaid = await loadMermaid();
+  mermaid.initialize({
+    startOnLoad: false, securityLevel: "strict", suppressErrorRendering: true,
+    theme: variant === "dark" ? "dark" : "default",
+    htmlLabels: false, flowchart: { htmlLabels: false }, maxTextSize: 50000,
+    secure: ["secure", "securityLevel", "startOnLoad", "maxTextSize", "maxEdges", "suppressErrorRendering", "htmlLabels"],
+  });
+  const { svg } = await mermaid.render("diagram" + ++diagramId, source);
+  return svg;
+}
+
+function drawDiagram(pre, kind) {
   const source = pre.textContent;
   const variant = theme.value;
-  // Mermaid shares a document and theme across renders. Skip work superseded by typing.
-  diagramQueue = diagramQueue.then(async () => {
+  // Each worker processes one diagram at a time. Unrelated engines run independently.
+  const engine = { plantuml: "layout", graphviz: "layout", "vega-lite": "vega" }[kind] || kind;
+  const queued = diagramQueues.get(engine) || Promise.resolve();
+  const job = queued.then(async () => {
     if (!pre.isConnected || theme.value !== variant) return;
-    const mermaid = await loadMermaid();
-    mermaid.initialize({
-      startOnLoad: false, securityLevel: "strict", suppressErrorRendering: true,
-      theme: variant === "dark" ? "dark" : "default",
-      htmlLabels: false, flowchart: { htmlLabels: false }, maxTextSize: 50000,
-      secure: ["secure", "securityLevel", "startOnLoad", "maxTextSize", "maxEdges", "suppressErrorRendering", "htmlLabels"],
-    });
-    const { svg } = await mermaid.render("diagram" + ++diagramId, source);
+    const svg = kind === "mermaid" ? await mermaidSVG(source, variant)
+      : await LeoMarkdown.renderDiagram(kind, source, variant === "dark");
+    if (!pre.isConnected || theme.value !== variant) return;
     const img = new Image();
     img.className = "diagram";
-    img.alt = "Mermaid 图表";
+    img.alt = (kind === "mermaid" ? "Mermaid" : kind) + " 图表";
+    img.dataset.kind = kind;
     diagramSources.set(img, source);
     // A static SVG image keeps the diagram's CSS, IDs and links out of the document.
     img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg);
     await img.decode();
     if (pre.isConnected && theme.value === variant) keepPosition(() => pre.replaceWith(img));
-  }).catch(() => {
+  }).catch(error => {
     if (!pre.isConnected || theme.value !== variant) return;
     const note = document.createElement("div");
     note.className = "diagram-error";
-    note.textContent = "图表暂时无法渲染，已保留 Mermaid 源码。";
+    note.textContent = kind + " 图表暂时无法渲染，已保留源码。";
+    note.title = String(error.message || error).slice(0, 180);
     keepPosition(() => pre.before(note));
   });
+  diagramQueues.set(engine, job);
 }
 
 function renderBody(body, { markdown, id, images }, previous) {
@@ -81,11 +93,18 @@ function renderBody(body, { markdown, id, images }, previous) {
   }
   // Editing prose next to a diagram should not flash its source or restart layout.
   const diagrams = previous?.querySelectorAll("img.diagram");
-  body.querySelectorAll("pre > code.language-mermaid").forEach((code, index) => {
-    const img = diagrams?.[index];
-    if (img && diagramSources.get(img) === code.textContent) code.parentElement.replaceWith(img);
-    else drawDiagram(code.parentElement);
-  });
+  let index = 0;
+  for (const code of body.querySelectorAll("pre > code")) {
+    const kind = LeoMarkdown.diagramKind(code);
+    if (!kind) continue;
+    const img = diagrams?.[index++];
+    if (img?.dataset.kind === kind && diagramSources.get(img) === code.textContent) {
+      code.parentElement.replaceWith(img);
+    } else {
+      code.parentElement.classList.add("diagram-source");
+      drawDiagram(code.parentElement, kind);
+    }
+  }
 }
 
 // A diagram or theme above the viewport can change height after the SSE update.
@@ -104,7 +123,7 @@ theme.addEventListener("change", () => keepPosition(() => {
   document.documentElement.dataset.theme = theme.value;
   try { sessionStorage.setItem("theme", theme.value); } catch {}
   for (const { section, item } of nodes.values()) {
-    if (section.querySelector(".diagram, code.language-mermaid")) renderBody(section.lastElementChild, item);
+    if (section.querySelector(".diagram, .diagram-source")) renderBody(section.lastElementChild, item);
   }
 }));
 
