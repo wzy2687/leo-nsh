@@ -52,6 +52,7 @@ fn streams_unsaved_changes_only_under_the_original_root() {
     }
     let mut stream = request_page(&url, "events", None);
     let first = event(&mut stream);
+    assert_eq!(first["selected"], 1);
     assert_eq!(first["order"], serde_json::json!([1, 2]));
     let body = first["changed"][1]["html"].as_str().unwrap();
     assert!(body.contains("<table>") && body.contains("初稿"));
@@ -60,6 +61,7 @@ fn streams_unsaved_changes_only_under_the_original_root() {
     engine.set_body("**定稿**".into());
     assert!(engine.sync_browser_preview());
     let edit = event(&mut stream);
+    assert_eq!(edit["selected"], 2);
     assert!(edit.get("order").is_none());
     assert_eq!(edit["changed"].as_array().unwrap().len(), 1);
     assert_eq!(edit["changed"][0]["title"], "Chapter");
@@ -112,5 +114,40 @@ fn preserves_clones_and_reorders_nodes_without_resending_unchanged_bodies() {
     let after = renderer.render(&outline.nodes, &root);
     assert_eq!(after[1].title, "B");
     assert_eq!(after[1].id, before[3].id);
-    assert!(updates(&before, &after).contains("\"changed\":[]"));
+    let frame = Frame {
+        page: after,
+        selected: None,
+    };
+    assert!(updates(&before, &frame).contains("\"changed\":[]"));
+}
+
+#[test]
+fn selection_alone_follows_the_exact_occurrence_inside_the_pinned_subtree() {
+    let mut engine = LeoEngine::new();
+    engine.new_outline();
+    let root = engine.insert_child_at("0".into(), "abook".into());
+    let c4 = engine.insert_child_at(root.clone(), "c4".into());
+    let clone = engine
+        .ws
+        .active_doc_mut()
+        .unwrap()
+        .outline
+        .clone_node(&[0, 0, 0])
+        .unwrap();
+    engine.select(root);
+    let mut stream = request_page(&engine.start_browser_preview(), "events", None);
+    let first = event(&mut stream);
+    assert_eq!(first["order"], serde_json::json!([1, 2, 3]));
+    for (position, selected) in [
+        (c4, Some(2)),
+        (crate::model::encode_pos(&clone), Some(3)),
+        ("0".into(), None),
+    ] {
+        engine.select(position);
+        assert!(engine.sync_browser_preview());
+        let change = event(&mut stream);
+        assert_eq!(change["selected"], serde_json::json!(selected));
+        assert_eq!(change["changed"], serde_json::json!([]));
+        assert!(change.get("order").is_none());
+    }
 }

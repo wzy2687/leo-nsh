@@ -4,6 +4,8 @@ const nav = document.querySelector("nav");
 const statusText = document.querySelector("#status");
 const nodes = new Map();
 let active;
+let selectedId;
+let lastScrollY = window.scrollY;
 
 function currentSection() {
   let current = main.firstElementChild;
@@ -13,8 +15,9 @@ function currentSection() {
   return current;
 }
 
-function highlight() {
-  const link = nodes.get(currentSection()?.id)?.link;
+function highlight(section = currentSection()) {
+  lastScrollY = window.scrollY;
+  const link = nodes.get(section?.id)?.link;
   if (link === active) return;
   active?.removeAttribute("aria-current");
   active = link;
@@ -22,6 +25,20 @@ function highlight() {
   if (active && (active.offsetTop < nav.scrollTop || active.offsetTop + active.offsetHeight > nav.scrollTop + nav.clientHeight)) {
     nav.scrollTop = active.offsetTop - nav.clientHeight / 2;
   }
+}
+
+function follow(section) {
+  const { top, bottom, height } = section.getBoundingClientRect();
+  const start = document.querySelector("header").getBoundingClientRect().bottom;
+  const end = window.innerHeight;
+  // Reveal a short chapter in full. Keep the reader's place inside long chapters.
+  const visible = Math.min(bottom, end) - Math.max(top, start);
+  const needed = height <= end - start - 24 ? height : 80;
+  if (visible + 1 < needed) {
+    section.scrollIntoView({ block: "start", behavior: "instant" });
+  }
+  // At the end of the document the chapter may never reach the top of the viewport.
+  highlight(section);
 }
 
 // Keep the actual elements, including selections and horizontal scroll in other sections.
@@ -33,7 +50,7 @@ function arrange(parent, children) {
   }
 }
 
-function update({ order, changed }) {
+function update({ order, changed, selected }) {
   const anchor = currentSection();
   const top = anchor?.getBoundingClientRect().top;
   if (order) {
@@ -89,10 +106,19 @@ function update({ order, changed }) {
   if (anchor?.isConnected && window.scrollY > 0) {
     window.scrollBy(0, anchor.getBoundingClientRect().top - top);
   }
-  highlight();
+  const section = nodes.get(String(selected))?.section;
+  if (section && (selected !== selectedId || changed.some(s => s.id === selected))) {
+    follow(section);
+  } else if (!active?.isConnected || !section) {
+    highlight();
+  }
+  selectedId = selected;
 }
 
-window.addEventListener("scroll", highlight, { passive: true });
+window.addEventListener("scroll", () => {
+  // Ignore the scroll event queued by follow() itself.
+  if (window.scrollY !== lastScrollY) highlight();
+}, { passive: true });
 const events = new EventSource("events");
 events.onmessage = event => {
   update(JSON.parse(event.data));

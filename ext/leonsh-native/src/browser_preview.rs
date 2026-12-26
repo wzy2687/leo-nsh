@@ -1,5 +1,5 @@
-//! One read-only local preview per workspace. Only persistent node maps cross
-//! the thread boundary. Markdown rendering and slow readers never block edits.
+//! One read-only local preview per workspace. Markdown rendering and slow
+//! readers never block edits.
 use crate::model::{NodeMap, PosPath};
 use crate::sentinels::{expanded_body, is_section_definition};
 use crate::workspace::{OpenDoc, Workspace};
@@ -21,7 +21,14 @@ pub struct BrowserPreview {
     file: u32,
     root: String,
     position: PosPath,
-    updates: watch::Sender<NodeMap>,
+    updates: watch::Sender<Snapshot>,
+}
+
+#[derive(Clone)]
+struct Snapshot {
+    nodes: NodeMap,
+    // Relative to the pinned root, so clones can be followed independently.
+    selected: Option<PosPath>,
 }
 
 impl BrowserPreview {
@@ -51,16 +58,19 @@ impl BrowserPreview {
             let _guard = runtime.enter();
             TcpListener::from_std(listener)?
         };
-        let (updates, mut input) = watch::channel(doc.outline.nodes.clone());
+        let (updates, mut input) = watch::channel(Snapshot {
+            nodes: doc.outline.nodes.clone(),
+            selected: Some(Vec::new()),
+        });
         let gnx = root.clone();
         std::thread::Builder::new()
             .name("markdown-preview".into())
             .spawn(move || {
                 runtime.block_on(async move {
                     let mut renderer = Renderer::default();
-                    let nodes = input.borrow_and_update().clone();
-                    let (pages, current) = watch::channel(renderer.render(&nodes, &gnx));
-                    drop(nodes);
+                    let mut snapshot = input.borrow_and_update().clone();
+                    let mut page = renderer.render(&snapshot.nodes, &gnx);
+                    let (pages, current) = watch::channel(renderer.frame(&page, &snapshot));
                     tokio::spawn(serve(listener, host, path, current));
                     // Dropping the sender ends the runtime, listener and all event streams.
                     while input.changed().await.is_ok() {
@@ -68,10 +78,14 @@ impl BrowserPreview {
                         if input.has_changed().is_err() {
                             break;
                         }
-                        let nodes = input.borrow_and_update().clone();
-                        let page = renderer.render(&nodes, &gnx);
-                        if *pages.borrow() != page {
-                            pages.send_replace(page);
+                        let next = input.borrow_and_update().clone();
+                        if !snapshot.nodes.ptr_eq(&next.nodes) {
+                            page = renderer.render(&next.nodes, &gnx);
+                        }
+                        snapshot = next;
+                        let frame = renderer.frame(&page, &snapshot);
+                        if *pages.borrow() != frame {
+                            pages.send_replace(frame);
                         }
                     }
                 });
@@ -96,9 +110,18 @@ impl BrowserPreview {
             };
             self.position = path;
         }
-        if !self.updates.borrow().ptr_eq(&outline.nodes) {
-            self.updates.send_replace(outline.nodes.clone());
-        }
+        let selected = outline
+            .selected
+            .strip_prefix(self.position.as_slice())
+            .filter(|_| ws.active_id == Some(self.file));
+        self.updates.send_if_modified(|last| {
+            if last.nodes.ptr_eq(&outline.nodes) && last.selected.as_deref() == selected {
+                return false;
+            }
+            last.nodes = outline.nodes.clone();
+            last.selected = selected.map(<[usize]>::to_vec);
+            true
+        });
         !self.updates.is_closed()
     }
 }
@@ -113,21 +136,42 @@ struct Section {
 
 type Page = Arc<Vec<Arc<Section>>>;
 
+#[derive(Clone, Default, PartialEq)]
+struct Frame {
+    page: Page,
+    selected: Option<usize>,
+}
+
 #[derive(Default)]
 struct Renderer {
     next_id: usize,
+    positions: HashMap<PosPath, usize>,
     // Clones share text but need a separate DOM element per occurrence.
     cache: HashMap<(String, usize), (String, Arc<Section>)>,
 }
 
 impl Renderer {
+    fn frame(&self, page: &Page, snapshot: &Snapshot) -> Frame {
+        let selected = snapshot
+            .selected
+            .as_ref()
+            .and_then(|path| self.positions.get(path))
+            .copied();
+        Frame {
+            page: page.clone(),
+            selected,
+        }
+    }
+
     fn render(&mut self, nodes: &NodeMap, root: &str) -> Page {
         let mut order = Vec::new();
         let mut occurrences = HashMap::new();
-        let mut stack = vec![(root, 0)];
+        self.positions.clear();
+        let mut stack = vec![(root, Vec::new())];
         let mut ancestors = Vec::new();
         let mut previous = std::mem::take(&mut self.cache);
-        while let Some((gnx, depth)) = stack.pop() {
+        while let Some((gnx, path)) = stack.pop() {
+            let depth = path.len();
             ancestors.truncate(depth);
             if ancestors.contains(&gnx) {
                 continue;
@@ -135,11 +179,20 @@ impl Renderer {
             ancestors.push(gnx);
             let Some(node) = nodes.get(gnx) else { continue };
             let headline = node.headline.trim();
-            if depth > 0 && (node.is_ignored() || is_section_definition(headline)) {
+            if depth > 0 && node.is_ignored() {
                 continue;
             }
-            for child in node.children.iter().rev() {
-                stack.push((child.as_str(), depth + 1));
+            if depth > 0 && is_section_definition(headline) {
+                // A section has no heading of its own. Follow the enclosing chapter.
+                if let Some(&parent) = self.positions.get(&path[..depth - 1]) {
+                    self.positions.insert(path, parent);
+                }
+                continue;
+            }
+            for (index, child) in node.children.iter().enumerate().rev() {
+                let mut child_path = path.clone();
+                child_path.push(index);
+                stack.push((child.as_str(), child_path));
             }
             let title = if depth == 0 {
                 node.at_file_directive().map_or(headline, |(_, path)| path)
@@ -177,6 +230,7 @@ impl Renderer {
                     })
                 }
             };
+            self.positions.insert(path, section.id);
             order.push(section.clone());
             self.cache.insert(key, (text, section));
         }
@@ -184,16 +238,26 @@ impl Renderer {
     }
 }
 
-fn updates(previous: &[Arc<Section>], page: &[Arc<Section>]) -> String {
+fn updates(previous: &Page, frame: &Frame) -> String {
+    let Frame { page, selected } = frame;
+    if Arc::ptr_eq(previous, page) {
+        return format!(
+            "data: {}\n\n",
+            serde_json::json!({ "selected": selected, "changed": [] })
+        );
+    }
     if previous.iter().map(|s| s.id).eq(page.iter().map(|s| s.id)) {
         // Most edits touch only one body. No need to transmit or reconcile the tree.
         let changed: Vec<_> = previous
             .iter()
-            .zip(page)
+            .zip(page.iter())
             .filter(|(a, b)| !Arc::ptr_eq(a, b))
             .map(|(_, section)| section.as_ref())
             .collect();
-        return format!("data: {}\n\n", serde_json::json!({ "changed": changed }));
+        return format!(
+            "data: {}\n\n",
+            serde_json::json!({ "selected": selected, "changed": changed })
+        );
     }
     let old: HashSet<_> = previous.iter().map(Arc::as_ptr).collect();
     let changed: Vec<_> = page
@@ -204,11 +268,11 @@ fn updates(previous: &[Arc<Section>], page: &[Arc<Section>]) -> String {
     let order: Vec<_> = page.iter().map(|s| s.id).collect();
     format!(
         "data: {}\n\n",
-        serde_json::json!({ "order": order, "changed": changed })
+        serde_json::json!({ "selected": selected, "order": order, "changed": changed })
     )
 }
 
-async fn serve(listener: TcpListener, host: String, path: String, page: watch::Receiver<Page>) {
+async fn serve(listener: TcpListener, host: String, path: String, page: watch::Receiver<Frame>) {
     let slots = Arc::new(tokio::sync::Semaphore::new(16));
     while let Ok((socket, _)) = listener.accept().await {
         let Ok(slot) = slots.clone().try_acquire_owned() else {
@@ -252,7 +316,7 @@ async fn respond(
     mut socket: TcpStream,
     host: &str,
     path: &str,
-    mut current: watch::Receiver<Page>,
+    mut current: watch::Receiver<Frame>,
 ) -> io::Result<()> {
     let req = timeout(Duration::from_secs(3), request(&mut socket, host)).await?;
     let (mime, body) = match req.as_deref().and_then(|p| p.strip_prefix(path)) {
@@ -278,7 +342,7 @@ async fn respond(
     loop {
         let next = current.borrow_and_update().clone();
         write(&mut socket, &updates(&previous, &next)).await?;
-        previous = next;
+        previous = next.page;
         loop {
             match timeout(Duration::from_secs(10), current.changed()).await {
                 Ok(Ok(())) => break,
