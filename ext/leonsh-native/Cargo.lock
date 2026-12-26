@@ -1371,6 +1371,7 @@ dependencies = [
  "nsh-base",
  "nsh-core",
  "oxc",
+ "percent-encoding",
  "quick-xml",
  "regex",
  "rfd",

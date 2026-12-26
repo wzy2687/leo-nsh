@@ -1,4 +1,5 @@
 .nsh/
 target/
+preview/node_modules/
 ext/*/target/
 .DS_Store

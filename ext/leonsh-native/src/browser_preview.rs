@@ -6,6 +6,7 @@ use crate::workspace::{OpenDoc, Workspace};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -13,6 +14,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
 
+mod images;
 #[cfg(test)]
 mod tests;
 
@@ -27,6 +29,7 @@ pub struct BrowserPreview {
 #[derive(Clone)]
 struct Snapshot {
     nodes: NodeMap,
+    base: PathBuf,
     // Relative to the pinned root, so clones can be followed independently.
     selected: Option<PosPath>,
 }
@@ -60,6 +63,7 @@ impl BrowserPreview {
         };
         let (updates, mut input) = watch::channel(Snapshot {
             nodes: doc.outline.nodes.clone(),
+            base: images::parent_directory(&doc.outline, &position),
             selected: Some(Vec::new()),
         });
         let gnx = root.clone();
@@ -69,7 +73,7 @@ impl BrowserPreview {
                 runtime.block_on(async move {
                     let mut renderer = Renderer::default();
                     let mut snapshot = input.borrow_and_update().clone();
-                    let mut page = renderer.render(&snapshot.nodes, &gnx);
+                    let mut page = renderer.render(&snapshot.nodes, &gnx, &snapshot.base);
                     let (pages, current) = watch::channel(renderer.frame(&page, &snapshot));
                     tokio::spawn(serve(listener, host, path, current));
                     // Dropping the sender ends the runtime, listener and all event streams.
@@ -79,8 +83,8 @@ impl BrowserPreview {
                             break;
                         }
                         let next = input.borrow_and_update().clone();
-                        if !snapshot.nodes.ptr_eq(&next.nodes) {
-                            page = renderer.render(&next.nodes, &gnx);
+                        if !snapshot.nodes.ptr_eq(&next.nodes) || snapshot.base != next.base {
+                            page = renderer.render(&next.nodes, &gnx, &next.base);
                         }
                         snapshot = next;
                         let frame = renderer.frame(&page, &snapshot);
@@ -114,11 +118,14 @@ impl BrowserPreview {
             .selected
             .strip_prefix(self.position.as_slice())
             .filter(|_| ws.active_id == Some(self.file));
+        let base = images::parent_directory(outline, &self.position);
         self.updates.send_if_modified(|last| {
-            if last.nodes.ptr_eq(&outline.nodes) && last.selected.as_deref() == selected {
+            if last.nodes.ptr_eq(&outline.nodes) && last.selected.as_deref() == selected && last.base == base
+            {
                 return false;
             }
             last.nodes = outline.nodes.clone();
+            last.base = base;
             last.selected = selected.map(<[usize]>::to_vec);
             true
         });
@@ -131,7 +138,10 @@ struct Section {
     id: usize,
     depth: usize,
     title: String,
-    html: String,
+    markdown: String,
+    images: Vec<String>,
+    #[serde(skip)]
+    base: PathBuf,
 }
 
 type Page = Arc<Vec<Arc<Section>>>;
@@ -147,7 +157,7 @@ struct Renderer {
     next_id: usize,
     positions: HashMap<PosPath, usize>,
     // Clones share text but need a separate DOM element per occurrence.
-    cache: HashMap<(String, usize), (String, Arc<Section>)>,
+    cache: HashMap<(String, usize), Arc<Section>>,
 }
 
 impl Renderer {
@@ -163,12 +173,13 @@ impl Renderer {
         }
     }
 
-    fn render(&mut self, nodes: &NodeMap, root: &str) -> Page {
+    fn render(&mut self, nodes: &NodeMap, root: &str, parent: &Path) -> Page {
         let mut order = Vec::new();
         let mut occurrences = HashMap::new();
         self.positions.clear();
         let mut stack = vec![(root, Vec::new())];
         let mut ancestors = Vec::new();
+        let mut directories = vec![parent.to_owned()];
         let mut previous = std::mem::take(&mut self.cache);
         while let Some((gnx, path)) = stack.pop() {
             let depth = path.len();
@@ -178,6 +189,9 @@ impl Renderer {
             }
             ancestors.push(gnx);
             let Some(node) = nodes.get(gnx) else { continue };
+            directories.truncate(depth + 1);
+            let base = images::directory(&directories[depth], node);
+            directories.push(base.clone());
             let headline = node.headline.trim();
             if depth > 0 && node.is_ignored() {
                 continue;
@@ -208,7 +222,12 @@ impl Renderer {
             let text = expanded_body(nodes, gnx).unwrap_or_else(|error| format!("> {error}"));
             let old = previous.remove(&key);
             let section = match old {
-                Some((body, section)) if body == text && section.title == title && section.depth == depth => {
+                Some(section)
+                    if section.markdown == text
+                        && section.title == title
+                        && section.depth == depth
+                        && section.base == base =>
+                {
                     section
                 }
                 old => {
@@ -217,22 +236,21 @@ impl Renderer {
                             self.next_id += 1;
                             self.next_id
                         },
-                        |(_, s)| s.id,
+                        |s| s.id,
                     );
-                    // GFM escapes raw HTML and rejects dangerous URL protocols by default.
-                    let html = markdown::to_html_with_options(&text, &markdown::Options::gfm())
-                        .expect("GFM without MDX is infallible");
                     Arc::new(Section {
                         id,
                         depth,
                         title: title.to_owned(),
-                        html,
+                        images: images::references(&text),
+                        markdown: text,
+                        base,
                     })
                 }
             };
             self.positions.insert(path, section.id);
             order.push(section.clone());
-            self.cache.insert(key, (text, section));
+            self.cache.insert(key, section);
         }
         Arc::new(order)
     }
@@ -312,6 +330,8 @@ async fn write(socket: &mut TcpStream, text: &str) -> io::Result<()> {
     timeout(Duration::from_secs(5), socket.write_all(text.as_bytes())).await?
 }
 
+const NOT_FOUND: &str = "HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n";
+
 async fn respond(
     mut socket: TcpStream,
     host: &str,
@@ -319,22 +339,77 @@ async fn respond(
     mut current: watch::Receiver<Frame>,
 ) -> io::Result<()> {
     let req = timeout(Duration::from_secs(3), request(&mut socket, host)).await?;
-    let (mime, body) = match req.as_deref().and_then(|p| p.strip_prefix(path)) {
-        Some("") => ("text/html", include_str!("browser_preview.html")),
-        Some("preview.js") => ("text/javascript", include_str!("browser_preview.js")),
-        Some("events") => ("text/event-stream", ""),
-        _ => return write(&mut socket, "HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n").await,
+    let route = req.as_deref().and_then(|p| p.strip_prefix(path));
+    let image;
+    let (mime, body, gzip): (&str, &[u8], bool) = match route {
+        Some("") => ("text/html", include_bytes!("browser_preview.html"), false),
+        Some("preview.js") => ("text/javascript", include_bytes!("browser_preview.js"), false),
+        Some("preview.css") => ("text/css", include_bytes!("browser_preview.css"), false),
+        Some("renderer.js") => (
+            "text/javascript",
+            include_bytes!("../../../preview/dist/renderer.js.gz"),
+            true,
+        ),
+        Some("mermaid.js") => (
+            "text/javascript",
+            include_bytes!("../../../preview/dist/mermaid.js.gz"),
+            true,
+        ),
+        Some("katex.css") => (
+            "text/css",
+            include_bytes!("../../../preview/dist/katex.css.gz"),
+            true,
+        ),
+        Some("licenses") => (
+            "text/plain",
+            include_bytes!("../../../preview/dist/licenses.txt.gz"),
+            true,
+        ),
+        Some("events") => ("text/event-stream", b"", false),
+        Some(key) if key.starts_with("image/") => {
+            // Only indices from the current page can be requested, never arbitrary disk paths.
+            let entry = key[6..].split_once('/').and_then(|(id, index)| {
+                let id = id.parse::<usize>().ok()?;
+                let frame = current.borrow();
+                let section = frame.page.iter().find(|s| s.id == id)?;
+                Some((
+                    section.base.clone(),
+                    section.images.get(index.parse::<usize>().ok()?)?.clone(),
+                ))
+            });
+            let Some((base, url)) = entry else {
+                return write(&mut socket, NOT_FOUND).await;
+            };
+            let Some((mime, data)) = tokio::task::spawn_blocking(move || images::read(&base, &url)).await?
+            else {
+                return write(&mut socket, NOT_FOUND).await;
+            };
+            image = data;
+            (mime, &image, false)
+        }
+        _ => return write(&mut socket, NOT_FOUND).await,
+    };
+    let mime = if mime.starts_with("image/") {
+        mime.to_owned()
+    } else {
+        format!("{mime}; charset=utf-8")
+    };
+    let encoding = if gzip { "Content-Encoding: gzip\r\n" } else { "" };
+    let policy = if mime.starts_with("image/") {
+        "sandbox; default-src 'none'; style-src 'unsafe-inline'"
+    } else {
+        "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src data:; \
+         connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
     };
     let headers = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: {mime}; charset=utf-8\r\n\
+        "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\n{encoding}\
         Connection: close\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\n\
         X-Content-Type-Options: nosniff\r\nCross-Origin-Resource-Policy: same-origin\r\n\
-        Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; \
-        connect-src 'self'; img-src data:; base-uri 'none'; frame-ancestors 'none'; form-action 'none'\r\n\r\n"
+        Content-Security-Policy: {policy}\r\n\r\n"
     );
     write(&mut socket, &headers).await?;
     if !body.is_empty() {
-        return write(&mut socket, body).await;
+        return timeout(Duration::from_secs(10), socket.write_all(body)).await?;
     }
 
     // Every connection starts with a complete snapshot, even after a reconnect.

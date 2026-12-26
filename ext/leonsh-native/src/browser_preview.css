@@ -1,0 +1,96 @@
+:root {
+  color-scheme: light;
+  --paper: #fff; --soft: #f6f8fa; --ink: #1f2328; --dim: #59636e;
+  --line: #d1d9e0; --accent: #0969da; --mark: #fff2a8;
+  --keyword: #cf222e; --string: #0a3069; --function: #6639ba; --number: #0550ae;
+  --font: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+}
+:root[data-theme=solarized] {
+  --paper: #fdf6e3; --soft: #eee8d5; --ink: #40565c; --dim: #657b83;
+  --line: #d8d2bd; --accent: #087c7b; --mark: #f9e29f;
+  --keyword: #a23e0c; --string: #287266; --function: #6c56ac; --number: #176b9d;
+}
+:root[data-theme=dark] {
+  color-scheme: dark;
+  --paper: #10161e; --soft: #19222d; --ink: #e0e7ef; --dim: #a0afc0;
+  --line: #334153; --accent: #82bbff; --mark: #624921;
+  --keyword: #ff938c; --string: #a9d6ff; --function: #d9b9ff; --number: #82cbff;
+}
+:root[data-theme=reading] {
+  --paper: #faf8f2; --soft: #f1eee5; --ink: #302f29; --dim: #726b5d;
+  --line: #dfd9ca; --accent: #8d422d; --mark: #f4e3ab;
+  --keyword: #983c2f; --string: #336e55; --function: #754991; --number: #326489;
+}
+* { box-sizing: border-box }
+body { background: var(--paper); color: var(--ink); margin: 0; font: 16px/1.75 var(--font) }
+header { background: var(--paper); position: sticky; top: 0; z-index: 3; display: flex; gap: 20px;
+  height: 56px; align-items: center; padding: 0 4vw; border-bottom: 1px solid var(--line); font-size: 14px }
+header b { display: flex; align-items: center; gap: 9px; font-size: 16px; letter-spacing: -.5px }
+header svg { color: var(--accent) }
+header span { color: var(--dim); font-size: 13px; white-space: nowrap }
+#name { overflow: hidden; text-overflow: ellipsis; flex: 1; padding-left: 18px; border-left: 1px solid var(--line) }
+#status::before { content: ""; width: 7px; height: 7px; background: currentColor; border-radius: 50%; display: inline-block; margin: 0 8px 1px }
+#status.live::before { background: #26a578 }
+select, button { cursor: pointer; background: var(--paper); color: var(--ink); font: 13px var(--font);
+  border: 1px solid var(--line); border-radius: 6px; padding: 6px 10px }
+select:hover, button:hover { border-color: var(--accent) }
+.layout { max-width: 1230px; margin: auto; padding: 0 4vw; display: grid; grid-template-columns: 21% minmax(0,1fr); gap: 7% }
+.sidebar { position: sticky; top: 56px; align-self: start; padding: 40px 0 20px }
+.caption { margin-bottom: 15px; font-size: 12px; letter-spacing: .14em; color: var(--dim); font-weight: 600 }
+nav { max-height: calc(100vh - 196px); overflow-y: auto; position: relative; scrollbar-width: thin }
+.licenses { display: inline-block; margin-top: 20px; font-size: 12px; color: var(--dim); text-decoration: none }
+.licenses:hover { text-decoration: underline }
+nav a { display: block; border-left: 2px solid var(--line); padding: 7px 10px; font-size: 14px;
+  color: var(--dim); text-decoration: none; line-height: 1.5; overflow-wrap: anywhere }
+nav a:hover, nav a[aria-current] { color: var(--accent); background: var(--soft); border-color: var(--accent) }
+nav a:first-child { font-weight: 650 }
+main { padding: 36px 0 28vh; overflow-wrap: anywhere; min-width: 0; line-break: strict }
+[data-theme=reading] main { font: 18px/2 "Noto Serif CJK SC", "Source Han Serif SC", "Songti SC", SimSun, serif;
+  letter-spacing: .045em; max-width: 40em }
+[data-theme=reading] main p { text-align: justify }
+main :is(section, [id]) { scroll-margin-top: 76px }
+main > section + section { margin-top: 2.2em }
+h1,h2,h3,h4,h5,h6,.title { line-height: 1.4; margin: 1.25em 0 .6em; text-wrap: pretty }
+.title { margin-top: 0; font-size: 2.15em; font-weight: 720; letter-spacing: -.02em }
+h1 { font-size: 1.6em; border-bottom: 1px solid var(--line); padding-bottom: .35em }
+h2 { font-size: 1.35em }
+h3 { font-size: 1.16em }
+a { color: var(--accent); text-underline-offset: 3px }
+p,ul,ol,blockquote,pre,table { margin: .9em 0 }
+main img { max-width: 100%; height: auto; vertical-align: middle }
+.image-missing { color: var(--dim); font: 14px var(--font) }
+blockquote { color: var(--dim); padding-left: 1em; border-left: 3px solid var(--line) }
+hr { border: 0; border-top: 1px solid var(--line) }
+mark { background: var(--mark); color: inherit; padding: 0 .12em; border-radius: 2px }
+sup,sub { line-height: 0 }
+code { font: .91em/1.65 "Cascadia Mono", ui-monospace, Consolas, monospace; padding: .13em .3em;
+  border-radius: 4px; background: var(--soft); letter-spacing: normal }
+pre { background: var(--soft); padding: 1em; overflow: auto; border-radius: 8px; tab-size: 4 }
+pre code { padding: 0 }
+.hljs-comment,.hljs-quote { color: var(--dim); font-style: italic }
+.hljs-keyword,.hljs-selector-tag,.hljs-tag,.hljs-deletion { color: var(--keyword) }
+.hljs-string,.hljs-regexp,.hljs-addition,.hljs-doctag { color: var(--string) }
+.hljs-title,.hljs-section,.hljs-name,.hljs-built_in { color: var(--function) }
+.hljs-number,.hljs-literal,.hljs-type,.hljs-attr,.hljs-attribute,.hljs-meta,.hljs-variable { color: var(--number) }
+table { display: block; max-width: 100%; overflow: auto; border-collapse: collapse; font-size: .95em }
+td,th { padding: .45em 1em; border: 1px solid var(--line) }
+th,tr:nth-child(even) { background: var(--soft) }
+.alert { --tone: var(--accent); padding: .8em 1.1em; margin: 1em 0; border-left: 4px solid var(--tone);
+  background: color-mix(in srgb, var(--tone) 6%, var(--paper)); border-radius: 0 6px 6px 0 }
+.alert-label { color: var(--tone); font: 650 .9em var(--font) }
+.alert-tip { --tone: light-dark(#157646,#5bd394) }
+.alert-important { --tone: light-dark(#7640ba,#c395ff) }
+.alert-caution { --tone: light-dark(#bf3039,#ff9295) }
+.alert-warning { --tone: light-dark(#9b5a00,#f6bb5b) }
+.alert > :last-child { margin-bottom: 0 }
+.alert > p { margin-top: .2em }
+.footnotes { border-top: 1px solid var(--line); font-size: .9em; color: var(--dim); margin-top: 2em }
+.footnotes h2 { font: 600 14px var(--font) }
+.task-list-item { list-style: none }
+.katex-display { overflow: auto; padding: .35em 0 }
+.katex { letter-spacing: normal }
+.diagram { display: block; margin: 1.3em auto; max-width: 100% }
+.diagram-error { margin-top: 1em; color: var(--keyword); font: 14px var(--font) }
+@media (max-width: 750px) { .layout { display: block; padding: 0 6vw } .sidebar { display:none } header { gap: 10px } }
+@media (max-width: 520px) { #name { border: 0; font-size: 0; padding: 0 } }
+@media print { header, .sidebar { display: none } .layout { display: block } main { padding: 0 } }

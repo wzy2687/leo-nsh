@@ -45,7 +45,16 @@ Select or edit a descendant to highlight it in the browser's table of contents a
 
 Starting a preview for another root replaces the previous preview. Choose **Stop Browser Preview** in the status bar or an outline node's context menu to disconnect. Closing the source file or removing the last occurrence of the root also stops the service.
 
-The service listens only on `127.0.0.1` at a temporary URL. Keep the URL private. The page renders Markdown tables and fenced code. It does not run node scripts, serve files from disk or download external images.
+Try [the sample outline](docs/markdown-preview.leo) in LeoNSH. Right-click its root to start the preview. The menu at the top right switches between GitHub, Solarized, dark and Chinese reading themes. The choice lasts for the current browser session on that preview URL.
+
+The browser renders Markdown locally, including the following extensions.
+
+- GitHub tables, task lists, strikethrough, alerts such as `> [!TIP]`, and footnotes scoped to each node
+- Syntax highlighting for fenced code with a language name and diagrams in `mermaid` fences. Incomplete diagrams keep their source visible while you type.
+- KaTeX math with `$x^2$` or `$$...$$`, Chinese emphasis, emoji shortcodes, `==highlight==`, `x^2^` and `H~2~O`
+- Relative image links such as `![Map](images/route.png)`. Paths start in the saved outline's directory and follow inherited `@path` directives. Keep each image within the resulting directory or its subdirectories. PNG, JPEG, GIF, WebP, BMP and SVG files up to 24 MiB each are supported.
+
+The service listens only on `127.0.0.1` at a temporary URL. Keep the URL private. The preview serves only explicitly referenced local images, displays raw HTML as text, and never runs node scripts or fetches remote images. These extensions apply to the browser preview. The native Preview pane retains its own renderer.
 
 ## Compatibility with Leo
 
@@ -244,6 +253,15 @@ nsh test
 nsh check
 ```
 
+The app embeds the offline assets in [preview/dist](preview/dist). Only maintainers changing the browser renderer or its dependencies need Node.js. Run the following commands and commit the updated assets together with the source.
+
+```sh
+cd preview
+npm ci --ignore-scripts
+npm test
+npm run build
+```
+
 ## Key Shortcuts
 
 | Action | Shortcut |
@@ -263,4 +281,4 @@ nsh check
 - **Leo Editor** ([MIT](third-party-licenses/Leo-Editor-LICENSE.txt)) — The external-file code in [`sentinels.rs`](ext/leonsh-native/src/sentinels.rs) follows Leo’s implementation. The language tables in [`langs.rs`](ext/leonsh-native/src/langs.rs) were generated from Leo’s data. The lion of the app icon ([`assets/app-icon.png`](assets/app-icon.png)) is Leo’s macOS icon, `leo/Icons/leoapp_macos.png`, set on the rounded square of Apple’s icon grid with the letters “nsh” drawn below it.
 - **NSH 0.10.1** ([Apache-2.0](third-party-licenses/NSH-LICENSE-APACHE.txt)) — Leo NSH uses the NSH runtime and native UI components.
 
-When distributing Leo NSH, include the [third-party license files](third-party-licenses/) with the application.
+The browser preview bundles its [dependency notices](preview/dist/licenses.txt.gz). Open **开源许可** under the table of contents to read them. When distributing Leo NSH, include the [third-party license files](third-party-licenses/) with the application.

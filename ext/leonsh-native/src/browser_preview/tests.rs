@@ -27,6 +27,75 @@ fn event(reader: &mut BufReader<TcpStream>) -> Value {
 }
 
 #[test]
+fn images_follow_inherited_path_changes_and_can_only_be_requested_by_index() {
+    use std::io::Read;
+    let mut token = [0; 8];
+    getrandom::fill(&mut token).unwrap();
+    let dir = std::env::temp_dir().join(format!("leonsh-preview-{}", u64::from_ne_bytes(token)));
+    for name in ["first", "second"] {
+        let path = dir.join(name).join("art");
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("图 1.svg"), format!("<svg>{name}</svg>")).unwrap();
+    }
+    let mut engine = LeoEngine::new();
+    engine.new_outline();
+    engine.ws.active_doc_mut().unwrap().outline.file_path =
+        Some(dir.join("test.leo").to_string_lossy().into_owned());
+    engine.set_body("@path first\n@path ignored".into());
+    let chapter = engine.insert_child_at("0".into(), "Chapter".into());
+    engine.set_body_at(
+        chapter.clone(),
+        "@path \"art\"\n![alt][ref]\n\n[ref]: 图%201.svg".into(),
+    );
+    engine.select(chapter);
+    let url = engine.start_browser_preview();
+    let mut stream = request_page(&url, "events", None);
+    for name in ["first", "second"] {
+        if name == "second" {
+            engine.set_headline("0".into(), "@path second".into());
+            assert!(engine.sync_browser_preview());
+        }
+        let update = event(&mut stream);
+        let section = &update["changed"][0];
+        assert_eq!(section["images"], serde_json::json!(["图%201.svg"]));
+        assert!(section.get("base").is_none());
+        assert!(!section["markdown"].as_str().unwrap().contains("@path"));
+        let mut response = String::new();
+        request_page(&url, "image/1/0", None)
+            .read_to_string(&mut response)
+            .unwrap();
+        assert!(response.contains("Content-Type: image/svg+xml"));
+        assert!(response.ends_with(&format!("<svg>{name}</svg>")));
+    }
+    for path in ["image/1/1", "image/1/test.leo", "image/23/0"] {
+        assert!(
+            request_page(&url, path, None)
+                .lines()
+                .next()
+                .unwrap()
+                .unwrap()
+                .contains("404")
+        );
+    }
+    assert!(images::read(&dir.join("first"), "%2E%2E/second/art/图%201.svg").is_none());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn image_references_exclude_remote_urls_code_links_and_unused_definitions() {
+    let body = r#"![a](a.png) ![b](https://example.org/b.jpg) ![c](%2Fc.jpg)
+
+![d](file:///d.png) ![e](C:/e.gif) [f](f.jpg)
+
+[unused]: g.png
+
+~~~md
+![sample](sample.jpg)
+~~~"#;
+    assert_eq!(images::references(body), ["a.png"]);
+}
+
+#[test]
 fn streams_unsaved_changes_only_under_the_original_root() {
     let mut engine = LeoEngine::new();
     let file = engine.new_outline();
@@ -54,8 +123,8 @@ fn streams_unsaved_changes_only_under_the_original_root() {
     let first = event(&mut stream);
     assert_eq!(first["selected"], 1);
     assert_eq!(first["order"], serde_json::json!([1, 2]));
-    let body = first["changed"][1]["html"].as_str().unwrap();
-    assert!(body.contains("<table>") && body.contains("初稿"));
+    let body = first["changed"][1]["markdown"].as_str().unwrap();
+    assert!(body.contains("A | B") && body.contains("初稿"));
     assert!(!first.to_string().contains("do_not_run"));
     engine.select(reference);
     engine.set_body("**定稿**".into());
@@ -66,10 +135,10 @@ fn streams_unsaved_changes_only_under_the_original_root() {
     assert_eq!(edit["changed"].as_array().unwrap().len(), 1);
     assert_eq!(edit["changed"][0]["title"], "Chapter");
     assert!(
-        edit["changed"][0]["html"]
+        edit["changed"][0]["markdown"]
             .as_str()
             .unwrap()
-            .contains("<strong>定稿</strong>")
+            .contains("**定稿**")
     );
     engine.set_headline(chapter.clone(), "Renamed".into());
     engine.new_outline();
@@ -103,15 +172,13 @@ fn preserves_clones_and_reorders_nodes_without_resending_unchanged_bodies() {
     outline.insert_child(&[0], "@ignore secret").unwrap();
     outline.insert_child(&[0], "B").unwrap();
     let mut renderer = Renderer::default();
-    let before = renderer.render(&outline.nodes, &root);
+    let before = renderer.render(&outline.nodes, &root, Path::new(""));
     assert_eq!(before.len(), 4);
     assert_eq!(before[0].title, "book.md");
     assert_ne!(before[1].id, before[2].id);
-    assert_eq!(before[1].html, before[2].html);
-    assert!(!before[1].html.contains("<script>"));
-    assert!(!before[1].html.contains("href=\"javascript:"));
+    assert_eq!(before[1].markdown, before[2].markdown);
     outline.nodes.get_mut(&root).unwrap().children.rotate_right(1);
-    let after = renderer.render(&outline.nodes, &root);
+    let after = renderer.render(&outline.nodes, &root, Path::new(""));
     assert_eq!(after[1].title, "B");
     assert_eq!(after[1].id, before[3].id);
     let frame = Frame {
