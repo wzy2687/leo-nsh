@@ -9,4 +9,8 @@ settings.connectPersonalSettings((edits, next) => {
   void Storage.setItem("test:settings", JSON.stringify(next));
   return "";
 });
+// What the app does at start with the settings of an earlier build, on what a test hands over.
+void Storage.getItem("test:earlier-settings").then((raw) => {
+  if (raw) void Storage.setItem("test:earlier-taken", String(settings.adoptEarlier(JSON.parse(raw))));
+});
 mount(App);

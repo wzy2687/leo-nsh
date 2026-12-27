@@ -346,6 +346,8 @@ struct PersonalSettings {
     revision: u32,
     path: Option<PathBuf>,
     values: BTreeMap<String, String>,
+    /// The file was read, or made, at the last load, and has its `@settings` node.
+    loaded: bool,
 }
 
 // Only an explicit override may select a different trusted script source.
@@ -355,6 +357,46 @@ fn personal_settings_path(home: Option<PathBuf>, configured: Option<std::ffi::Os
         Some(path) => (!path.is_empty()).then(|| PathBuf::from(path)),
         None => home.map(|p| p.join("leo-nsh").join("mySettings.leo")),
     }
+}
+
+/// Where the builds from cc53055 to 3c54a9e kept personal settings: the first of Leo Editor's
+/// own `myLeoSettings` files, or `~/.leo/myLeoSettings.leo`, which they made when there was none.
+fn legacy_personal_settings_path(home: &Path, machine: &str) -> Option<PathBuf> {
+    let dirs = [home.to_owned(), home.join(".leo")];
+    for prefix in ["", machine] {
+        if prefix.contains(['/', '\\', ':']) {
+            continue;
+        }
+        for dir in &dirs {
+            for extension in ["leo", "leojs"] {
+                let path = dir.join(format!("{prefix}myLeoSettings.{extension}"));
+                if path.is_file() {
+                    return Some(path);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The settings in that file, as `personal_settings_json` gives them, with its `path`. The file
+/// is only read, and its hooks and commands are not taken: scripts stay where the user put them.
+/// `None` when there is no such file, it does not read as an outline, or it is `current`.
+fn legacy_personal_settings(home: &Path, machine: &str, current: Option<&Path>) -> Option<String> {
+    let path = legacy_personal_settings_path(home, machine)?;
+    if current.is_some_and(|now| now == path || now.canonicalize().is_ok_and(|a| path.canonicalize().is_ok_and(|b| a == b))) {
+        return None;
+    }
+    let text = atfile::read_text(&path).ok()?;
+    let (outline, _, _) = parse_outline(text.trim_start_matches('\u{feff}'), &path.to_string_lossy()).ok()?;
+    let mut found = PersonalSettings::default();
+    found.read_values(&outline);
+    let mut json = serde_json::json!(found.data);
+    json["path"] = serde_json::json!(path.to_string_lossy());
+    json["values"] = serde_json::json!(found.values);
+    // How many scripts stay behind, so the app can say so.
+    json["scripts"] = serde_json::json!(hooks::collect(&outline).len() + commands::personal(&outline).len());
+    Some(json.to_string())
 }
 
 pub struct Workspace {
@@ -416,11 +458,37 @@ impl Workspace {
         }
     }
 
+    /// What an earlier build left in Leo Editor's settings file (`legacy_personal_settings`), for
+    /// the app to take over once: only while the personal file is there and holds no setting yet.
+    /// Empty when the personal file is chosen by `LEONSH_SETTINGS_FILE`: those builds used that
+    /// same file.
+    pub fn legacy_personal_settings_json(&self) -> String {
+        if std::env::var_os("LEONSH_SETTINGS_FILE").is_some() {
+            return String::new();
+        }
+        let machine = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_default();
+        std::env::home_dir()
+            .and_then(|home| self.legacy_personal_settings_in(&home, &machine))
+            .unwrap_or_default()
+    }
+
+    fn legacy_personal_settings_in(&self, home: &Path, machine: &str) -> Option<String> {
+        let personal = &self.personal;
+        if !personal.loaded || !personal.values.is_empty() || personal.data.values().any(|v| !v.is_null()) {
+            return None;
+        }
+        legacy_personal_settings(home, machine, personal.path.as_deref())
+    }
+
     fn read_personal_settings(&mut self, path: &Path) {
         self.personal.path = Some(path.to_owned());
         // Parse only the settings outline itself. Do not open a tab or read external nodes.
         let name = path.to_string_lossy();
         let parsed = self.read_or_create_personal_outline(path);
+        // A file of anything else can read as an outline of nothing.
+        self.personal.loaded = parsed
+            .as_ref()
+            .is_ok_and(|outline| outline.nodes.values().any(|node| node.headline.trim() == "@settings"));
         match parsed {
             Ok(outline) => {
                 self.personal.hooks = hooks::collect(&outline);
@@ -3505,6 +3573,83 @@ mod tests {
             assert!(ws.update_personal_settings(PERSONAL_EDITS).is_err());
             assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
         }
+    }
+
+    #[test]
+    fn settings_an_earlier_build_left_in_leo_editors_file_are_read_without_touching_it() {
+        let home = scratch("personal_legacy");
+        assert_eq!(legacy_personal_settings(&home, "host", None), None);
+        let dir = home.join(".leo");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut old = Outline::new_empty();
+        with_save_hooks(&mut old, "throw Error('not taken')", "g.es('not taken')");
+        old.insert_child(&[0], "@string theme = dracula").unwrap();
+        old.insert_child(&[0], "@color accent_color = #d97706").unwrap();
+        old.insert_child(&[0], "@int tab-width = -2").unwrap();
+        let command = old.insert_child(&[0], "@command old_only").unwrap();
+        old.set_body(&command, "g.es('old')".into()).unwrap();
+        let data = old.insert_child(&[0], "@data leonsh-shortcuts").unwrap();
+        old.set_body(&data, r#"{"save":["mod+s","mod+e"]}"#.into()).unwrap();
+        let file = dir.join("myLeoSettings.leo");
+        let xml = xml::write_leo_xml(&old).unwrap();
+        std::fs::write(&file, &xml).unwrap();
+
+        let found: serde_json::Value =
+            serde_json::from_str(&legacy_personal_settings(&home, "host", Some(&home.join("leo-nsh/mySettings.leo"))).unwrap()).unwrap();
+        assert_eq!(found["path"], file.to_string_lossy().as_ref());
+        assert_eq!(found["values"], serde_json::json!({"theme": "dracula", "accentcolor": "#d97706", "tabwidth": "-2"}));
+        assert_eq!(found["shortcuts"], serde_json::json!({"save": ["mod+s", "mod+e"]}));
+        assert_eq!(found["scripts"], 3);
+        // Only values: the file's scripts are not part of the answer, and the file is as it was.
+        assert!(!found.to_string().contains("old_only") && !found.to_string().contains("not taken"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), xml);
+        assert!(!home.join("leo-nsh").exists());
+
+        // The file that is the personal file now is not an earlier one, and one that does not
+        // read as an outline gives nothing. A file in the home folder came first for those builds.
+        assert_eq!(legacy_personal_settings(&home, "host", Some(&file)), None);
+        std::fs::write(home.join("myLeoSettings.leo"), "<leo_file><vnodes><v t=\"a\"><vh>@settings</vh><v t=\"b\"><vh>@string theme = nord</vh></v></v></vnodes><tnodes/></leo_file>").unwrap();
+        let first: serde_json::Value = serde_json::from_str(&legacy_personal_settings(&home, "host", None).unwrap()).unwrap();
+        assert_eq!(first["values"], serde_json::json!({"theme": "nord"}));
+        std::fs::write(home.join("myLeoSettings.leo"), "{ not an outline").unwrap();
+        assert_eq!(legacy_personal_settings(&home, "host", None), None);
+    }
+
+    #[test]
+    fn earlier_settings_are_offered_only_while_the_personal_file_is_empty() {
+        let home = scratch("personal_legacy_once");
+        std::fs::create_dir_all(home.join(".leo")).unwrap();
+        let mut old = Outline::new_empty();
+        old.set_headline(&[0], "@settings".into()).unwrap();
+        old.insert_child(&[0], "@string theme = dracula").unwrap();
+        let file = home.join(".leo/myLeoSettings.leo");
+        let xml = xml::write_leo_xml(&old).unwrap();
+        std::fs::write(&file, &xml).unwrap();
+        let path = personal_settings_path(Some(home.clone()), None).unwrap();
+
+        // Not before the personal file is read, and not when it does not read.
+        let mut ws = Workspace::new();
+        assert_eq!(ws.legacy_personal_settings_in(&home, ""), None);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "not an outline").unwrap();
+        ws.read_personal_settings(&path);
+        assert_eq!(ws.legacy_personal_settings_in(&home, ""), None);
+        std::fs::remove_file(&path).unwrap();
+
+        // The first start makes the file, empty: the earlier settings are offered, and the app
+        // writes them as it writes any change.
+        ws.read_personal_settings(&path);
+        let found: serde_json::Value = serde_json::from_str(&ws.legacy_personal_settings_in(&home, "").unwrap()).unwrap();
+        assert_eq!(found["values"], serde_json::json!({"theme": "dracula"}));
+        ws.update_personal_settings(r#"[{"name":"theme","kind":"string","value":"dracula"}]"#).unwrap();
+        assert_eq!(ws.legacy_personal_settings_in(&home, ""), None);
+
+        // The next start reads them from the personal file and looks no further.
+        let mut next = Workspace::new();
+        next.read_personal_settings(&path);
+        assert_eq!(next.personal.values.get("theme").map(String::as_str), Some("dracula"));
+        assert_eq!(next.legacy_personal_settings_in(&home, ""), None);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), xml);
     }
 
     #[test]

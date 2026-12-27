@@ -167,6 +167,17 @@ impl LeoEngine {
         self.ws.personal_settings_json()
     }
 
+    /// The settings an earlier build left in Leo Editor's own settings file, in the shape of
+    /// `personal_settings_json`; empty when there are none. That file is only read.
+    pub fn legacy_personal_settings_json(&self) -> String {
+        self.ws.legacy_personal_settings_json()
+    }
+
+    /// Adds a line to the log pane.
+    pub fn log_info(&mut self, text: String) {
+        self.ws.log_info(text);
+    }
+
     /// Apply settings edits to the personal file and any open tab. Returns an error or an empty string.
     pub fn update_personal_settings_json(&mut self, json: String) -> String {
         match self.ws.update_personal_settings(&json) {

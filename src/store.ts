@@ -225,6 +225,25 @@ export class LeoStore {
       this.refresh();
       return error;
     });
+    this.adoptEarlierSettings();
+  }
+
+  /**
+   * Builds before the personal file had a folder of its own kept the user's settings in Leo
+   * Editor's `myLeoSettings.leo`. The first start with an empty personal file takes them over, so
+   * an update does not put the theme and the rest back to the defaults. That file is only read.
+   */
+  private adoptEarlierSettings() {
+    const found = this.engine.legacyPersonalSettingsJson();
+    if (!found) return;
+    const earlier = JSON.parse(found) as { path: string; scripts: number };
+    const taken = settings.adoptEarlier(earlier);
+    if (!taken) return;
+    const scripts = earlier.scripts
+      ? ` Its ${earlier.scripts === 1 ? "script was" : `${earlier.scripts} scripts were`} not taken: copy the @command and @on-save nodes you still want.`
+      : "";
+    this.engine.logInfo(`Took ${taken === 1 ? "1 setting" : `${taken} settings`} of an earlier LeoNSH from ${earlier.path}.${scripts}`);
+    this.refresh();
   }
 
   /**

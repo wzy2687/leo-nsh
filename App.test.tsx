@@ -636,6 +636,36 @@ test("settings: the GNX format defaults to UUID v4 and persists Leo's gnx-kind",
   ]);
 });
 
+test("settings: what an earlier build kept in Leo Editor's settings file is taken over once", async () => {
+  // As the core hands it over: names as Leo compares them, values as written in the headlines.
+  const earlier = {
+    path: "/home/me/.leo/myLeoSettings.leo",
+    scripts: 0,
+    values: { theme: "nord", colorscheme: "dark", accentcolor: "#d97706", tabwidth: "2", editorfontsize: "99", nosuchsetting: "1" },
+    shortcuts: { save: ["mod+s", "mod+e"] },
+    themeOverrides: null,
+    customThemes: null,
+  };
+  const app = await openMac({ "test:earlier-settings": JSON.stringify(earlier) });
+  await app.waitUntil(() => app.storage()["test:earlier-taken"] !== undefined);
+  // Five settings and one shortcut; the font size is cut to what the app allows.
+  expect(app.storage()["test:earlier-taken"]).toBe("6");
+  expect(storedSettings(app).values).toEqual({ theme: "nord", color_scheme: "dark", accent_color: "#d97706", tab_width: 2, editor_font_size: 40 });
+  expect(storedSettings(app).shortcuts).toEqual({ save: ["mod+s", "mod+e"] });
+  await app.waitUntil(() => app.viewStyle("id:workbench")?.backgroundColor === "#2e3440ff");
+  await app.waitFor("Tabs: 2");
+});
+
+test("settings: Leo Editor's own settings file is not taken for LeoNSH's", async () => {
+  // Only names Leo Editor has too: no build of LeoNSH wrote this file.
+  const leo = { path: "/home/me/.leo/myLeoSettings.leo", scripts: 2, values: { tabwidth: "8", bodypanewraps: "True", targetlanguage: "python", gnxkind: "none" } };
+  const app = await openMac({ "test:earlier-settings": JSON.stringify(leo) });
+  await app.waitUntil(() => app.storage()["test:earlier-taken"] !== undefined);
+  expect(app.storage()["test:earlier-taken"]).toBe("0");
+  expect(app.storage()["test:settings"]).toBeUndefined();
+  expect(app.texts()).not.toContain("Tabs: 8");
+});
+
 test("settings: an outline's @settings win over the user's, as in Leo", async () => {
   const app = await openMac();
   expect(app.texts()).toContain("Spaces: 4");

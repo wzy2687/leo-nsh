@@ -216,6 +216,12 @@ function normalize(raw: unknown): Stored {
   return out;
 }
 
+/**
+ * Settings Leo Editor has under the same names. In Leo Editor's settings file they are Leo
+ * Editor's: they do not show that LeoNSH ever kept its settings there.
+ */
+const LEO_EDITOR_NAMES = new Set(["tab_width", "target_language", "body_pane_wraps", "gnx-kind"]);
+
 const stored = signal<Stored>(empty());
 const saveProblem = signal("");
 type PersonalWriter = (edits: string, next: Stored) => string;
@@ -374,6 +380,36 @@ export const settings = {
   reloadPersonalSettings(raw: unknown) {
     stored.set(normalize(raw));
     saveProblem.set("");
+  },
+
+  /**
+   * Takes over what an earlier build of LeoNSH kept in Leo Editor's settings file (`raw`, in the
+   * shape of the personal file's JSON), into the personal file. Those builds read and wrote that
+   * file; this one has a file of its own, which starts empty. Returns how many settings were taken.
+   *
+   * Nothing is taken unless the file holds a setting only LeoNSH has (a theme, a font, shortcuts):
+   * without one it is Leo Editor's file as Leo Editor left it, and its tab width is not ours.
+   * What the personal file already says stays.
+   */
+  adoptEarlier(raw: unknown): number {
+    const old = normalize(raw);
+    const data =
+      Object.keys(old.shortcuts).length + Object.keys(old.themeOverrides.light).length +
+      Object.keys(old.themeOverrides.dark).length + old.customThemes.length;
+    if (!data && !Object.keys(old.values).some((key) => !LEO_EDITOR_NAMES.has(key))) return 0;
+    const before = stored();
+    const taken = Object.keys(old.values).filter((key) => before.values[key] === undefined);
+    const ok = change((s) => ({
+      ...s,
+      values: { ...old.values, ...s.values },
+      shortcuts: { ...old.shortcuts, ...s.shortcuts },
+      themeOverrides: {
+        light: { ...old.themeOverrides.light, ...s.themeOverrides.light },
+        dark: { ...old.themeOverrides.dark, ...s.themeOverrides.dark },
+      },
+      customThemes: [...old.customThemes.filter((t) => !s.customThemes.some((u) => u.id === t.id)), ...s.customThemes],
+    }));
+    return ok ? taken.length + data : 0;
   },
 
   /** The `@settings` of the outline that is open (the store passes them on as they change). */
