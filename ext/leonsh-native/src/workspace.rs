@@ -3244,7 +3244,9 @@ mod tests {
     fn a_tree_that_its_file_holds_is_read_from_the_file_as_ever() {
         // The usual case: the .leo file holds no tree for the @file node, and the file is read.
         let (_, dir, leo) = outline_with_file("thin_tree", "d.py", "@language python\n@others\n", ("d1", "y = 1\n"));
-        assert!(!std::fs::read_to_string(&leo).unwrap().contains("d1"));
+        // A UUID can contain "d1" even when the child is absent from the XML.
+        let saved = xml::parse_leo_xml(&std::fs::read_to_string(&leo).unwrap()).unwrap();
+        assert!(saved.node_at(&[0]).unwrap().children.is_empty());
         let text = std::fs::read_to_string(dir.join("d.py")).unwrap();
         std::fs::write(dir.join("d.py"), text.replace("y = 1", "y = 3  # outside")).unwrap();
         let mut again = Workspace::new();

@@ -1,10 +1,32 @@
 # LeoNSH 本机命令行
 
-首次使用时，在 LeoNSH 选择 Help → Connect AI… → Enable & Copy Prompt，将提示词粘贴给本机 AI 助手。启用后，切换大纲和重启都会自动连接当前大纲。切换后请重新运行 `context` 核对文件和节点，重新读取目标内容，旧版本号不能沿用。状态栏的 Disconnect AI 会关闭自动连接。所有在线命令输出一行 JSON。可加 `--pid 数字` 指定实例。
+## 离线新建大纲
+
+`leonsh create 路径.leo` 创建一个以文件名为标题的节点。用 `leonsh create 路径.leo --stdin` 从标准输入接收 UTF-8 JSON 节点树。两种形式都支持 `.leo` 和 `.leojs`，无需启动或连接 LeoNSH。
+
+例如，运行 `leonsh create abook.leo --stdin` 并传入以下 JSON。
+
+```json
+{
+  "headline": "abook",
+  "body": "@language md\n这是前言。\n",
+  "children": [
+    {"headline": "c1", "children": [{"headline": "第一节", "body": "正文"}]},
+    {"headline": "c2"}
+  ]
+}
+```
+
+- 多个顶层节点使用非空 JSON 数组。每个节点必须有单行 `headline`，可选 `body` 和 `children`。输入上限 2 MiB。CLI 为每个节点分配 UUID v4，不接受自定义 GNX 或克隆引用。
+- 父目录必须存在。只写指定的新文件，不读取个人设置，不执行脚本或保存钩子，也不读写节点引用的外部文件。
+- 成功返回 `ok`、`created`、`path`、`nodeCount` 和 `rootGnxs`。目标已存在时返回 `file_exists`，保留原件。切勿先删除原件重试。
+
+## 在线编辑
+
+在 LeoNSH 选择 Help → Connect AI… → Enable & Copy Prompt，将提示词粘贴给本机 AI 助手。启用后，切换大纲和重启都会自动连接当前大纲。切换后请重新运行 `context` 核对文件和节点，重新读取目标内容，旧版本号不能沿用。状态栏的 Disconnect AI 会关闭自动连接。所有在线命令输出一行 JSON。可加 `--pid 数字` 指定实例。
 
 | 命令 | 用途 |
 | --- | --- |
-| `guide` | 离线显示本说明 |
 | `instances` | 列出已开启连接的进程 ID |
 | `context` | 核对当前文件、选中节点、revision 和未保存状态 changed |
 | `tree [POS]` | 按大纲顺序列出所有标题，或仅列出 POS 子树（含根） |

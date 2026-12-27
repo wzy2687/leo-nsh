@@ -1,8 +1,12 @@
 # LeoNSH 接入 AI
 
-LeoNSH 在本机提供读写当前大纲的接口。Skill 指导 AI 助手按需调用随应用发布的 CLI。CLI 执行完命令就退出，无需修改 PATH、安装常驻服务或配置模型密钥。
+Skill 指导 AI 助手按需调用随应用发布的 CLI。新建文件可完全离线，编辑已打开的大纲时才需要连接 LeoNSH。CLI 执行完命令就退出，无需修改 PATH、安装常驻服务或配置模型密钥。
 
 ## 给用户
+
+**只新建文件**时，在 Help → Connect AI… 中选择 **Copy Offline Prompt** 并粘贴给 AI。也可以直接把本文件的完整路径交给 AI，让它按说明安装 Skill，仅用 `guide` 验证离线创建功能。之后即使编辑器没有运行，也可以让 AI「将这些资料整理成一本三章的大纲，在当前目录新建 abook.leo」。
+
+**编辑当前大纲**时，按以下步骤开启本机访问。
 
 1. 打开目标大纲，选择 **Help → Connect AI… → Enable & Copy Prompt**。仅打开窗口不会开启连接。
 2. 将提示词粘贴给本机 AI 助手。助手会根据安装路径配置 Skill 并核对当前大纲。如果已经安装，可直接选择 **Enable Only**。移动应用目录后，用 **Copy Prompt** 重新生成提示词，让助手更新路径。
@@ -36,5 +40,9 @@ Codex 和通用 Agent Skills 使用 `~/.agents/skills/leonsh/SKILL.md`，Claude 
 3. 需要安装或更新时说明目标位置，创建所需目录，只写入这一份 UTF-8 无 BOM 的 SKILL.md。原地升级后模板未变就不用重装，搬动目录后重新检查。若当前会话未发现新 Skill，可直接按填好的模板操作。
 
 ### 3. 验证
+
+离线安装时只运行 `guide` 确认包含 `create`。不要运行 `context`、打开编辑器或创建测试文件。用户要求生成新文件时，按说明使用 `create 目标路径 --stdin`，遇到 `file_exists` 时保留原件。
+
+以下步骤仅用于在线接入。
 
 运行 `context`，报告实际连接的大纲名和选中节点即可。不要为验证而改内容。若返回 `not_running`，提醒用户打开大纲并在 **Help → Connect AI…** 中开启连接。多个实例用 `instances` 和 `context --pid 数字` 确认。切换大纲后旧版本号失效，请重新核对目标文件。不要读取或展示连接凭据。

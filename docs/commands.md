@@ -175,7 +175,7 @@ g.es(script_args[0], p.h, p.numberOfChildren())
 | 命令 | 用途 |
 | --- | --- |
 | `show-settings` | 打开设置窗口，也可输入 `settings` |
-| `show-ai-setup` | 打开 **Help → Connect AI…**，启用自动连接并复制 Skill 安装提示词。自动连接会跟随当前大纲，重启后仍有效。详见 [AI 接入说明](../ai-read.md) |
+| `show-ai-setup` | 打开 **Help → Connect AI…**，可复制离线安装提示词，或启用自动连接。离线新建文件使用终端命令 `leonsh create 文件名.leo --stdin`。详见 [AI 接入说明](../ai-read.md) |
 | `connect-ai` | 自动连接关闭时，临时允许本机 CLI 读写当前大纲，切换大纲或退出后失效 |
 | `disconnect-ai` | 断开本机 CLI 连接并关闭自动连接，保留已安装的 Skill |
 | `toggle-dark-mode` | 切换深色与浅色模式 |

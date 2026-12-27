@@ -68,6 +68,24 @@ test("AI setup copies the local prompt once and follows the active tab until exp
   expect(off.texts()).not.toContain("Disconnect AI");
 });
 
+test("AI setup can copy offline creation instructions without enabling access", async () => {
+  const app = await openMac();
+  await app.type("id:minibuffer-input", "show-ai-setup\n");
+  await app.press("id:ai-copy-offline");
+  await app.waitUntil(() => !!app.clipboard());
+  const text = app.clipboard()!;
+  expect(text).toContain("ai-read.md");
+  expect(text).toContain("create");
+  expect(text).not.toContain("context");
+  expect(app.texts()).toContain(text);
+  expect(app.texts()).not.toContain("Disconnect AI");
+  expect(app.storage()["leonsh:ai-auto-connect"]).toBeUndefined();
+  await app.press("id:ai-copy-prompt");
+  await app.waitUntil(() => !!app.clipboard()?.includes("context"));
+  await app.waitFor("id:disconnect-ai");
+  await app.press("id:ai-toggle-access");
+});
+
 test("AI automatic access waits for an open outline when the last tab closes", async () => {
   const app = await openMac({ "leonsh:ai-auto-connect": "1" });
   await app.waitFor("id:disconnect-ai");

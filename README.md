@@ -8,11 +8,19 @@ Thank you to the **[NSH (Native Shell)](https://github.com/longbridge/nsh)** tea
 
 ## AI assistants
 
+**Create an outline offline.** Run `leonsh create notes.leo` for a single starter node, or pipe a UTF-8 JSON tree into `leonsh create notes.leo --stdin`. A node takes a single-line `headline` and optional `body` and `children`. Use a JSON array for multiple roots. The CLI supports both `.leo` and `.leojs`, assigns UUID v4 identifiers and refuses to overwrite existing files. The editor can stay closed. Use **Help → Connect AI… → Copy Offline Prompt** to install the Skill without enabling access to open outlines.
+
+```json
+{"headline":"Notes","body":"@language md\n","children":[{"headline":"Chapter 1","body":"First draft"}]}
+```
+
+**Edit an open outline.**
+
 Choose **Help → Connect AI… → Enable & Copy Prompt** once and paste the prompt into your local assistant. It points to [ai-read.md](ai-read.md) in this installation and asks the assistant to set up the bundled Skill and verify the CLI. Choose **Enable Only** if the Skill is already installed. After moving LeoNSH, copy the prompt again to update the path.
 
 Automatic access is off by default. Enabling it lets local processes with access to the session credentials read and edit the active outline, including unsaved changes. LeoNSH remembers your choice locally and opens a fresh session when you switch outlines or restart. **Disconnect AI** in the status bar stops sharing and disables automatic access. For temporary access to just one outline, use `connect-ai` in the Minibuffer with automatic access off.
 
-Each edit batch is one **Outline → Undo** step. Edits stay in memory until saved. The CLI accepts no arbitrary file paths or scripts. Use the editor to save outlines with external files, save hooks or personal settings.
+Each edit batch is one **Outline → Undo** step. Edits stay in memory until saved. Online commands work only on the active outline. Use the editor to save outlines with external files, save hooks or personal settings.
 
 ## Architecture
 

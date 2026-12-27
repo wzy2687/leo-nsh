@@ -1,4 +1,6 @@
 //! Small local client. Discovery and authentication stay here, outside the Skill.
+mod create;
+
 use leonsh_ai::{Batch, Live, MAX_REPLY, MAX_REQUEST, Request, live_dir};
 use serde_json::{Value, json};
 use std::io::{self, Read, Write};
@@ -83,6 +85,21 @@ fn take_flag(args: &mut Vec<String>, flag: &str) -> Result<Option<String>, Strin
     Ok(Some(args.remove(i)))
 }
 
+fn read_input(input: impl Read) -> Result<String, String> {
+    let mut raw = String::new();
+    input
+        .take(MAX_REQUEST as u64 + 1)
+        .read_to_string(&mut raw)
+        .map_err(|_| "expected UTF-8")?;
+    if raw.len() > MAX_REQUEST {
+        return Err("request_too_large".into());
+    }
+    if raw.starts_with('\u{feff}') {
+        raw.remove(0);
+    }
+    Ok(raw)
+}
+
 fn parse(mut args: Vec<String>, input: impl Read) -> Result<Request, String> {
     let mut offset = 0;
     let mut limit = 100;
@@ -102,7 +119,9 @@ fn parse(mut args: Vec<String>, input: impl Read) -> Result<Request, String> {
             offset,
             limit,
         },
-        ["read", pos] => Request::Read { pos: pos.to_string() },
+        ["read", pos] => Request::Read {
+            pos: pos.to_string(),
+        },
         ["search", query] => Request::Search {
             query: query.to_string(),
             offset,
@@ -116,15 +135,7 @@ fn parse(mut args: Vec<String>, input: impl Read) -> Result<Request, String> {
             revision: rev.to_string(),
         },
         ["apply", "--stdin"] => {
-            let mut raw = String::new();
-            input
-                .take(MAX_REQUEST as u64 + 1)
-                .read_to_string(&mut raw)
-                .map_err(|_| "expected UTF-8")?;
-            if raw.len() > MAX_REQUEST {
-                return Err("request_too_large".into());
-            }
-            let Batch { revision, edits } = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
+            let Batch { revision, edits } = serde_json::from_str(&read_input(input)?)
                 .map_err(|e| format!("invalid_batch: {e}"))?;
             Request::Apply { revision, edits }
         }
@@ -133,6 +144,10 @@ fn parse(mut args: Vec<String>, input: impl Read) -> Result<Request, String> {
 }
 
 fn run(mut args: Vec<String>) -> Result<Value, String> {
+    // File creation is local to this process. It is never a bridge request.
+    if args.first().is_some_and(|arg| arg == "create") {
+        return create::run(&args[1..], io::stdin().lock());
+    }
     let pid = take_flag(&mut args, "--pid")?
         .map(|s| s.parse().map_err(|_| "invalid pid"))
         .transpose()?;
@@ -177,7 +192,8 @@ mod tests {
     #[test]
     fn strict_utf8_batch_and_destructive_operations() {
         let parse_batch = |raw: &str| parse(vec!["apply".into(), "--stdin".into()], raw.as_bytes());
-        let batch = r#"{"revision":"r","edits":[{"pos":"0","gnx":"a","op":"set-body","body":"正文"}]}"#;
+        let batch =
+            r#"{"revision":"r","edits":[{"pos":"0","gnx":"a","op":"set-body","body":"正文"}]}"#;
         assert!(matches!(parse_batch(batch), Ok(Request::Apply { .. })));
         assert!(parse_batch(&batch.replace("body\":", "text\":")).is_err());
         assert!(parse_batch(&batch.replace("set-body", "execute-script")).is_err());
