@@ -31,7 +31,73 @@ test("supports multi-file tabs and switching between outlines", async () => {
   expect(app.texts()).toContain("Welcome to Leo NSH");
 });
 
-test("AI sharing is opt-in and stops on request or switching outlines", async () => {
+test("AI setup copies the local prompt once and follows the active tab until explicitly disabled", async () => {
+  const key = "leonsh:ai-auto-connect";
+  const app = await open("./TestApp.tsx", { platform: "windows", width: 1200, height: 800 });
+  await app.type("id:minibuffer-input", "show-ai-setup\n");
+  await app.waitFor("id:ai-copy-prompt");
+  expect(app.texts()).toContain("Enable & Copy Prompt");
+  expect(app.texts()).not.toContain("Disconnect AI");
+  expect(app.storage()[key]).toBeUndefined();
+  await app.press("id:ai-copy-prompt");
+  await app.waitUntil(() => app.storage()[key] === "1" && !!app.clipboard());
+  const prompt = app.clipboard()!;
+  expect(prompt).toContain("ai-read.md");
+  expect(prompt).toContain("LeoNSH Skill");
+  expect(prompt).toContain("context");
+  expect(prompt).not.toContain("demo.leo");
+  expect(/^(?:[a-zA-Z]:[\\/]|\/|\\\\).*ai-read\.md$/m.test(prompt)).toBe(true);
+  await app.waitFor("text:Copy Prompt");
+  await app.window("ai-setup").pressClose();
+  await app.waitFor("id:disconnect-ai");
+  await app.press("id:btn-new");
+  await app.waitFor("id:disconnect-ai");
+  await app.press("demo.leo");
+  await app.waitFor("id:disconnect-ai");
+  await app.window("main").pressClose();
+  await app.waitUntil(() => app.window("main").state() === null);
+  const restarted = await openMac(app.storage());
+  await restarted.waitFor("id:disconnect-ai");
+  await restarted.press("id:disconnect-ai");
+  await restarted.waitUntil(() => !restarted.storage()[key]);
+  await restarted.press("id:btn-new");
+  expect(restarted.texts()).not.toContain("Disconnect AI");
+  const off = await openMac(restarted.storage());
+  await off.type("id:minibuffer-input", "show-ai-setup\n");
+  await off.waitFor("text:Enable & Copy Prompt");
+  expect(off.texts()).not.toContain("Disconnect AI");
+});
+
+test("AI automatic access waits for an open outline when the last tab closes", async () => {
+  const app = await openMac({ "leonsh:ai-auto-connect": "1" });
+  await app.waitFor("id:disconnect-ai");
+  await app.keyboard.press("mod+w");
+  await app.waitUntil(() => !app.texts().includes("demo.leo"));
+  await app.type("id:minibuffer-input", "show-ai-setup\n");
+  await app.waitFor("text:Waiting for an outline");
+  await app.window("ai-setup").pressClose();
+  await app.press("id:btn-new");
+  await app.type("id:minibuffer-input", "show-ai-setup\n");
+  await app.waitFor("text:On");
+  await app.press("id:ai-toggle-access");
+});
+
+test("AI setup can be dismissed or enabled without overwriting the clipboard", async () => {
+  const app = await open("./TestApp.tsx", { platform: "macos", clipboard: "keep me" });
+  await app.type("id:minibuffer-input", "show-ai-setup\n");
+  await app.waitFor("id:ai-toggle-access");
+  await app.window("ai-setup").pressClose();
+  expect(app.texts()).not.toContain("Disconnect AI");
+  await app.type("id:minibuffer-input", "show-ai-setup\n");
+  await app.press("id:ai-toggle-access");
+  await app.waitFor("id:disconnect-ai");
+  expect(app.clipboard()).toBe("keep me");
+  await app.press("id:ai-toggle-access");
+  await app.waitFor("text:Enable & Copy Prompt");
+  expect(app.texts()).not.toContain("Disconnect AI");
+});
+
+test("AI temporary sharing is opt-in and stops on request or switching outlines", async () => {
   const app = await openDesktop();
   expect(app.texts()).not.toContain("Disconnect AI");
   await app.type("id:minibuffer-input", "connect-ai\n");

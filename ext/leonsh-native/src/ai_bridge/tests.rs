@@ -2,6 +2,41 @@ use super::*;
 use std::io::Read;
 
 #[test]
+fn setup_guide_follows_the_application_when_moved() {
+    let root = std::env::temp_dir().join("编辑器 with spaces");
+    for name in ["LeoNSH.exe", "leonsh"] {
+        assert_eq!(guide_in_bundle(&root.join(name)), Some(root.join("ai-read.md")));
+    }
+    let app = root.join("LeoNSH.app/Contents");
+    assert_eq!(
+        guide_in_bundle(&app.join("MacOS/LeoNSH")),
+        Some(app.join("Resources/ai-read.md"))
+    );
+}
+
+#[test]
+fn changing_outlines_invalidates_old_revisions_even_when_switching_back() {
+    let dir = std::env::temp_dir().join(format!("leonsh-bridge-{}", random_hex::<8>().unwrap()));
+    let mut ws = Workspace::new();
+    let first = ws.active_id.unwrap();
+    let mut old = Bridge::bind(first, &dir).unwrap();
+    let revision = old.session.execute(&mut ws, Request::Context).unwrap()["revision"]
+        .as_str().unwrap().to_owned();
+    let live = old.live.clone();
+    drop(old);
+    assert!(!live.exists());
+    let second = ws.new_outline();
+    for id in [second, first] {
+        ws.switch_file(id);
+        let mut bridge = Bridge::bind(id, &dir).unwrap();
+        let select = Request::Select { pos: "0".into(), revision: revision.clone() };
+        assert_eq!(bridge.session.execute(&mut ws, select).unwrap_err(), "stale_revision");
+        assert!(bridge.session.execute(&mut ws, Request::Context).is_ok());
+    }
+    fs::remove_dir(dir).unwrap();
+}
+
+#[test]
 fn loopback_authentication_busy_editor_cancelled_request_and_disconnect() {
     let dir = std::env::temp_dir().join(format!("leonsh-bridge-{}", random_hex::<8>().unwrap()));
     let mut ws = Workspace::new();

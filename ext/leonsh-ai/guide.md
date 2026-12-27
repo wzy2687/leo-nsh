@@ -1,6 +1,6 @@
 # LeoNSH 本机命令行
 
-在 LeoNSH 打开要编辑的大纲，选择 Run → Connect AI to This Outline。切换大纲、断开或关闭窗口后，原连接失效。所有在线命令输出一行 JSON。可加 `--pid 数字` 指定实例。
+首次使用时，在 LeoNSH 选择 Help → Connect AI… → Enable & Copy Prompt，将提示词粘贴给本机 AI 助手。启用后，切换大纲和重启都会自动连接当前大纲。切换后请重新运行 `context` 核对文件和节点，重新读取目标内容，旧版本号不能沿用。状态栏的 Disconnect AI 会关闭自动连接。所有在线命令输出一行 JSON。可加 `--pid 数字` 指定实例。
 
 | 命令 | 用途 |
 | --- | --- |

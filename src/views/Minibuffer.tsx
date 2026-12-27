@@ -138,7 +138,7 @@ export function StatusBar() {
       <Text style={{ numberOfLines: 1 }} class="text-xs text-muted-foreground">
         Rust Core
       </Text>
-      <If when={store.aiConnected()}>
+      <If when={store.aiConnected() || store.aiAutomatic()}>
         <Button testID="disconnect-ai" accessibilityLabel="Disconnect AI"
           onPress={() => store.disconnectAI()} class="rounded px-1.5 text-xs text-primary hover:bg-accent">
           Disconnect AI

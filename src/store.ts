@@ -16,6 +16,8 @@ import type {
 } from "./types";
 
 export const MAKE_BUTTON = "script-button";
+// Local opt-in only. An outline's @settings must never grant AI access.
+const AI_AUTO_KEY = "leonsh:ai-auto-connect";
 export const NAV_SCOPES = ["Entire outline", "Subtree only", "Node only"] as const;
 export const FIND_SCOPES = ["Entire outline", "Subtree only", "Node only"] as const;
 
@@ -80,6 +82,10 @@ export class LeoStore {
   readonly previewOpen = signal(false);
   readonly browserPreviewOpen = signal(false);
   readonly aiConnected = signal(false);
+  readonly aiSetupOpen = signal(false);
+  readonly aiAutomatic = signal(false);
+  readonly aiStorageError = signal("");
+  private aiPreferenceWrite?: Promise<void>;
   private aiSession?: { file: number };
   private promptCount = 0;
   private lastBodyEdit = 0;
@@ -199,8 +205,9 @@ export class LeoStore {
         }[cc.source],
       }));
       const uiBuiltins = [
-        { name: "connect-ai", does: "Connect a local AI client to this outline" },
-        { name: "disconnect-ai", does: "Stop the local AI connection" },
+        { name: "show-ai-setup", does: "Set up automatic AI access and copy the Skill installation prompt" },
+        { name: "connect-ai", does: "Allow AI access to this outline until you switch tabs" },
+        { name: "disconnect-ai", does: "Disconnect AI and turn off automatic access" },
         { name: "show-settings", does: "Open the settings: appearance, theme, editor, outline, shortcuts" },
         { name: "toggle-dark-mode", does: "Switch between the light and the dark appearance" },
         { name: "open-url", does: "Open the @url or first HTTP(S) link in the selected node" },
@@ -211,7 +218,7 @@ export class LeoStore {
     this.logLines = computed(() => this.state().logs);
 
     this.bodyTabs.sync(initial);
-    void this.restoreSession();
+    void this.restoreSession().then(() => this.restoreAI());
   }
 
   readonly personalSettingsPath = signal("");
@@ -306,9 +313,7 @@ export class LeoStore {
 
   refresh(forceBodyReset = false) {
     const next = JSON.parse(this.engine.stateJson()) as WorkspaceStateDto;
-    if (this.aiSession && next.activeFileId !== this.aiSession.file) {
-      this.disconnectAI(false);
-    }
+    const switched = next.activeFileId !== this.state().activeFileId;
     if (next.personalRevision !== this.personalRevision) {
       this.personalRevision = next.personalRevision;
       const personal = JSON.parse(this.engine.personalSettingsJson());
@@ -318,6 +323,8 @@ export class LeoStore {
     }
     settings.setOutlineSettings(next.outlineSettings ?? {});
     this.state.set(next);
+    if (this.aiSession && this.aiSession.file !== next.activeFileId) this.stopAISession();
+    if (switched && this.aiAutomatic() && !this.leaving) this.startAISession();
     this.bodyTabs.sync(next, { reset: forceBodyReset });
     this.syncBrowserPreview();
     // The Nav tab's results are of the outline they were found in: another one has none of them.
@@ -334,8 +341,42 @@ export class LeoStore {
     this.previewOpen.update((open) => !open);
   }
 
-  connectAI() {
-    this.takeRename();
+  private async restoreAI() {
+    // Wait for session restore so only the final active document is published.
+    const enabled = await Storage.getItem(AI_AUTO_KEY).catch(() => null);
+    if (enabled !== "1" || this.aiPreferenceWrite || this.leaving) return;
+    this.aiAutomatic.set(true);
+    this.startAISession();
+  }
+
+  private rememberAI(enabled: boolean) {
+    this.aiAutomatic.set(enabled);
+    this.aiStorageError.set("");
+    const previous = this.aiPreferenceWrite ?? Promise.resolve();
+    this.aiPreferenceWrite = previous.then(async () => {
+      if (enabled) await Storage.setItem(AI_AUTO_KEY, "1");
+      else await Storage.removeItem(AI_AUTO_KEY);
+    }).catch(() => {
+      if (enabled !== this.aiAutomatic()) return;
+      const message = "Could not save the AI preference. Check it again after restarting.";
+      this.aiStorageError.set(message);
+      this.engine.appendLog("error", message);
+      this.lowerTab.set("log");
+      this.refresh();
+    });
+  }
+
+  enableAutomaticAI() {
+    this.rememberAI(true);
+    this.startAISession();
+  }
+
+  disconnectAI() {
+    this.stopAISession();
+    this.rememberAI(false);
+  }
+
+  private startAISession() {
     const file = this.state().activeFileId;
     if (file === null || this.aiSession) return;
     if (this.engine.startAiBridge()) {
@@ -344,16 +385,15 @@ export class LeoStore {
       void this.listenForAI(this.aiSession);
     } else {
       this.lowerTab.set("log");
+      this.refresh();
     }
-    this.refresh();
   }
 
-  disconnectAI(refresh = true) {
+  stopAISession() {
     if (!this.aiSession) return;
     this.aiSession = undefined;
     this.aiConnected.set(false);
     this.engine.stopAiBridge();
-    if (refresh) this.refresh();
   }
 
   private async listenForAI(session: { file: number }) {
@@ -368,7 +408,7 @@ export class LeoStore {
         }
       }
     } finally {
-      if (this.aiSession === session) this.disconnectAI();
+      if (this.aiSession === session) this.stopAISession();
     }
   }
 
@@ -500,7 +540,8 @@ export class LeoStore {
     if (!trimmed) return;
     this.takeRename();
     const clean = trimmed.replace(/^[-!]/, "");
-    if (clean === "connect-ai") return this.connectAI();
+    if (clean === "show-ai-setup") return this.aiSetupOpen.set(true);
+    if (clean === "connect-ai") return this.startAISession();
     if (clean === "disconnect-ai") return this.disconnectAI();
     if (clean.toLowerCase() === "save") {
       void this.saveActive();
@@ -733,8 +774,9 @@ export class LeoStore {
     // One round of questions at a time, whoever asks (the window's close button, Quit).
     this.leaving ??= this.askAboutUnsaved().then(async (ok) => {
       if (ok) {
-        this.disconnectAI();
+        this.stopAISession();
         this.stopBrowserPreview();
+        await this.aiPreferenceWrite;
         await this.bodyTabs.flush();
       }
       return ok;

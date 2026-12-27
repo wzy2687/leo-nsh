@@ -80,13 +80,19 @@ impl LeoEngine {
         Self { ws: Workspace::new(), ai: None, preview: None }
     }
 
-    /// Authorize this outline only, until the user disconnects or changes tabs.
+    /// Absolute path for the setup prompt, independent of the active document.
+    pub fn ai_setup_guide(&self) -> String {
+        ai_bridge::setup_guide()
+            .and_then(|path| path.into_os_string().into_string().ok())
+            .unwrap_or_default()
+    }
+
+    /// A fresh session binds requests and revisions to just the active outline.
     pub fn start_ai_bridge(&mut self) -> bool {
         let Some(id) = self.ws.active_id else { return false };
         match ai_bridge::Bridge::start(id) {
             Ok(bridge) => {
                 self.ai = Some(bridge);
-                self.ws.log_info("AI connected to this outline. Use Run > Disconnect AI to stop.");
                 true
             }
             Err(error) => {
@@ -98,9 +104,7 @@ impl LeoEngine {
 
     /// Revoke the connection and stop accepting local requests.
     pub fn stop_ai_bridge(&mut self) {
-        if self.ai.take().is_some() {
-            self.ws.log_info("AI disconnected.");
-        }
+        self.ai = None;
     }
 
     /// Await a single request without borrowing the engine across the wait.

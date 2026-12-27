@@ -13,6 +13,35 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, Semaphore, mpsc, oneshot};
 use tokio::time::timeout;
 
+// Resolve the guide from the running installation, never from the open
+// outline's directory or the process working directory.
+fn guide_in_bundle(exe: &Path) -> Option<PathBuf> {
+    let dir = exe.parent()?;
+    let root = if dir.ends_with("Contents/MacOS") {
+        dir.parent()?.join("Resources")
+    } else {
+        dir.to_owned()
+    };
+    Some(root.join("ai-read.md"))
+}
+
+pub fn setup_guide() -> Option<PathBuf> {
+    let path = guide_in_bundle(&std::env::current_exe().ok()?)?;
+    if path.is_file() {
+        return Some(path);
+    }
+    // The NSH development and test runners live outside the project.
+    #[cfg(debug_assertions)]
+    {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent()?.parent()?;
+        let guide = root.join("ai-read.md");
+        if guide.is_file() {
+            return Some(guide);
+        }
+    }
+    None
+}
+
 pub struct Job {
     request: Request,
     reply: oneshot::Sender<Value>,

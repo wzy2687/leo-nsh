@@ -8,9 +8,11 @@ Thank you to the **[NSH (Native Shell)](https://github.com/longbridge/nsh)** tea
 
 ## AI assistants
 
-Open an outline and choose **Run → Connect AI to This Outline**. Give your local assistant [ai-read.md](ai-read.md) to set up the bundled LeoNSH Skill. The CLI reads unsaved content and sends edits to the running editor. Each batch is one **Outline → Undo** step. Changes stay in memory until saved. Use **Disconnect AI** on the status bar or switch outlines to stop sharing.
+Choose **Help → Connect AI… → Enable & Copy Prompt** once and paste the prompt into your local assistant. It points to [ai-read.md](ai-read.md) in this installation and asks the assistant to set up the bundled Skill and verify the CLI. Choose **Enable Only** if the Skill is already installed. After moving LeoNSH, copy the prompt again to update the path.
 
-The connection is off by default. While enabled, local processes with access to the per-session credentials can read and edit the connected outline. The CLI accepts no arbitrary file paths or scripts. Use the editor to save outlines with external files, save hooks or personal settings.
+Automatic access is off by default. Enabling it lets local processes with access to the session credentials read and edit the active outline, including unsaved changes. LeoNSH remembers your choice locally and opens a fresh session when you switch outlines or restart. **Disconnect AI** in the status bar stops sharing and disables automatic access. For temporary access to just one outline, use `connect-ai` in the Minibuffer with automatic access off.
+
+Each edit batch is one **Outline → Undo** step. Edits stay in memory until saved. The CLI accepts no arbitrary file paths or scripts. Use the editor to save outlines with external files, save hooks or personal settings.
 
 ## Architecture
 

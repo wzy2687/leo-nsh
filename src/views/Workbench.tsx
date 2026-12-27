@@ -2,6 +2,7 @@ import { View } from "nsh";
 import { ResizablePanel, ResizablePanelGroup } from "nsh/base";
 import { store } from "../store";
 import { BodyPane } from "./BodyPane";
+import { ConnectAIWindow } from "./ConnectAIWindow";
 import { FileTabs } from "./FileTabs";
 import { LowerPane } from "./LowerPane";
 import { Minibuffer, StatusBar } from "./Minibuffer";
@@ -46,6 +47,7 @@ export function Workbench() {
       <Minibuffer />
       <StatusBar />
       <ShortcutsWindow />
+      <ConnectAIWindow />
       <SettingsWindow />
     </View>
   );
