@@ -24,6 +24,9 @@ async function rowAt(point: Point) {
 
 function HeadlineEditor(props: { id: string; headline: string }) {
   const draft = signal(props.headline);
+  // Windows can place the caret at the end when it installs the initial value
+  // after autofocus. Apply the range with that value, once per editor.
+  const initialSelection = { start: 0, end: props.headline.length };
   // The store takes what is typed before it does anything else to the outline.
   const read = () => draft();
   store.renameDraft = read;
@@ -37,6 +40,7 @@ function HeadlineEditor(props: { id: string; headline: string }) {
       autoFocus
       selectTextOnFocus
       value={draft()}
+      selectedRange={initialSelection}
       onChange={({ value }) => draft.set(value)}
       onSubmit={() => store.endRename(props.id, draft(), true)}
       onBlur={() => store.endRename(props.id, draft())}

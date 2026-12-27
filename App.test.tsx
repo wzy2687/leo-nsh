@@ -45,6 +45,22 @@ test("AI sharing is opt-in and stops on request or switching outlines", async ()
   expect(app.texts()).not.toContain("Disconnect AI");
 });
 
+test("Windows: typing immediately replaces the inserted headline once", async () => {
+  const app = await open("./TestApp.tsx", { platform: "windows", width: 1200, height: 800 });
+  await app.keyboard.press("ctrl+i");
+  // Send keys to the current focus without clicking or re-focusing the input.
+  await app.keyboard.press("a");
+  await app.keyboard.press("b");
+  await app.keyboard.press("enter");
+  expect(app.texts()).toContain("ab");
+
+  await app.rightClick("label:ab");
+  await app.chooseMenuItem("Insert Child");
+  await app.paste("id:inline-headline-input", { text: "子节点" });
+  await app.keyboard.press("enter");
+  expect(app.texts()).toContain("子节点");
+});
+
 test("inserts node with inline rename, undoes and redoes", async () => {
   const app = await openDesktop();
 
