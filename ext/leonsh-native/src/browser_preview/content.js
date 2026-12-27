@@ -2,6 +2,7 @@
 const main = document.querySelector("main");
 const statusText = document.querySelector("#status");
 const theme = document.querySelector("#theme");
+const syncEditor = document.querySelector("#sync-editor");
 
 // The loopback port changes with each preview. Keep preferences local to this session.
 try { theme.value = sessionStorage.getItem("theme") || "github"; } catch {}
@@ -99,6 +100,37 @@ function renderBody(body, { markdown, id, images }, previous) {
       code.parentElement.classList.add("diagram-source");
       drawDiagram(code.parentElement, kind);
     }
+  }
+}
+
+// Only explicit navigation goes back to the editor. Serialize requests so a
+// slower click cannot arrive after a newer one, and skip intermediate clicks.
+let queued, sending = false;
+syncEditor.onchange = () => {
+  if (!syncEditor.checked) queued = undefined;
+};
+async function sendSelection(id) {
+  if (!syncEditor.checked) return;
+  queued = id;
+  if (sending) return;
+  sending = true;
+  try {
+    while (queued !== undefined) {
+      const next = queued;
+      queued = undefined;
+      const response = await fetch("select/" + next, {
+        method: "POST", mode: "same-origin", referrerPolicy: "same-origin",
+        headers: { "X-LeoNSH-Preview": "select" },
+      });
+      if (!response.ok) throw new Error("Selection unavailable");
+    }
+  } catch {
+    if (syncEditor.checked) {
+      statusText.textContent = "定位未同步";
+      statusText.className = "";
+    }
+  } finally {
+    sending = false;
   }
 }
 

@@ -31,24 +31,29 @@ fn post_click(url: &str, id: usize, origin: Option<&str>) -> String {
     let mut stream = TcpStream::connect(addr).unwrap();
     stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let local = format!("http://{addr}");
-    write!(stream, "POST /{token}select/{id} HTTP/1.1\r\nHost: {addr}\r\nOrigin: {}\r\nX-LeoNSH-Map: select\r\nContent-Length: 0\r\n\r\n",
+    write!(stream, "POST /{token}select/{id} HTTP/1.1\r\nHost: {addr}\r\nOrigin: {}\r\nX-LeoNSH-Preview: select\r\nContent-Length: 0\r\n\r\n",
         origin.unwrap_or(&local)).unwrap();
     BufReader::new(stream).lines().next().unwrap().unwrap()
 }
 
 #[test]
-fn mind_map_click_reveals_the_exact_clone_in_the_pinned_file() {
+fn preview_click_reveals_the_exact_clone_in_the_pinned_file() {
+    check_clone_click(PreviewKind::MindMap, "<< Topic >>");
+    check_clone_click(PreviewKind::Markdown, "Topic");
+}
+
+fn check_clone_click(kind: PreviewKind, headline: &str) {
     let mut engine = LeoEngine::new();
     let file = engine.new_outline();
     let root = engine.insert_child_at("0".into(), "Map".into());
     let branch = engine.insert_child_at(root.clone(), "Branch".into());
-    engine.insert_child_at(branch, "<< Topic >>".into());
+    engine.insert_child_at(branch, headline.into());
     let outline = &mut engine.ws.active_doc_mut().unwrap().outline;
     outline.clone_node(&[0, 0, 0]).unwrap();
     outline.set_expanded(&[0, 0, 1], false);
     outline.hoist(&[0, 0]).unwrap();
     engine.select(root);
-    let url = engine.start_mind_map_preview();
+    let url = engine.start_preview(kind);
     let mut stream = request_page(&url, "events", None);
     let first = event(&mut stream);
     assert_eq!(first["order"], serde_json::json!([1, 2, 3, 4, 5]));
@@ -62,8 +67,8 @@ fn mind_map_click_reveals_the_exact_clone_in_the_pinned_file() {
     engine.new_outline();
     assert!(post_click(&url, 3, None).contains("204"));
     assert!(post_click(&url, 5, None).contains("204"));
-    assert!(engine.follow_mind_map_click());
-    assert!(!engine.follow_mind_map_click());
+    assert!(engine.follow_preview_click());
+    assert!(!engine.follow_preview_click());
     assert_eq!(engine.ws.active_id, Some(file));
     let outline = &engine.ws.active_doc().unwrap().outline;
     assert_eq!(outline.selected, [0, 0, 1, 0]);
@@ -74,7 +79,7 @@ fn mind_map_click_reveals_the_exact_clone_in_the_pinned_file() {
 }
 
 #[test]
-fn selection_accepts_only_current_map_targets_and_ignores_stale_clicks() {
+fn selection_accepts_only_current_preview_targets_and_ignores_stale_clicks() {
     let mut engine = LeoEngine::new();
     engine.new_outline();
     engine.insert_child_at("0".into(), "A".into());
@@ -91,16 +96,20 @@ fn selection_accepts_only_current_map_targets_and_ignores_stale_clicks() {
             .unwrap()
             .contains("404")
     );
-    assert!(!engine.follow_mind_map_click());
+    assert!(!engine.follow_preview_click());
     assert!(post_click(&url, 2, None).contains("204"));
     let outline = &mut engine.ws.active_doc_mut().unwrap().outline;
     outline.delete_node(&[0, 0]).unwrap();
     outline.selected = vec![0];
-    assert!(!engine.follow_mind_map_click());
+    assert!(!engine.follow_preview_click());
     assert_eq!(engine.ws.active_doc().unwrap().outline.selected, [0]);
     let url = engine.start_browser_preview();
-    assert!(post_click(&url, 2, None).contains("404"));
-    assert!(!engine.follow_mind_map_click());
+    assert!(post_click(&url, 2, Some("http://example.org")).contains("404"));
+    assert!(post_click(&url, 3, None).contains("404"));
+    assert!(!engine.follow_preview_click());
+    assert!(post_click(&url, 2, None).contains("204"));
+    assert!(engine.follow_preview_click());
+    assert_eq!(engine.ws.active_doc().unwrap().outline.selected, [0, 0]);
 }
 
 #[test]
@@ -383,7 +392,10 @@ fn preserves_clones_and_reorders_nodes_without_resending_unchanged_bodies() {
     let frame = Frame {
         page: after,
         selected: None,
+        targets: renderer.targets.clone(),
     };
+    assert_eq!(frame.targets[&before[3].id].relative, [0]);
+    assert_eq!(frame.targets[&before[2].id].relative, [2]);
     assert!(updates(&before, &frame).contains("\"changed\":[]"));
 }
 

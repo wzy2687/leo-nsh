@@ -45,6 +45,8 @@ Right-click a Markdown node in the outline and choose **Preview Subtree in Brows
 
 Select or edit a descendant to highlight it in the browser's table of contents and scroll it into view if needed. Changes to text, headings and tree order appear without saving. Switching tabs keeps the original root pinned. Selecting a node outside that tree leaves the page in place.
 
+Turn on **反向同步** in the page header to select a node in LeoNSH by clicking its table of contents entry, heading or body. LeoNSH reveals the exact occurrence in the outline and opens its body. Clicking an expanded `<< topic >>` passage selects the chapter that contains it. Scrolling, selecting text and following Markdown links leave the editor in place. The switch starts off on each new page.
+
 Starting a preview for another root or switching between the document and mind map replaces the previous preview. Choose **Stop Browser Preview** in the status bar or an outline node's context menu to disconnect. Closing the source file or removing the last occurrence of the root also stops the service.
 
 Try [the sample outline](docs/markdown-preview.leo) in LeoNSH. Right-click its root to start the preview. The menu at the top right switches between GitHub, Solarized, dark and Chinese reading themes. The choice lasts for the current browser session on that preview URL.

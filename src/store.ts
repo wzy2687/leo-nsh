@@ -79,7 +79,7 @@ export class LeoStore {
   readonly lowerTab = signal<"log" | "nav" | "find">("log");
   readonly previewOpen = signal(false);
   readonly browserPreviewOpen = signal(false);
-  private mindMapUrl?: string;
+  private previewUrl?: string;
   readonly outlineRevealRequests = signal(0);
   readonly editingId = signal<string | null>(null);
   /** The text of the headline that is being typed: its editor sets this while it is there. */
@@ -315,10 +315,9 @@ export class LeoStore {
       return;
     }
     this.browserPreviewOpen.set(true);
-    const map = view === "mindmap" ? url : undefined;
-    if (map !== this.mindMapUrl) {
-      this.mindMapUrl = map;
-      if (map) void this.followMindMap(map);
+    if (url !== this.previewUrl) {
+      this.previewUrl = url;
+      void this.followPreview(url);
     }
     const result = await openUrl(url).catch(() => ({ opened: false }));
     if (!result.opened && this.browserPreviewOpen()) {
@@ -328,12 +327,12 @@ export class LeoStore {
     }
   }
 
-  private async followMindMap(url: string) {
-    while (await this.engine.waitForMindMapClick()) {
-      if (this.mindMapUrl !== url) return;
+  private async followPreview(url: string) {
+    while (await this.engine.waitForPreviewClick()) {
+      if (this.previewUrl !== url) return;
       this.takeRename();
       const previousFile = this.state().activeFileId;
-      if (!this.engine.followMindMapClick()) continue;
+      if (!this.engine.followPreviewClick()) continue;
       this.refresh();
       // Reveal even a second click on the same node after scrolling away.
       this.outlineRevealRequests.update(n => n + 1);
@@ -343,13 +342,13 @@ export class LeoStore {
 
   private syncBrowserPreview() {
     if (this.browserPreviewOpen() && !this.engine.syncBrowserPreview()) {
-      this.mindMapUrl = undefined;
+      this.previewUrl = undefined;
       this.browserPreviewOpen.set(false);
     }
   }
 
   stopBrowserPreview() {
-    this.mindMapUrl = undefined;
+    this.previewUrl = undefined;
     this.engine.stopBrowserPreview();
     this.browserPreviewOpen.set(false);
   }

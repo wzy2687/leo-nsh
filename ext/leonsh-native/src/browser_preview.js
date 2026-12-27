@@ -51,6 +51,27 @@ function follow(section) {
   highlight(section);
 }
 
+// Only direct clicks select an outline occurrence. Leave scrolling, text
+// selection, Markdown links (including footnotes) and form controls alone.
+function selectFromPage(event) {
+  if (!syncEditor.checked || event.defaultPrevented || event.button !== 0 ||
+      event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+  const inNav = event.currentTarget === nav;
+  if (!inNav && (event.target.closest("a, button, input, label, select, textarea, summary") ||
+      !window.getSelection().isCollapsed)) return;
+  const id = inNav ? event.target.closest("a")?.hash.slice(1) : event.target.closest("main > section")?.id;
+  const node = nodes.get(id);
+  if (!node) return;
+  if (!inNav) {
+    // Do not scroll a partly visible paragraph when the editor echoes this click.
+    selectedId = node.item.id;
+    highlight(node.section);
+  }
+  sendSelection(node.item.id);
+}
+nav.addEventListener("click", selectFromPage);
+main.addEventListener("click", selectFromPage);
+
 // Keep the actual elements, including selections and horizontal scroll in other sections.
 function arrange(parent, children) {
   let next = parent.firstElementChild;

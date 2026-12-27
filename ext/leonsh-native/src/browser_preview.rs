@@ -1,5 +1,5 @@
 //! One local preview per workspace. Only the editor thread can navigate the
-//! outline. The mind map can request a visible occurrence by its preview ID.
+//! outline. Both views can request a visible occurrence by its preview ID.
 use crate::model::{NodeMap, PosPath};
 use crate::sentinels::{self, expanded_body, is_section_definition};
 use crate::workspace::{OpenDoc, Workspace};
@@ -29,11 +29,11 @@ pub(crate) enum PreviewKind {
 struct Server {
     kind: PreviewKind,
     example: bool,
-    clicks: watch::Sender<Option<MapTarget>>,
+    clicks: watch::Sender<Option<PreviewTarget>>,
 }
 
 #[derive(Clone, PartialEq)]
-pub(crate) struct MapTarget {
+pub(crate) struct PreviewTarget {
     relative: PosPath,
     gnx: String,
 }
@@ -45,7 +45,7 @@ pub struct BrowserPreview {
     root: String,
     position: PosPath,
     updates: watch::Sender<Snapshot>,
-    clicks: watch::Receiver<Option<MapTarget>>,
+    clicks: watch::Receiver<Option<PreviewTarget>>,
 }
 
 #[derive(Clone)]
@@ -139,8 +139,8 @@ impl BrowserPreview {
         })
     }
 
-    pub fn click_listener(&self) -> Option<watch::Receiver<Option<MapTarget>>> {
-        (self.kind == PreviewKind::MindMap).then(|| self.clicks.clone())
+    pub fn click_listener(&self) -> watch::Receiver<Option<PreviewTarget>> {
+        self.clicks.clone()
     }
 
     // Use the exact occurrence, never the first matching clone elsewhere in
@@ -209,8 +209,6 @@ struct Section {
     images: Vec<String>,
     #[serde(skip)]
     base: PathBuf,
-    #[serde(skip)]
-    target: Option<MapTarget>,
 }
 
 type Page = Arc<Vec<Arc<Section>>>;
@@ -219,6 +217,7 @@ type Page = Arc<Vec<Arc<Section>>>;
 struct Frame {
     page: Page,
     selected: Option<usize>,
+    targets: Arc<HashMap<usize, PreviewTarget>>,
 }
 
 #[derive(Default)]
@@ -226,6 +225,9 @@ struct Renderer {
     kind: PreviewKind,
     next_id: usize,
     positions: HashMap<PosPath, usize>,
+    // Paths change when siblings move. Keep them out of the rendered body
+    // cache so reordering never resends unchanged Markdown to the browser.
+    targets: Arc<HashMap<usize, PreviewTarget>>,
     // Clones share text but need a separate DOM element per occurrence.
     cache: HashMap<(String, usize), Arc<Section>>,
 }
@@ -238,7 +240,6 @@ struct Row<'a> {
     title: &'a str,
     base: PathBuf,
     key: (String, usize),
-    target: Option<MapTarget>,
     previous: Option<Arc<Section>>,
 }
 
@@ -280,12 +281,14 @@ impl Renderer {
         Frame {
             page: page.clone(),
             selected,
+            targets: self.targets.clone(),
         }
     }
 
     fn render(&mut self, nodes: &NodeMap, root: &str, parent: &Path) -> Page {
         let mut rows = Vec::new();
         let mut occurrences = HashMap::new();
+        let mut targets = HashMap::new();
         self.positions.clear();
         let mut stack = vec![(root, Vec::new())];
         let mut ancestors = Vec::new();
@@ -338,10 +341,13 @@ impl Renderer {
                 },
                 |s| s.id,
             );
-            let target = (self.kind == PreviewKind::MindMap).then(|| MapTarget {
-                relative: path.clone(),
-                gnx: gnx.to_owned(),
-            });
+            targets.insert(
+                id,
+                PreviewTarget {
+                    relative: path.clone(),
+                    gnx: gnx.to_owned(),
+                },
+            );
             self.positions.insert(path, id);
             rows.push(Row {
                 id,
@@ -349,10 +355,10 @@ impl Renderer {
                 title,
                 base,
                 key,
-                target,
                 previous: old,
             });
         }
+        self.targets = Arc::new(targets);
         let mut order = Vec::with_capacity(rows.len());
         let mut rows = rows.into_iter();
         while let Some(row) = rows.next() {
@@ -367,11 +373,7 @@ impl Renderer {
             let section = row
                 .previous
                 .filter(|s| {
-                    s.markdown == text
-                        && s.title == row.title
-                        && s.depth == row.depth
-                        && s.base == row.base
-                        && s.target == row.target
+                    s.markdown == text && s.title == row.title && s.depth == row.depth && s.base == row.base
                 })
                 .unwrap_or_else(|| {
                     Arc::new(Section {
@@ -381,7 +383,6 @@ impl Renderer {
                         images: images::references(&text),
                         markdown: text,
                         base: row.base,
-                        target: row.target,
                     })
                 });
             order.push(section.clone());
@@ -392,7 +393,7 @@ impl Renderer {
 }
 
 fn updates(previous: &Page, frame: &Frame) -> String {
-    let Frame { page, selected } = frame;
+    let Frame { page, selected, .. } = frame;
     if Arc::ptr_eq(previous, page) {
         return format!(
             "data: {}\n\n",
@@ -477,7 +478,7 @@ async fn request(socket: &mut TcpStream, host: &str, path: &str) -> Option<Reque
             "GET" => Some(Request::Get(route.to_owned())),
             "POST"
                 if matches_header("origin", &format!("http://{host}"))
-                    && matches_header("x-leonsh-map", "select") =>
+                    && matches_header("x-leonsh-preview", "select") =>
             {
                 Some(Request::Select(route.strip_prefix("select/")?.parse().ok()?))
             }
@@ -502,13 +503,8 @@ async fn respond(
     let req = timeout(Duration::from_secs(3), request(&mut socket, host, path)).await?;
     let route = match &req {
         Some(Request::Get(route)) => Some(route.as_str()),
-        Some(Request::Select(id)) if server.kind == PreviewKind::MindMap => {
-            let target = current
-                .borrow()
-                .page
-                .iter()
-                .find(|s| s.id == *id)
-                .and_then(|s| s.target.clone());
+        Some(Request::Select(id)) => {
+            let target = current.borrow().targets.get(id).cloned();
             let Some(target) = target else {
                 return write(&mut socket, NOT_FOUND).await;
             };
