@@ -374,6 +374,25 @@ test("preview keeps fenced table examples literal and updates a live table", asy
   expect(app.texts()).toContain("56");
 });
 
+test("outline reveals an external selection without waiting for an animation frame", async () => {
+  const app = await open("./TestApp.tsx", { platform: "windows", width: 1200, height: 800, clock: {} });
+  const command = (name: string) => app.type("id:minibuffer-input", name + "\n");
+  await command("open-md-examples");
+  await command("expand-all-subheads");
+  const first = "id:outline-tree >> text:Markdown 与图表示例";
+  const last = "id:outline-tree >> text:试试实时定位";
+  expect(app.layout(first)?.clipped).toBe(false);
+  expect(app.layout(last)?.clipped).not.toBe(false);
+
+  // A browser click can arrive while the editor is not producing frames.
+  app.clock!.pause();
+  await command("goto-last-node");
+  expect(app.texts()).toContain("/Markdown 与图表示例/试试实时定位");
+  expect(app.layout(last)?.clipped).toBe(false);
+  await command("goto-first-node");
+  expect(app.layout(first)?.clipped).toBe(false);
+});
+
 test("browser preview: Markdown Examples opens an editable help tab and reuses it", async () => {
   const app = await openMac();
   const examples = () => app.type("id:minibuffer-input", "open-md-examples\n");

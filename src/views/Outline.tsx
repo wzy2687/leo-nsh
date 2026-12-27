@@ -114,7 +114,11 @@ export function Outline() {
     const id = store.selectedId();
     const reveal = store.outlineRevealRequests();
     if (id !== null && (id !== pickedHere || reveal !== lastReveal)) {
-      requestAnimationFrame(() => tree?.revealItem(id));
+      // Let the controlled items and expanded paths reach Tree first. A
+      // browser selection must not depend on the editor getting another frame.
+      queueMicrotask(() => {
+        if (store.selectedId() === id && store.outlineRevealRequests() === reveal) tree?.revealItem(id);
+      });
     }
     lastReveal = reveal;
     pickedHere = null;

@@ -3,6 +3,7 @@ const byId = id => document.getElementById(id);
 const canvas = byId("canvas");
 const tree = byId("tree");
 const back = byId("back");
+const syncEditor = byId("sync-editor");
 const nodes = new Map();
 const collapsed = new Set();
 const trail = [];
@@ -211,8 +212,12 @@ function select(node, { remember = true, rebuild = false, edited = false } = {})
 // Only explicit navigation goes back to the editor. Serialize requests so a
 // slower click cannot arrive after a newer one, and skip intermediate clicks.
 let queued, sending = false;
+syncEditor.onchange = () => {
+  if (!syncEditor.checked) queued = undefined;
+};
 async function navigate(node, options) {
   select(node, options);
+  if (!syncEditor.checked) return;
   queued = node.id;
   if (sending) return;
   sending = true;
@@ -227,8 +232,10 @@ async function navigate(node, options) {
       if (!response.ok) throw new Error("Selection unavailable");
     }
   } catch {
-    statusText.textContent = "定位未同步";
-    statusText.className = "";
+    if (syncEditor.checked) {
+      statusText.textContent = "定位未同步";
+      statusText.className = "";
+    }
   } finally {
     sending = false;
   }
