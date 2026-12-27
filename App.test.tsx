@@ -412,6 +412,23 @@ test("browser preview: right-click a Markdown root, keep it pinned and stop from
   expect(app.openedUrls()).toEqual([url]);
 });
 
+test("browser preview: any node has a mind map and switching views replaces the preview", async () => {
+  const app = await openMac();
+  await app.press("id:btn-new");
+  await app.rightClick("label:New Outline");
+  await app.chooseMenuItem("Preview Subtree as Mind Map");
+  expect(app.count("id:stop-browser-preview")).toBe(1);
+  const url = app.openedUrls()[0];
+  expect(url.startsWith("http://127.0.0.1:")).toBe(true);
+  await app.type("id:body-editor", "@language md\n");
+  await app.rightClick("label:New Outline");
+  await app.chooseMenuItem("Preview Subtree in Browser");
+  expect(app.openedUrls().length).toBe(2);
+  expect(app.openedUrls()[1] === url).toBe(false);
+  await app.press("id:stop-browser-preview");
+  expect(app.count("id:stop-browser-preview")).toBe(0);
+});
+
 test("browser preview: inherited Markdown, status bar stop and root deletion", async () => {
   const app = await openMac();
   await app.press("id:btn-new");

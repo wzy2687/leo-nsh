@@ -15,6 +15,7 @@ pub mod undo;
 pub mod workspace;
 pub mod xml;
 
+use crate::browser_preview::PreviewKind;
 use crate::find::SearchOptions;
 use crate::model::decode_pos;
 use crate::workspace::Workspace;
@@ -50,6 +51,26 @@ pub struct LeoEngine {
     preview: Option<browser_preview::BrowserPreview>,
 }
 
+impl LeoEngine {
+    fn start_preview(&mut self, kind: PreviewKind) -> String {
+        let Some(doc) = self.ws.active_doc() else { return String::new() };
+        if let Some(active) = self.preview.as_ref().filter(|p| p.matches(doc, kind)) {
+            return active.url.clone();
+        }
+        match browser_preview::BrowserPreview::start(doc, kind) {
+            Ok(preview) => {
+                let url = preview.url.clone();
+                self.preview = Some(preview);
+                url
+            }
+            Err(error) => {
+                self.ws.log_err(format!("Could not start browser preview: {error}"));
+                String::new()
+            }
+        }
+    }
+}
+
 #[class]
 impl LeoEngine {
     /// Creates a new workspace preloaded with `demo.leo`.
@@ -57,23 +78,14 @@ impl LeoEngine {
         Self { ws: Workspace::new(), preview: None }
     }
 
-    /// Pin the selected subtree. A new root always gets its own private URL.
+    /// Pin the selected subtree. A new root or view gets its own private URL.
     pub fn start_browser_preview(&mut self) -> String {
-        let Some(doc) = self.ws.active_doc() else { return String::new() };
-        if let Some(active) = self.preview.as_ref().filter(|p| p.matches(doc)) {
-            return active.url.clone();
-        }
-        match browser_preview::BrowserPreview::start(doc) {
-            Ok(preview) => {
-                let url = preview.url.clone();
-                self.preview = Some(preview);
-                url
-            }
-            Err(error) => {
-                self.ws.log_err(format!("Could not start Markdown preview: {error}"));
-                String::new()
-            }
-        }
+        self.start_preview(PreviewKind::Markdown)
+    }
+
+    /// Show the pinned subtree as a mind map with individually rendered Markdown notes.
+    pub fn start_mind_map_preview(&mut self) -> String {
+        self.start_preview(PreviewKind::MindMap)
     }
 
     /// Publish the latest in-memory outline. False means the pinned root is gone.

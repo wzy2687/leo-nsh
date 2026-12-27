@@ -27,6 +27,88 @@ fn event(reader: &mut BufReader<TcpStream>) -> Value {
 }
 
 #[test]
+fn mind_map_links_to_the_first_visible_definition_under_each_clone() {
+    let mut outline = crate::model::Outline::new_empty();
+    let root = outline.root_children[0].clone();
+    let chapter = outline.insert_child(&[0], "Chapter").unwrap();
+    outline
+        .set_body(
+            &chapter,
+            concat!(
+                "@language md\n@on-save1 hidden()\n    << Topic >>\n",
+                "\n```md\n<< Topic >>\n@language md\n```\n",
+                "@verbatim\n<< Topic >>\n<< Missing >>\n"
+            )
+            .into(),
+        )
+        .unwrap();
+    let ignored = outline.insert_child(&chapter, "@ignore").unwrap();
+    outline.insert_child(&ignored, "<< Topic >>").unwrap();
+    let group = outline.insert_child(&chapter, "Group").unwrap();
+    let target = outline.insert_child(&group, ".<<topic>> details").unwrap();
+    outline.set_body(&target, "**Note**".into()).unwrap();
+    outline.insert_child(&chapter, "<< Topic >>").unwrap();
+    outline.clone_node(&chapter).unwrap();
+    outline.insert_child(&[0], "<< Missing >>").unwrap();
+
+    let mut renderer = Renderer {
+        kind: PreviewKind::MindMap,
+        ..Default::default()
+    };
+    let page = renderer.render(&outline.nodes, &root, Path::new(""));
+    assert_eq!(page.len(), 10);
+    for index in [1, 5] {
+        let note = &page[index].markdown;
+        let definition = &page[index + 2];
+        assert_eq!(definition.markdown, "**Note**\n");
+        assert!(note.contains(&format!("](#leo-section-{})", definition.id)));
+        assert_eq!(note.matches("#leo-section-").count(), 1);
+        assert!(!note.contains("hidden()") && !note.contains("**Note**"));
+        assert!(note.ends_with("```md\n<< Topic >>\n@language md\n```\n<< Topic >>\n<< Missing >>\n"));
+    }
+    assert_ne!(page[3].id, page[7].id);
+    outline.set_headline(&target, "Renamed".into()).unwrap();
+    let updated = renderer.render(&outline.nodes, &root, Path::new(""));
+    assert!(
+        updated[1]
+            .markdown
+            .contains(&format!("](#leo-section-{})", page[4].id))
+    );
+}
+
+#[test]
+fn mind_map_follows_definition_edits_and_can_switch_to_the_document_view() {
+    let mut engine = LeoEngine::new();
+    engine.new_outline();
+    engine.set_body("<< 专题 >>".into());
+    let definition = engine.insert_child_at("0".into(), "<<专题>>".into());
+    engine.select("0".into());
+    let url = engine.start_mind_map_preview();
+    assert_eq!(url, engine.start_mind_map_preview());
+    let html = request_page(&url, "", None)
+        .lines()
+        .map(Result::unwrap)
+        .collect::<String>();
+    assert!(html.contains("mindmap.js"));
+    let mut stream = request_page(&url, "events", None);
+    let first = event(&mut stream);
+    assert_eq!(first["order"], serde_json::json!([1, 2]));
+    engine.select(definition);
+    engine.set_body("**Updated**".into());
+    assert!(engine.sync_browser_preview());
+    let update = event(&mut stream);
+    assert_eq!(update["selected"], 2);
+    assert_eq!(update["changed"].as_array().unwrap().len(), 1);
+    assert_eq!(update["changed"][0]["markdown"], "**Updated**\n");
+    engine.select("0".into());
+    let other = engine.start_browser_preview();
+    assert_ne!(url, other);
+    let document = event(&mut request_page(&other, "events", None));
+    assert_eq!(document["order"], serde_json::json!([1]));
+    assert_eq!(document["changed"][0]["markdown"], "**Updated**\n");
+}
+
+#[test]
 fn markdown_examples_preview_the_whole_outline_with_a_bundled_image() {
     use std::io::Read;
     let mut engine = LeoEngine::new();

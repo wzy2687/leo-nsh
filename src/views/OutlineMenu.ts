@@ -20,6 +20,7 @@ export function showNodeMenu(id: string, at: Point) {
     [
       item("Edit Headline", () => store.startRename(id), "editHeadline"),
       ...(markdown ? [item("Preview Subtree in Browser", () => void store.previewSubtree())] : []),
+      item("Preview Subtree as Mind Map", () => void store.previewSubtree("mindmap")),
       ...(store.browserPreviewOpen() ? [item("Stop Browser Preview", () => store.stopBrowserPreview())] : []),
       SEPARATOR,
       item("Insert Node", () => store.insertNode(), "insertNode"),

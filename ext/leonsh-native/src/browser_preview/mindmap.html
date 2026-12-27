@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LeoNSH · 思维导图</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="katex.css">
+<link rel="stylesheet" href="preview.css">
+<link rel="stylesheet" href="mindmap.css">
+<header>
+  <b><svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="2" y="9" width="6" height="6" rx="2"/><path d="M8 12h2q2 0 2-2V7q0-2 2-2h2m-6 7q2 0 2 2v3q0 2 2 2h2"/><circle cx="19" cy="5" r="3"/><circle cx="19" cy="19" r="3"/></svg>思维导图</b>
+  <span id="name"></span>
+  <span id="status" role="status">连接中</span>
+  <select id="theme" aria-label="阅读主题" title="阅读主题">
+    <option value="github">GitHub</option>
+    <option value="solarized">Solarized</option>
+    <option value="dark">深色</option>
+    <option value="reading">中文阅读</option>
+  </select>
+</header>
+<div id="split">
+  <div id="map" role="region" aria-label="思维导图">
+    <div id="canvas">
+      <div id="tree"></div>
+    </div>
+    <div id="tools" role="group" aria-label="导图视图">
+      <button id="out" title="缩小" aria-label="缩小">−</button>
+      <button id="zoom" title="恢复原始大小">100%</button>
+      <button id="in" title="放大" aria-label="放大">+</button>
+      <button id="fit" title="显示整棵树" aria-label="显示整棵树"><svg viewBox="0 0 20 20"><path d="M3 8V3h5m4 0h5v5m0 4v5h-5m-4 0H3v-5"/></svg></button>
+      <button id="locate" title="定位当前节点" aria-label="定位当前节点"><svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="6"/><circle cx="10" cy="10" r="1"/><path d="M10 1v3m0 12v3M1 10h3m12 0h3"/></svg></button>
+    </div>
+    <a class="licenses" href="licenses" target="_blank" rel="noopener">开源许可</a>
+  </div>
+  <div id="splitter" role="separator" aria-label="调整导图与备注区域大小" aria-orientation="vertical" aria-valuenow="60" aria-valuemin="30" aria-valuemax="72" tabindex="0"></div>
+  <div id="notes">
+    <div id="trail">
+      <button id="back" aria-label="返回上个节点" title="返回上个节点" disabled><svg viewBox="0 0 20 20"><path d="M9 4l-6 6 6 6M3 10h14"/></svg></button>
+      <div id="path"></div>
+    </div>
+    <main aria-label="节点备注"></main>
+  </div>
+</div>
+<script src="renderer.js"></script>
+<script src="content.js"></script>
+<script src="mindmap.js"></script>
+</html>

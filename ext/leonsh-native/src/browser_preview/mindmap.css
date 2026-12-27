@@ -1,0 +1,76 @@
+:root { --map-size: 60%; --brand: light-dark(#087d74,#59d4c2); --halo: color-mix(in srgb,var(--brand) 18%,transparent) }
+body { overflow: hidden }
+header { padding: 0 24px; gap: 16px }
+header svg { color: var(--brand) }
+#split { display: grid; grid-template-columns: var(--map-size) 0 minmax(0,1fr); height: calc(100dvh - 56px) }
+#map, #notes { min-width: 0; min-height: 0; position: relative; overflow: hidden }
+#map { background-color: color-mix(in srgb, var(--paper) 40%, var(--soft));
+  background-image: radial-gradient(color-mix(in srgb, var(--line) 70%, transparent) .85px, transparent .95px);
+  background-position: center; background-size: 20px 20px }
+#canvas { position: absolute; inset: 0; overflow: clip; cursor: grab; touch-action: none; user-select: none }
+#canvas:active { cursor: grabbing }
+#tree { position: absolute; transform-origin: 0 0 }
+#tree svg { width: 1px; height: 1px; position: absolute; overflow: visible; fill: none; stroke-width: 2.2; pointer-events: none }
+#tree path { stroke: var(--branch); opacity: .7 }
+[data-color="0"] { --branch: var(--brand) }
+[data-color="1"] { --branch: light-dark(#4475cf,#83adff) }
+[data-color="2"] { --branch: light-dark(#b96b18,#ffc27e) }
+[data-color="3"] { --branch: light-dark(#8660c4,#bc9fff) }
+[data-color="4"] { --branch: light-dark(#bb5479,#f590b8) }
+.node { position: absolute; display: flex; align-items: center; width: max-content;
+  --tint: color-mix(in srgb,var(--branch) 9%,var(--paper)) }
+.node button { transition: box-shadow .12s, background-color .12s }
+.label { font: 14px/1.45 var(--font); background: var(--paper); text-align: left;
+  padding: 7px 13px; max-width: 206px; border-radius: 9px; border-color: color-mix(in srgb,var(--branch) 40%,var(--paper));
+  box-shadow: 0 1px 3px #1028410a }
+.label span { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; text-wrap: balance }
+.node.level1 .label { padding: 10px 16px; background: var(--tint); color: color-mix(in srgb,var(--branch) 76%,var(--ink));
+  font-size: 15px; font-weight: 650; border-color: color-mix(in srgb,var(--branch) 60%,var(--paper)) }
+.node.root .label { max-width: 254px; padding: 13px 20px; font-size: 17px; font-weight: 650; background: var(--brand);
+  border-color: var(--brand); color: light-dark(white,#0b2222); border-radius: 12px }
+.node:hover .label, .label[aria-current] { border-color: var(--branch);
+  box-shadow: 0 0 0 1px var(--branch), 0 0 0 5px color-mix(in srgb,var(--branch) 16%, transparent) }
+.node:not(.root) .label[aria-current] { background: var(--tint) }
+.toggle { flex: none; border-radius: 50%; padding: 0; font: 16px/18px var(--font);
+  width: 21px; height: 21px; color: var(--branch); background: var(--paper); border-color: var(--branch); margin-left: 5px }
+.toggle:hover, .toggle[aria-expanded=false] { background: var(--tint); box-shadow: 0 0 0 3px var(--tint) }
+button:focus-visible, #splitter:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px }
+#tools { display: flex; position: absolute; left: 20px; bottom: 18px; padding: 4px; background: var(--paper);
+  border: 1px solid var(--line); box-shadow: 0 2px 10px #1024410c; border-radius: 10px }
+#tools button, #trail button { display: grid; place-items: center; padding: 0; height: 32px; min-width: 32px;
+  color: var(--dim); font-size: 18px; border: none; background: transparent }
+#tools button:hover, #trail button:hover:enabled { background: var(--soft); color: var(--brand) }
+#tools #zoom { min-width: 48px; font-size: 13px; font-variant-numeric: tabular-nums }
+#tools #fit { margin-left: 7px; position: relative }
+#fit::before { content: ""; position: absolute; left: -4px; width: 1px; height: 16px; background: var(--line) }
+button svg { width: 18px; height: 18px; stroke: currentColor; fill: none; stroke-linecap: round; stroke-width: 1.6 }
+.licenses { position: absolute; bottom: 23px; right: 18px; font-size: 11px }
+#splitter { position: relative; width: 11px; left: -5px; cursor: col-resize; touch-action: none; z-index: 1 }
+#splitter::before, #splitter::after { content: ""; position: absolute; inset: 0 5px; background: var(--line) }
+#splitter::after { inset: calc(50% - 20px) 4px; border-radius: 4px; background: var(--dim) }
+#splitter:is(:hover,:active)::before { background: var(--brand); box-shadow: 0 0 0 2px var(--halo) }
+#notes { display: flex; flex-direction: column; background: var(--paper) }
+#trail { display: flex; align-items: center; flex: none; height: 50px; padding: 0 18px; gap: 12px;
+  border-bottom: 1px solid var(--line); color: var(--dim); font-size: 13px }
+#back:disabled { opacity: .4; cursor: default }
+#path { display: flex; gap: 8px; white-space: nowrap; align-items: center; overflow: hidden }
+#path button, #path span { display: block; padding: 0 3px; font-size: 13px; overflow: hidden; text-overflow: ellipsis; min-width: 12px }
+#path span { font-weight: 600; color: var(--ink) }
+main { flex: 1; min-height: 0; width: 100%; align-self: center; overflow: auto; padding: 26px clamp(22px,2.4vw,46px) 64px;
+  scrollbar-width: thin; overflow-anchor: none }
+main .title { font-size: 1.65em; line-height: 1.38; margin-bottom: .85em }
+main a[href^="#leo-section-"] { display: inline-block; color: var(--brand); font-weight: 550; text-decoration: none;
+  background: color-mix(in srgb,var(--brand) 8%,var(--paper)); border-radius: 6px; padding: 1px 9px }
+main a[href^="#leo-section-"]::after { content: ' ↗'; margin-left: 4px }
+main a[href^="#leo-section-"]:hover { text-decoration: underline }
+.empty { color: var(--dim); font-size: 14px }
+@media (max-width: 720px) {
+  header { padding: 0 14px; gap: 8px }
+  #split { grid-template-columns: 100%; grid-template-rows: 48% 52% }
+  #splitter { display: none }
+  #notes { border-top: 1px solid var(--line) }
+  #tools { bottom: 10px; left: 10px }
+  .licenses { bottom: 14px }
+  #trail { height: 44px; padding: 0 12px }
+  main { padding: 16px 20px 44px }
+}

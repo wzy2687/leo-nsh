@@ -304,9 +304,9 @@ export class LeoStore {
     this.previewOpen.update((open) => !open);
   }
 
-  async previewSubtree() {
+  async previewSubtree(view: "markdown" | "mindmap" = "markdown") {
     this.takeRename();
-    const url = this.engine.startBrowserPreview();
+    const url = view === "mindmap" ? this.engine.startMindMapPreview() : this.engine.startBrowserPreview();
     if (!url) {
       this.lowerTab.set("log");
       this.refresh();
@@ -315,7 +315,7 @@ export class LeoStore {
     this.browserPreviewOpen.set(true);
     const result = await openUrl(url).catch(() => ({ opened: false }));
     if (!result.opened && this.browserPreviewOpen()) {
-      this.engine.appendLog("error", "Open the Markdown preview in your browser: " + url);
+      this.engine.appendLog("error", "Open the preview in your browser: " + url);
       this.lowerTab.set("log");
       this.refresh();
     }

@@ -1,7 +1,7 @@
 //! One read-only local preview per workspace. Markdown rendering and slow
 //! readers never block edits.
 use crate::model::{NodeMap, PosPath};
-use crate::sentinels::{expanded_body, is_section_definition};
+use crate::sentinels::{self, expanded_body, is_section_definition};
 use crate::workspace::{OpenDoc, Workspace};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -18,8 +18,22 @@ mod images;
 #[cfg(test)]
 mod tests;
 
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(crate) enum PreviewKind {
+    #[default]
+    Markdown,
+    MindMap,
+}
+
+#[derive(Clone, Copy)]
+struct Assets {
+    kind: PreviewKind,
+    example: bool,
+}
+
 pub struct BrowserPreview {
     pub url: String,
+    kind: PreviewKind,
     file: u32,
     root: String,
     position: PosPath,
@@ -35,11 +49,14 @@ struct Snapshot {
 }
 
 impl BrowserPreview {
-    pub fn matches(&self, doc: &OpenDoc) -> bool {
-        self.file == doc.id && doc.outline.gnx_at(&doc.outline.selected) == Some(&self.root)
+    pub fn matches(&self, doc: &OpenDoc, kind: PreviewKind) -> bool {
+        self.kind == kind
+            && self.file == doc.id
+            && self.position == doc.outline.selected
+            && doc.outline.gnx_at(&self.position) == Some(&self.root)
     }
 
-    pub fn start(doc: &OpenDoc) -> io::Result<Self> {
+    pub fn start(doc: &OpenDoc, kind: PreviewKind) -> io::Result<Self> {
         let position = doc.outline.selected.clone();
         let root = doc
             .outline
@@ -67,16 +84,22 @@ impl BrowserPreview {
             selected: Some(Vec::new()),
         });
         let gnx = root.clone();
-        let example = doc.is_markdown_example();
+        let assets = Assets {
+            kind,
+            example: doc.is_markdown_example(),
+        };
         std::thread::Builder::new()
-            .name("markdown-preview".into())
+            .name("browser-preview".into())
             .spawn(move || {
                 runtime.block_on(async move {
-                    let mut renderer = Renderer::default();
+                    let mut renderer = Renderer {
+                        kind,
+                        ..Default::default()
+                    };
                     let mut snapshot = input.borrow_and_update().clone();
                     let mut page = renderer.render(&snapshot.nodes, &gnx, &snapshot.base);
                     let (pages, current) = watch::channel(renderer.frame(&page, &snapshot));
-                    tokio::spawn(serve(listener, host, path, current, example));
+                    tokio::spawn(serve(listener, host, path, current, assets));
                     // Dropping the sender ends the runtime, listener and all event streams.
                     while input.changed().await.is_ok() {
                         sleep(Duration::from_millis(80)).await;
@@ -97,6 +120,7 @@ impl BrowserPreview {
             })?;
         Ok(Self {
             url,
+            kind,
             file: doc.id,
             root,
             position,
@@ -155,10 +179,50 @@ struct Frame {
 
 #[derive(Default)]
 struct Renderer {
+    kind: PreviewKind,
     next_id: usize,
     positions: HashMap<PosPath, usize>,
     // Clones share text but need a separate DOM element per occurrence.
     cache: HashMap<(String, usize), Arc<Section>>,
+}
+
+// Assign occurrence IDs before rendering notes. A reference can point forward,
+// including to a definition inside the current occurrence of a cloned subtree.
+struct Row<'a> {
+    id: usize,
+    depth: usize,
+    title: &'a str,
+    base: PathBuf,
+    key: (String, usize),
+    previous: Option<Arc<Section>>,
+}
+
+fn note_body(body: &str, depth: usize, following: &[Row]) -> String {
+    let mut out = String::new();
+    for (line, reference) in sentinels::content_lines(body) {
+        if let Some(name) = reference {
+            let target = following
+                .iter()
+                .take_while(|row| row.depth > depth)
+                .find(|row| sentinels::headline_matches_section(row.title, name));
+            if let Some(target) = target {
+                // Even indented references are links. Keep punctuation in
+                // the label literal and only generate local numeric targets.
+                out.push('[');
+                for ch in name.chars() {
+                    if ch.is_ascii_punctuation() {
+                        out.push('\\');
+                    }
+                    out.push(ch);
+                }
+                out.push_str(&format!("](#leo-section-{})\n", target.id));
+                continue;
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
 }
 
 impl Renderer {
@@ -175,7 +239,7 @@ impl Renderer {
     }
 
     fn render(&mut self, nodes: &NodeMap, root: &str, parent: &Path) -> Page {
-        let mut order = Vec::new();
+        let mut rows = Vec::new();
         let mut occurrences = HashMap::new();
         self.positions.clear();
         let mut stack = vec![(root, Vec::new())];
@@ -197,7 +261,7 @@ impl Renderer {
             if depth > 0 && node.is_ignored() {
                 continue;
             }
-            if depth > 0 && is_section_definition(headline) {
+            if self.kind == PreviewKind::Markdown && depth > 0 && is_section_definition(headline) {
                 // A section has no heading of its own. Follow the enclosing chapter.
                 if let Some(&parent) = self.positions.get(&path[..depth - 1]) {
                     self.positions.insert(path, parent);
@@ -209,7 +273,9 @@ impl Renderer {
                 child_path.push(index);
                 stack.push((child.as_str(), child_path));
             }
-            let title = if depth == 0 {
+            let title = if self.kind == PreviewKind::MindMap {
+                headline
+            } else if depth == 0 {
                 node.at_file_directive().map_or(headline, |(_, path)| path)
             } else if headline == "!Declarations" || crate::importer::is_placeholder(headline) {
                 ""
@@ -219,39 +285,52 @@ impl Renderer {
             let count = occurrences.entry(gnx).or_insert(0);
             let key = (gnx.to_owned(), *count);
             *count += 1;
-            // Re-expand references even when the parent body hasn't changed.
-            let text = expanded_body(nodes, gnx).unwrap_or_else(|error| format!("> {error}"));
             let old = previous.remove(&key);
-            let section = match old {
-                Some(section)
-                    if section.markdown == text
-                        && section.title == title
-                        && section.depth == depth
-                        && section.base == base =>
-                {
-                    section
+            let id = old.as_ref().map_or_else(
+                || {
+                    self.next_id += 1;
+                    self.next_id
+                },
+                |s| s.id,
+            );
+            self.positions.insert(path, id);
+            rows.push(Row {
+                id,
+                depth,
+                title,
+                base,
+                key,
+                previous: old,
+            });
+        }
+        let mut order = Vec::with_capacity(rows.len());
+        let mut rows = rows.into_iter();
+        while let Some(row) = rows.next() {
+            let gnx = &row.key.0;
+            // Re-resolve references even when only a descendant changed.
+            let text = match self.kind {
+                PreviewKind::Markdown => {
+                    expanded_body(nodes, gnx).unwrap_or_else(|error| format!("> {error}"))
                 }
-                old => {
-                    let id = old.map_or_else(
-                        || {
-                            self.next_id += 1;
-                            self.next_id
-                        },
-                        |s| s.id,
-                    );
+                PreviewKind::MindMap => note_body(&nodes[gnx].body, row.depth, rows.as_slice()),
+            };
+            let section = row
+                .previous
+                .filter(|s| {
+                    s.markdown == text && s.title == row.title && s.depth == row.depth && s.base == row.base
+                })
+                .unwrap_or_else(|| {
                     Arc::new(Section {
-                        id,
-                        depth,
-                        title: title.to_owned(),
+                        id: row.id,
+                        depth: row.depth,
+                        title: row.title.to_owned(),
                         images: images::references(&text),
                         markdown: text,
-                        base,
+                        base: row.base,
                     })
-                }
-            };
-            self.positions.insert(path, section.id);
+                });
             order.push(section.clone());
-            self.cache.insert(key, section);
+            self.cache.insert(row.key, section);
         }
         Arc::new(order)
     }
@@ -296,7 +375,7 @@ async fn serve(
     host: String,
     path: String,
     page: watch::Receiver<Frame>,
-    example: bool,
+    assets: Assets,
 ) {
     let slots = Arc::new(tokio::sync::Semaphore::new(16));
     while let Ok((socket, _)) = listener.accept().await {
@@ -306,7 +385,7 @@ async fn serve(
         let (host, path, current) = (host.clone(), path.clone(), page.clone());
         tokio::spawn(async move {
             let _slot = slot;
-            let _ = respond(socket, &host, &path, current, example).await;
+            let _ = respond(socket, &host, &path, current, assets).await;
         });
     }
 }
@@ -344,13 +423,27 @@ async fn respond(
     host: &str,
     path: &str,
     mut current: watch::Receiver<Frame>,
-    example: bool,
+    assets: Assets,
 ) -> io::Result<()> {
     let req = timeout(Duration::from_secs(3), request(&mut socket, host)).await?;
     let route = req.as_deref().and_then(|p| p.strip_prefix(path));
     let image;
     let (mime, body, gzip): (&str, &[u8], bool) = match route {
+        Some("") if assets.kind == PreviewKind::MindMap => {
+            ("text/html", include_bytes!("browser_preview/mindmap.html"), false)
+        }
         Some("") => ("text/html", include_bytes!("browser_preview.html"), false),
+        Some("content.js") => (
+            "text/javascript",
+            include_bytes!("browser_preview/content.js"),
+            false,
+        ),
+        Some("mindmap.js") => (
+            "text/javascript",
+            include_bytes!("browser_preview/mindmap.js"),
+            false,
+        ),
+        Some("mindmap.css") => ("text/css", include_bytes!("browser_preview/mindmap.css"), false),
         Some("preview.js") => ("text/javascript", include_bytes!("browser_preview.js"), false),
         Some("preview.css") => ("text/css", include_bytes!("browser_preview.css"), false),
         Some("renderer.js") => (
@@ -414,7 +507,7 @@ async fn respond(
                 return write(&mut socket, NOT_FOUND).await;
             };
             // The built-in outline has no directory on disk. Once saved, use normal @path resolution.
-            if example && base == Path::new("../assets") && url == "app-icon.png" {
+            if assets.example && base == Path::new("../assets") && url == "app-icon.png" {
                 ("image/png", include_bytes!("../../../assets/app-icon.png"), false)
             } else {
                 let Some((mime, data)) =

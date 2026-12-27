@@ -45,7 +45,7 @@ Right-click a Markdown node in the outline and choose **Preview Subtree in Brows
 
 Select or edit a descendant to highlight it in the browser's table of contents and scroll it into view if needed. Changes to text, headings and tree order appear without saving. Switching tabs keeps the original root pinned. Selecting a node outside that tree leaves the page in place.
 
-Starting a preview for another root replaces the previous preview. Choose **Stop Browser Preview** in the status bar or an outline node's context menu to disconnect. Closing the source file or removing the last occurrence of the root also stops the service.
+Starting a preview for another root or switching between the document and mind map replaces the previous preview. Choose **Stop Browser Preview** in the status bar or an outline node's context menu to disconnect. Closing the source file or removing the last occurrence of the root also stops the service.
 
 Try [the sample outline](docs/markdown-preview.leo) in LeoNSH. Right-click its root to start the preview. The menu at the top right switches between GitHub, Solarized, dark and Chinese reading themes. The choice lasts for the current browser session on that preview URL.
 
@@ -57,6 +57,14 @@ The browser renders Markdown locally, including the following extensions.
 - Relative image links such as `![Map](images/route.png)`. Paths start in the saved outline's directory and follow inherited `@path` directives. Keep each image within the resulting directory or its subdirectories. PNG, JPEG, GIF, WebP, BMP and SVG files up to 24 MiB each are supported.
 
 The service listens only on `127.0.0.1` at a temporary URL. Keep the URL private. The preview serves only explicitly referenced local images, displays raw HTML as text, and never runs node scripts or fetches remote images. These extensions apply to the browser preview. The native Preview pane retains its own renderer.
+
+### Mind map with Markdown notes
+
+Right-click **any** outline node and choose **Preview Subtree as Mind Map**. Each visible occurrence has its own place on the map, including clones and section definitions. The map skips `@ignore` branches. Click a node to read its Markdown body on the right, including local images, math and diagrams. Drag the canvas to pan, scroll to zoom, use **+** or **−** on a branch to expand or collapse it, and drag the divider to resize the two panes.
+
+A standalone `<< topic >>` reference, even when indented, links to the first matching definition below the referring node. Click it to open the note and reveal the branch. Use the back arrow above the note to return. The document view still expands the same reference in place.
+
+Selecting or editing a node in LeoNSH updates the map and its note without saving. Browsing in the web page leaves your editor selection and outline unchanged. Try **Help → Markdown Examples (md-ex.leo)** and open the mind map from the root to explore the examples.
 
 ### Diagrams and charts
 

@@ -173,6 +173,20 @@ fn find_reference(nodes: &NodeMap, name: &str, gnx: &str, level: usize) -> Optio
     walk(nodes, name, gnx, level, 0)
 }
 
+/// Lines for rendering a body, with real section references distinguished from
+/// examples inside code fences or after @verbatim.
+pub(crate) fn content_lines(body: &str) -> impl Iterator<Item = (&str, Option<&str>)> {
+    body_lines(body.lines()).filter_map(|(line, literal)| {
+        if literal {
+            Some((line, None))
+        } else if is_leo_directive(line) || save_directive(line).is_some() || line.trim() == "@verbatim" {
+            None
+        } else {
+            Some((line, find_section_name(line)))
+        }
+    })
+}
+
 /// A single body as plain text for scripts. Expand references in place using
 /// the same lookup as @file, leaving the caller in charge of ordinary children.
 pub(crate) fn expanded_body(nodes: &NodeMap, gnx: &str) -> Result<String, String> {
@@ -181,18 +195,13 @@ pub(crate) fn expanded_body(nodes: &NodeMap, gnx: &str) -> Result<String, String
         if depth > MAX_DEPTH {
             return Err(format!("Section nesting too deep in {}", node.headline));
         }
-        for (line, literal) in body_lines(node.body.lines()) {
-            if !literal {
-                if is_leo_directive(line) || save_directive(line).is_some() || line.trim() == "@verbatim" {
-                    continue;
-                }
-                if let Some(name) = find_section_name(line) {
-                    let (child, _) = find_reference(o, name, gnx, 0)
-                        .ok_or_else(|| format!("undefined section: {name} (referenced from: {})", node.headline))?;
-                    let prefix = format!("{indent}{}", &line[..skip_ws(line)]);
-                    emit(o, &child, &prefix, depth + 1, out)?;
-                    continue;
-                }
+        for (line, reference) in content_lines(&node.body) {
+            if let Some(name) = reference {
+                let (child, _) = find_reference(o, name, gnx, 0)
+                    .ok_or_else(|| format!("undefined section: {name} (referenced from: {})", node.headline))?;
+                let prefix = format!("{indent}{}", &line[..skip_ws(line)]);
+                emit(o, &child, &prefix, depth + 1, out)?;
+                continue;
             }
             if !line.is_empty() { out.push_str(indent); }
             out.push_str(line);
