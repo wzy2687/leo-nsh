@@ -79,6 +79,8 @@ export class LeoStore {
   readonly lowerTab = signal<"log" | "nav" | "find">("log");
   readonly previewOpen = signal(false);
   readonly browserPreviewOpen = signal(false);
+  private mindMapUrl?: string;
+  readonly outlineRevealRequests = signal(0);
   readonly editingId = signal<string | null>(null);
   /** The text of the headline that is being typed: its editor sets this while it is there. */
   renameDraft: (() => string) | null = null;
@@ -313,6 +315,11 @@ export class LeoStore {
       return;
     }
     this.browserPreviewOpen.set(true);
+    const map = view === "mindmap" ? url : undefined;
+    if (map !== this.mindMapUrl) {
+      this.mindMapUrl = map;
+      if (map) void this.followMindMap(map);
+    }
     const result = await openUrl(url).catch(() => ({ opened: false }));
     if (!result.opened && this.browserPreviewOpen()) {
       this.engine.appendLog("error", "Open the preview in your browser: " + url);
@@ -321,11 +328,28 @@ export class LeoStore {
     }
   }
 
+  private async followMindMap(url: string) {
+    while (await this.engine.waitForMindMapClick()) {
+      if (this.mindMapUrl !== url) return;
+      this.takeRename();
+      const previousFile = this.state().activeFileId;
+      if (!this.engine.followMindMapClick()) continue;
+      this.refresh();
+      // Reveal even a second click on the same node after scrolling away.
+      this.outlineRevealRequests.update(n => n + 1);
+      if (this.state().activeFileId !== previousFile) this.persistSession();
+    }
+  }
+
   private syncBrowserPreview() {
-    if (this.browserPreviewOpen() && !this.engine.syncBrowserPreview()) this.browserPreviewOpen.set(false);
+    if (this.browserPreviewOpen() && !this.engine.syncBrowserPreview()) {
+      this.mindMapUrl = undefined;
+      this.browserPreviewOpen.set(false);
+    }
   }
 
   stopBrowserPreview() {
+    this.mindMapUrl = undefined;
     this.engine.stopBrowserPreview();
     this.browserPreviewOpen.set(false);
   }

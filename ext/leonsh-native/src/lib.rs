@@ -88,6 +88,18 @@ impl LeoEngine {
         self.start_preview(PreviewKind::MindMap)
     }
 
+    /// Wait for a user selection without polling or borrowing the workspace across await.
+    pub async fn wait_for_mind_map_click(this: Instance<Self>) -> bool {
+        let listener = this.with(|engine| engine.preview.as_ref().and_then(|p| p.click_listener()));
+        let Some(mut clicks) = listener else { return false };
+        clicks.changed().await.is_ok()
+    }
+
+    /// Reveal the most recent selection after the UI has committed its headline draft.
+    pub fn follow_mind_map_click(&mut self) -> bool {
+        self.preview.as_mut().is_some_and(|p| p.follow_click(&mut self.ws))
+    }
+
     /// Publish the latest in-memory outline. False means the pinned root is gone.
     pub fn sync_browser_preview(&mut self) -> bool {
         if self.preview.as_mut().is_some_and(|p| p.sync(&self.ws)) {

@@ -26,6 +26,83 @@ fn event(reader: &mut BufReader<TcpStream>) -> Value {
     panic!("Stream ended early")
 }
 
+fn post_click(url: &str, id: usize, origin: Option<&str>) -> String {
+    let (addr, token) = url.strip_prefix("http://").unwrap().split_once('/').unwrap();
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let local = format!("http://{addr}");
+    write!(stream, "POST /{token}select/{id} HTTP/1.1\r\nHost: {addr}\r\nOrigin: {}\r\nX-LeoNSH-Map: select\r\nContent-Length: 0\r\n\r\n",
+        origin.unwrap_or(&local)).unwrap();
+    BufReader::new(stream).lines().next().unwrap().unwrap()
+}
+
+#[test]
+fn mind_map_click_reveals_the_exact_clone_in_the_pinned_file() {
+    let mut engine = LeoEngine::new();
+    let file = engine.new_outline();
+    let root = engine.insert_child_at("0".into(), "Map".into());
+    let branch = engine.insert_child_at(root.clone(), "Branch".into());
+    engine.insert_child_at(branch, "<< Topic >>".into());
+    let outline = &mut engine.ws.active_doc_mut().unwrap().outline;
+    outline.clone_node(&[0, 0, 0]).unwrap();
+    outline.set_expanded(&[0, 0, 1], false);
+    outline.hoist(&[0, 0]).unwrap();
+    engine.select(root);
+    let url = engine.start_mind_map_preview();
+    let mut stream = request_page(&url, "events", None);
+    let first = event(&mut stream);
+    assert_eq!(first["order"], serde_json::json!([1, 2, 3, 4, 5]));
+    engine
+        .ws
+        .active_doc_mut()
+        .unwrap()
+        .outline
+        .hoist(&[0, 0, 0])
+        .unwrap();
+    engine.new_outline();
+    assert!(post_click(&url, 3, None).contains("204"));
+    assert!(post_click(&url, 5, None).contains("204"));
+    assert!(engine.follow_mind_map_click());
+    assert!(!engine.follow_mind_map_click());
+    assert_eq!(engine.ws.active_id, Some(file));
+    let outline = &engine.ws.active_doc().unwrap().outline;
+    assert_eq!(outline.selected, [0, 0, 1, 0]);
+    assert!(outline.is_expanded(&[0, 0, 1]));
+    assert_eq!(outline.hoist_stack, [vec![0, 0]]);
+    assert!(engine.sync_browser_preview());
+    assert_eq!(event(&mut stream)["selected"], 5);
+}
+
+#[test]
+fn selection_accepts_only_current_map_targets_and_ignores_stale_clicks() {
+    let mut engine = LeoEngine::new();
+    engine.new_outline();
+    engine.insert_child_at("0".into(), "A".into());
+    engine.insert_child_at("0".into(), "B".into());
+    engine.select("0".into());
+    let url = engine.start_mind_map_preview();
+    assert!(post_click(&url, 2, Some("http://example.org")).contains("404"));
+    assert!(post_click(&url, 4, None).contains("404"));
+    assert!(
+        request_page(&url, "select/2", None)
+            .lines()
+            .next()
+            .unwrap()
+            .unwrap()
+            .contains("404")
+    );
+    assert!(!engine.follow_mind_map_click());
+    assert!(post_click(&url, 2, None).contains("204"));
+    let outline = &mut engine.ws.active_doc_mut().unwrap().outline;
+    outline.delete_node(&[0, 0]).unwrap();
+    outline.selected = vec![0];
+    assert!(!engine.follow_mind_map_click());
+    assert_eq!(engine.ws.active_doc().unwrap().outline.selected, [0]);
+    let url = engine.start_browser_preview();
+    assert!(post_click(&url, 2, None).contains("404"));
+    assert!(!engine.follow_mind_map_click());
+}
+
 #[test]
 fn mind_map_links_to_the_first_visible_definition_under_each_clone() {
     let mut outline = crate::model::Outline::new_empty();

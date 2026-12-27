@@ -64,7 +64,7 @@ Right-click **any** outline node and choose **Preview Subtree as Mind Map**. Eac
 
 A standalone `<< topic >>` reference, even when indented, links to the first matching definition below the referring node. Click it to open the note and reveal the branch. Use the back arrow above the note to return. The document view still expands the same reference in place.
 
-Selecting or editing a node in LeoNSH updates the map and its note without saving. Browsing in the web page leaves your editor selection and outline unchanged. Try **Help → Markdown Examples (md-ex.leo)** and open the mind map from the root to explore the examples.
+Selection works in both directions. Click a map node, a section link, a breadcrumb or the back arrow to reveal that exact occurrence in LeoNSH and show its body. LeoNSH switches back to the source tab if necessary and expands the path to the node. Panning, zooming and folding branches stay local to the browser. Selecting or editing a node in LeoNSH updates the map and its note without saving. Try **Help → Markdown Examples (md-ex.leo)** and open the mind map from the root to explore the examples.
 
 ### Diagrams and charts
 

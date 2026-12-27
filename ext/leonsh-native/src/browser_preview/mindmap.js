@@ -43,7 +43,7 @@ function showPath() {
   for (const p of parents) {
     const link = document.createElement("button");
     link.textContent = link.title = label(p);
-    link.onclick = () => select(p);
+    link.onclick = () => navigate(p);
     path.append(link, "›");
   }
   const end = document.createElement("span");
@@ -101,7 +101,7 @@ function makeNode(node) {
   text.textContent = label(node);
   button.append(text);
   if (node === current) button.setAttribute("aria-current", "true");
-  button.onclick = () => select(node);
+  button.onclick = () => navigate(node);
   // A mouse press must not move its target out from under the pointer before click.
   box.addEventListener("focusin", event => {
     if (!event.target.matches(":active")) reveal(node);
@@ -208,9 +208,35 @@ function select(node, { remember = true, rebuild = false, edited = false } = {})
   if (last !== node || edited) showNote(last !== node);
 }
 
+// Only explicit navigation goes back to the editor. Serialize requests so a
+// slower click cannot arrive after a newer one, and skip intermediate clicks.
+let queued, sending = false;
+async function navigate(node, options) {
+  select(node, options);
+  queued = node.id;
+  if (sending) return;
+  sending = true;
+  try {
+    while (queued !== undefined) {
+      const id = queued;
+      queued = undefined;
+      const response = await fetch("select/" + id, {
+        method: "POST", mode: "same-origin", referrerPolicy: "same-origin",
+        headers: { "X-LeoNSH-Map": "select" },
+      });
+      if (!response.ok) throw new Error("Selection unavailable");
+    }
+  } catch {
+    statusText.textContent = "定位未同步";
+    statusText.className = "";
+  } finally {
+    sending = false;
+  }
+}
+
 back.onclick = () => {
   const entry = trail.pop();
-  select(nodes.get(entry.id), { remember: false });
+  navigate(nodes.get(entry.id), { remember: false });
   main.scrollTop = entry.scroll;
 };
 main.addEventListener("click", event => {
@@ -218,7 +244,7 @@ main.addEventListener("click", event => {
   if (!link) return;
   event.preventDefault();
   const target = nodes.get(Number(link.hash.slice("#leo-section-".length)));
-  if (target) select(target);
+  if (target) navigate(target);
 });
 
 function update({ order, changed, selected }) {
@@ -261,7 +287,7 @@ function update({ order, changed, selected }) {
     byId("name").textContent = label(root);
     document.title = label(root) + " · 思维导图 · LeoNSH";
   }
-  // Manual browsing is local. Follow only new selections or edits in the editor.
+  // Apply editor updates without echoing them back as another click.
   const follow = selected != null && (editorSelection !== selected || changed.some(s => s.id === selected));
   editorSelection = selected;
   const node = (follow && nodes.get(selected)) || nodes.get(current?.id) || root;

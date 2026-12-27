@@ -1,5 +1,5 @@
-//! One read-only local preview per workspace. Markdown rendering and slow
-//! readers never block edits.
+//! One local preview per workspace. Only the editor thread can navigate the
+//! outline. The mind map can request a visible occurrence by its preview ID.
 use crate::model::{NodeMap, PosPath};
 use crate::sentinels::{self, expanded_body, is_section_definition};
 use crate::workspace::{OpenDoc, Workspace};
@@ -25,10 +25,17 @@ pub(crate) enum PreviewKind {
     MindMap,
 }
 
-#[derive(Clone, Copy)]
-struct Assets {
+#[derive(Clone)]
+struct Server {
     kind: PreviewKind,
     example: bool,
+    clicks: watch::Sender<Option<MapTarget>>,
+}
+
+#[derive(Clone, PartialEq)]
+pub(crate) struct MapTarget {
+    relative: PosPath,
+    gnx: String,
 }
 
 pub struct BrowserPreview {
@@ -38,6 +45,7 @@ pub struct BrowserPreview {
     root: String,
     position: PosPath,
     updates: watch::Sender<Snapshot>,
+    clicks: watch::Receiver<Option<MapTarget>>,
 }
 
 #[derive(Clone)]
@@ -84,9 +92,11 @@ impl BrowserPreview {
             selected: Some(Vec::new()),
         });
         let gnx = root.clone();
-        let assets = Assets {
+        let (send_click, clicks) = watch::channel(None);
+        let server = Server {
             kind,
             example: doc.is_markdown_example(),
+            clicks: send_click,
         };
         std::thread::Builder::new()
             .name("browser-preview".into())
@@ -99,7 +109,7 @@ impl BrowserPreview {
                     let mut snapshot = input.borrow_and_update().clone();
                     let mut page = renderer.render(&snapshot.nodes, &gnx, &snapshot.base);
                     let (pages, current) = watch::channel(renderer.frame(&page, &snapshot));
-                    tokio::spawn(serve(listener, host, path, current, assets));
+                    tokio::spawn(serve(listener, host, path, current, server));
                     // Dropping the sender ends the runtime, listener and all event streams.
                     while input.changed().await.is_ok() {
                         sleep(Duration::from_millis(80)).await;
@@ -125,7 +135,39 @@ impl BrowserPreview {
             root,
             position,
             updates,
+            clicks,
         })
+    }
+
+    pub fn click_listener(&self) -> Option<watch::Receiver<Option<MapTarget>>> {
+        (self.kind == PreviewKind::MindMap).then(|| self.clicks.clone())
+    }
+
+    // Use the exact occurrence, never the first matching clone elsewhere in
+    // the document. A queued click may outlive a deletion or a tree edit.
+    pub fn follow_click(&mut self, ws: &mut Workspace) -> bool {
+        if !matches!(self.clicks.has_changed(), Ok(true)) {
+            return false;
+        }
+        let Some(target) = self.clicks.borrow_and_update().clone() else {
+            return false;
+        };
+        let Some(doc) = ws.docs.iter_mut().find(|d| d.id == self.file) else {
+            return false;
+        };
+        let outline = &mut doc.outline;
+        let mut path = self.position.clone();
+        path.extend(target.relative);
+        if outline.gnx_at(&self.position) != Some(&self.root) || outline.gnx_at(&path) != Some(&target.gnx) {
+            return false;
+        }
+        // Leo's selectPosition removes only the hoists that hide the target.
+        while outline.hoist_stack.last().is_some_and(|p| !path.starts_with(p)) {
+            outline.dehoist();
+        }
+        ws.switch_file(self.file);
+        ws.reveal_and_select(&crate::model::encode_pos(&path));
+        true
     }
 
     pub fn sync(&mut self, ws: &Workspace) -> bool {
@@ -167,6 +209,8 @@ struct Section {
     images: Vec<String>,
     #[serde(skip)]
     base: PathBuf,
+    #[serde(skip)]
+    target: Option<MapTarget>,
 }
 
 type Page = Arc<Vec<Arc<Section>>>;
@@ -194,6 +238,7 @@ struct Row<'a> {
     title: &'a str,
     base: PathBuf,
     key: (String, usize),
+    target: Option<MapTarget>,
     previous: Option<Arc<Section>>,
 }
 
@@ -293,6 +338,10 @@ impl Renderer {
                 },
                 |s| s.id,
             );
+            let target = (self.kind == PreviewKind::MindMap).then(|| MapTarget {
+                relative: path.clone(),
+                gnx: gnx.to_owned(),
+            });
             self.positions.insert(path, id);
             rows.push(Row {
                 id,
@@ -300,6 +349,7 @@ impl Renderer {
                 title,
                 base,
                 key,
+                target,
                 previous: old,
             });
         }
@@ -317,7 +367,11 @@ impl Renderer {
             let section = row
                 .previous
                 .filter(|s| {
-                    s.markdown == text && s.title == row.title && s.depth == row.depth && s.base == row.base
+                    s.markdown == text
+                        && s.title == row.title
+                        && s.depth == row.depth
+                        && s.base == row.base
+                        && s.target == row.target
                 })
                 .unwrap_or_else(|| {
                     Arc::new(Section {
@@ -327,6 +381,7 @@ impl Renderer {
                         images: images::references(&text),
                         markdown: text,
                         base: row.base,
+                        target: row.target,
                     })
                 });
             order.push(section.clone());
@@ -375,7 +430,7 @@ async fn serve(
     host: String,
     path: String,
     page: watch::Receiver<Frame>,
-    assets: Assets,
+    server: Server,
 ) {
     let slots = Arc::new(tokio::sync::Semaphore::new(16));
     while let Ok((socket, _)) = listener.accept().await {
@@ -383,14 +438,20 @@ async fn serve(
             continue;
         };
         let (host, path, current) = (host.clone(), path.clone(), page.clone());
+        let server = server.clone();
         tokio::spawn(async move {
             let _slot = slot;
-            let _ = respond(socket, &host, &path, current, assets).await;
+            let _ = respond(socket, &host, &path, current, server).await;
         });
     }
 }
 
-async fn request(socket: &mut TcpStream, host: &str) -> Option<String> {
+enum Request {
+    Get(String),
+    Select(usize),
+}
+
+async fn request(socket: &mut TcpStream, host: &str, path: &str) -> Option<Request> {
     let mut buf = [0; 8192];
     let mut used = 0;
     loop {
@@ -404,11 +465,24 @@ async fn request(socket: &mut TcpStream, host: &str) -> Option<String> {
         if req.parse(&buf[..used]).ok()?.is_partial() {
             continue;
         }
-        let mut hosts = req.headers.iter().filter(|h| h.name.eq_ignore_ascii_case("host"));
-        if req.method != Some("GET") || hosts.next()?.value != host.as_bytes() || hosts.next().is_some() {
+        let matches_header = |name: &str, value: &str| {
+            let mut headers = req.headers.iter().filter(|h| h.name.eq_ignore_ascii_case(name));
+            headers.next().is_some_and(|h| h.value == value.as_bytes()) && headers.next().is_none()
+        };
+        if !matches_header("host", host) {
             return None;
         }
-        return Some(req.path?.to_owned());
+        let route = req.path?.strip_prefix(path)?;
+        return match req.method? {
+            "GET" => Some(Request::Get(route.to_owned())),
+            "POST"
+                if matches_header("origin", &format!("http://{host}"))
+                    && matches_header("x-leonsh-map", "select") =>
+            {
+                Some(Request::Select(route.strip_prefix("select/")?.parse().ok()?))
+            }
+            _ => None,
+        };
     }
 }
 
@@ -423,13 +497,33 @@ async fn respond(
     host: &str,
     path: &str,
     mut current: watch::Receiver<Frame>,
-    assets: Assets,
+    server: Server,
 ) -> io::Result<()> {
-    let req = timeout(Duration::from_secs(3), request(&mut socket, host)).await?;
-    let route = req.as_deref().and_then(|p| p.strip_prefix(path));
+    let req = timeout(Duration::from_secs(3), request(&mut socket, host, path)).await?;
+    let route = match &req {
+        Some(Request::Get(route)) => Some(route.as_str()),
+        Some(Request::Select(id)) if server.kind == PreviewKind::MindMap => {
+            let target = current
+                .borrow()
+                .page
+                .iter()
+                .find(|s| s.id == *id)
+                .and_then(|s| s.target.clone());
+            let Some(target) = target else {
+                return write(&mut socket, NOT_FOUND).await;
+            };
+            server.clicks.send_replace(Some(target));
+            return write(
+                &mut socket,
+                "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+        }
+        _ => return write(&mut socket, NOT_FOUND).await,
+    };
     let image;
     let (mime, body, gzip): (&str, &[u8], bool) = match route {
-        Some("") if assets.kind == PreviewKind::MindMap => {
+        Some("") if server.kind == PreviewKind::MindMap => {
             ("text/html", include_bytes!("browser_preview/mindmap.html"), false)
         }
         Some("") => ("text/html", include_bytes!("browser_preview.html"), false),
@@ -507,7 +601,7 @@ async fn respond(
                 return write(&mut socket, NOT_FOUND).await;
             };
             // The built-in outline has no directory on disk. Once saved, use normal @path resolution.
-            if assets.example && base == Path::new("../assets") && url == "app-icon.png" {
+            if server.example && base == Path::new("../assets") && url == "app-icon.png" {
                 ("image/png", include_bytes!("../../../assets/app-icon.png"), false)
             } else {
                 let Some((mime, data)) =

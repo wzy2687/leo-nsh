@@ -109,11 +109,14 @@ export function Outline() {
     store.select(id);
   };
 
+  let lastReveal = store.outlineRevealRequests();
   effect(() => {
     const id = store.selectedId();
-    if (id !== null && id !== pickedHere) {
+    const reveal = store.outlineRevealRequests();
+    if (id !== null && (id !== pickedHere || reveal !== lastReveal)) {
       requestAnimationFrame(() => tree?.revealItem(id));
     }
+    lastReveal = reveal;
     pickedHere = null;
   });
 
