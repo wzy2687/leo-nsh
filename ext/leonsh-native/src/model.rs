@@ -446,6 +446,17 @@ impl Outline {
         }
     }
 
+    /// A move is defined by visible rows, so a change in expansion or hoist
+    /// can invalidate a pending edit even when the node map is unchanged.
+    pub(crate) fn shares_snapshot(&self, snap: &OutlineSnapshot) -> bool {
+        self.nodes.ptr_eq(&snap.nodes)
+            && self.root_children == snap.root_children
+            && self.selected == snap.selected
+            && self.expanded_gnxs == snap.expanded_gnxs
+            && self.expansion_overrides == snap.expansion_overrides
+            && self.hoist_stack == snap.hoist_stack
+    }
+
     pub fn restore(&mut self, snap: OutlineSnapshot) {
         self.nodes = snap.nodes;
         self.root_children = snap.root_children;

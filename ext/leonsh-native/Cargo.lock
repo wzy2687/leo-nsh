@@ -1359,6 +1359,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "leonsh-ai"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "leonsh-native"
 version = "0.1.0"
 dependencies = [
@@ -1367,6 +1375,7 @@ dependencies = [
  "getrandom",
  "httparse",
  "imbl",
+ "leonsh-ai",
  "markdown",
  "nsh-base",
  "nsh-core",

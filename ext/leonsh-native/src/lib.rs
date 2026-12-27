@@ -1,5 +1,6 @@
 //! `leonsh-native`: Pure Rust Leo Editor workspace engine & cross-platform dialogs exposed to NSH TSX.
 
+mod ai_bridge;
 pub mod atfile;
 mod browser_preview;
 pub mod dialogs;
@@ -48,6 +49,7 @@ impl NativeDialogs {
 #[class]
 pub struct LeoEngine {
     ws: Workspace,
+    ai: Option<ai_bridge::Bridge>,
     preview: Option<browser_preview::BrowserPreview>,
 }
 
@@ -75,7 +77,48 @@ impl LeoEngine {
 impl LeoEngine {
     /// Creates a new workspace preloaded with `demo.leo`.
     pub fn new() -> Self {
-        Self { ws: Workspace::new(), preview: None }
+        Self { ws: Workspace::new(), ai: None, preview: None }
+    }
+
+    /// Authorize this outline only, until the user disconnects or changes tabs.
+    pub fn start_ai_bridge(&mut self) -> bool {
+        let Some(id) = self.ws.active_id else { return false };
+        match ai_bridge::Bridge::start(id) {
+            Ok(bridge) => {
+                self.ai = Some(bridge);
+                self.ws.log_info("AI connected to this outline. Use Run > Disconnect AI to stop.");
+                true
+            }
+            Err(error) => {
+                self.ws.log_err(format!("Could not connect AI: {error}"));
+                false
+            }
+        }
+    }
+
+    /// Revoke the connection and stop accepting local requests.
+    pub fn stop_ai_bridge(&mut self) {
+        if self.ai.take().is_some() {
+            self.ws.log_info("AI disconnected.");
+        }
+    }
+
+    /// Await a single request without borrowing the engine across the wait.
+    pub async fn wait_for_ai_request(this: Instance<Self>) -> bool {
+        let inbox = this.with(|engine| engine.ai.as_ref().map(|b| b.inbox.clone()));
+        let Some(inbox) = inbox else { return false };
+        let Some(job) = inbox.lock().await.recv().await else { return false };
+        this.with_mut(|engine| {
+            let Some(bridge) = engine.ai.as_mut() else { return false };
+            if !std::sync::Arc::ptr_eq(&bridge.inbox, &inbox) { return false; }
+            bridge.pending = Some(job);
+            true
+        })
+    }
+
+    /// Process the pending request, returning whether the window needs a refresh.
+    pub fn process_ai_request(&mut self, busy: bool) -> bool {
+        self.ai.as_mut().is_some_and(|b| b.process(&mut self.ws, busy))
     }
 
     /// Pin the selected subtree. A new root or view gets its own private URL.

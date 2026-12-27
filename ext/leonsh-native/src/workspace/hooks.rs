@@ -72,7 +72,7 @@ pub(super) fn collect(outline: &Outline) -> Vec<SaveHook> {
 
 /// Personal settings only supply explicitly declared global hook nodes.
 /// Body actions are local and always pass through the document trust check.
-fn collect_local(
+pub(super) fn collect_local(
     outline: &Outline,
     destination: &str,
     personal: &commands::Registry,

@@ -2,6 +2,7 @@
 //! visited history, `@button` / `+ script-button` script buttons, structured log lines,
 //! and the complete Minibuffer command registry.
 
+pub(crate) mod ai;
 mod commands;
 mod hooks;
 mod personal;

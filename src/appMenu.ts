@@ -200,6 +200,9 @@ function build(): MenuItem[] {
         command("Run Node as Script", "runScript", noNode),
         command("Open @url / Link", "openNodeUrl", noNode || !store.extractNodeUrl()),
         leo("Make Script Button from Node", "script-button", noNode),
+        store.aiConnected()
+          ? { label: "Disconnect AI", onSelect: () => store.disconnectAI() }
+          : { label: "Connect AI to This Outline", disabled: idle, onSelect: () => store.connectAI() },
         separator,
         command("Minibuffer", "focusMinibuffer", false),
       ],

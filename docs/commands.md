@@ -175,6 +175,8 @@ g.es(script_args[0], p.h, p.numberOfChildren())
 | 命令 | 用途 |
 | --- | --- |
 | `show-settings` | 打开设置窗口，也可输入 `settings` |
+| `connect-ai` | 允许本机 AI 通过 CLI 读写当前大纲，详见 [AI 接入说明](../ai-read.md) |
+| `disconnect-ai` | 关闭连接，切换大纲也会自动断开 |
 | `toggle-dark-mode` | 切换深色与浅色模式 |
 | `open-url` | 打开节点中的 `@url` 或第一个网页链接 |
 | `toggle-active-pane` | 切换大纲和正文焦点 |

@@ -79,6 +79,10 @@ export class LeoStore {
   readonly lowerTab = signal<"log" | "nav" | "find">("log");
   readonly previewOpen = signal(false);
   readonly browserPreviewOpen = signal(false);
+  readonly aiConnected = signal(false);
+  private aiSession?: { file: number };
+  private promptCount = 0;
+  private lastBodyEdit = 0;
   private previewUrl?: string;
   readonly outlineRevealRequests = signal(0);
   readonly editingId = signal<string | null>(null);
@@ -195,6 +199,8 @@ export class LeoStore {
         }[cc.source],
       }));
       const uiBuiltins = [
+        { name: "connect-ai", does: "Connect a local AI client to this outline" },
+        { name: "disconnect-ai", does: "Stop the local AI connection" },
         { name: "show-settings", does: "Open the settings: appearance, theme, editor, outline, shortcuts" },
         { name: "toggle-dark-mode", does: "Switch between the light and the dark appearance" },
         { name: "open-url", does: "Open the @url or first HTTP(S) link in the selected node" },
@@ -281,6 +287,9 @@ export class LeoStore {
 
   refresh(forceBodyReset = false) {
     const next = JSON.parse(this.engine.stateJson()) as WorkspaceStateDto;
+    if (this.aiSession && next.activeFileId !== this.aiSession.file) {
+      this.disconnectAI(false);
+    }
     if (next.personalRevision !== this.personalRevision) {
       this.personalRevision = next.personalRevision;
       const personal = JSON.parse(this.engine.personalSettingsJson());
@@ -304,6 +313,53 @@ export class LeoStore {
 
   togglePreview() {
     this.previewOpen.update((open) => !open);
+  }
+
+  connectAI() {
+    this.takeRename();
+    const file = this.state().activeFileId;
+    if (file === null || this.aiSession) return;
+    if (this.engine.startAiBridge()) {
+      this.aiSession = { file };
+      this.aiConnected.set(true);
+      void this.listenForAI(this.aiSession);
+    } else {
+      this.lowerTab.set("log");
+    }
+    this.refresh();
+  }
+
+  disconnectAI(refresh = true) {
+    if (!this.aiSession) return;
+    this.aiSession = undefined;
+    this.aiConnected.set(false);
+    this.engine.stopAiBridge();
+    if (refresh) this.refresh();
+  }
+
+  private async listenForAI(session: { file: number }) {
+    try {
+      while (this.aiSession === session && await this.engine.waitForAiRequest()) {
+        if (this.aiSession !== session) return;
+        const busy = !!this.leaving || this.checkingExternal || this.promptCount > 0 ||
+          !!this.editingId() || Date.now() - this.lastBodyEdit < 600;
+        if (this.engine.processAiRequest(busy)) {
+          this.refresh();
+          this.outlineRevealRequests.update(n => n + 1);
+        }
+      }
+    } finally {
+      if (this.aiSession === session) this.disconnectAI();
+    }
+  }
+
+  private async prompt(options: Parameters<typeof AlertDialog.show>[0]) {
+    this.promptCount++;
+    try {
+      return await AlertDialog.show(options);
+    } finally {
+      this.promptCount--;
+    }
   }
 
   async previewSubtree(view: "markdown" | "mindmap" = "markdown") {
@@ -361,7 +417,8 @@ export class LeoStore {
     if (tabs.active() !== tab.key && !tabs.activate(tab.key, false)) return;
     if (tab.session() !== session || this.state().selectedGnx !== tab.gnx) return;
     session.text = value;
-    tab.lastEdit.set(Date.now());
+    this.lastBodyEdit = Date.now();
+    tab.lastEdit.set(this.lastBodyEdit);
     this.engine.setBody(value);
     const next = JSON.parse(this.engine.stateJson()) as WorkspaceStateDto;
     settings.setOutlineSettings(next.outlineSettings ?? {});
@@ -424,6 +481,8 @@ export class LeoStore {
     if (!trimmed) return;
     this.takeRename();
     const clean = trimmed.replace(/^[-!]/, "");
+    if (clean === "connect-ai") return this.connectAI();
+    if (clean === "disconnect-ai") return this.disconnectAI();
     if (clean.toLowerCase() === "save") {
       void this.saveActive();
       return;
@@ -564,7 +623,7 @@ export class LeoStore {
       this.refresh();
 
       if (mode === "focus") {
-        const res = await AlertDialog.show({
+        const res = await this.prompt({
           title: `${displayName(changedPaths[0])} has changed outside Leo. Reload it?`,
           description: changedPaths.slice(0, 5).join("\n"),
           actions: [
@@ -582,7 +641,7 @@ export class LeoStore {
         return "proceed";
       }
 
-      const res = await AlertDialog.show({
+      const res = await this.prompt({
         title: `${displayName(changedPaths[0])} changed on disk outside Leo.`,
         description: `Reload external changes or overwrite with your current outline?\n${changedPaths.slice(0, 5).join("\n")}`,
         actions: [
@@ -625,7 +684,7 @@ export class LeoStore {
       const notes = JSON.parse(this.engine.pendingSaveHookNotes(docId, path) || "[]") as HookNote[];
       const exports = hooks.map((h) => (h.action.kind === "command" ? h.action.params?.output : null)).filter(Boolean);
       const warning = exports.length ? `\nScript output replaces existing files at\n${exports.join("\n")}` : "";
-      const res = await AlertDialog.show({
+      const res = await this.prompt({
         title: `Run local save hooks for "${displayName(path)}"?`,
         description: `These scripts can run commands and change files. Only trust scripts you have reviewed. Trust lasts for this tab, unchanged scripts and this destination.\n${path}${warning}\n\n${describeSaveHooks(hooks, notes)}`,
         actions: [
@@ -655,6 +714,7 @@ export class LeoStore {
     // One round of questions at a time, whoever asks (the window's close button, Quit).
     this.leaving ??= this.askAboutUnsaved().then(async (ok) => {
       if (ok) {
+        this.disconnectAI();
         this.stopBrowserPreview();
         await this.bodyTabs.flush();
       }
@@ -668,7 +728,7 @@ export class LeoStore {
   private async askAboutUnsaved(): Promise<boolean> {
     this.takeRename();
     for (const file of this.files().filter((f) => f.changed)) {
-      const res = await AlertDialog.show({
+      const res = await this.prompt({
         title: `Save changes to "${displayName(file.path)}" before closing?`,
         description: "Your changes will be lost if you don't save them.",
         actions: [
@@ -692,7 +752,7 @@ export class LeoStore {
     file = this.files().find((f) => f.id === file.id) ?? file;
     if (file.changed) {
       const name = displayName(file.path);
-      const res = await AlertDialog.show({
+      const res = await this.prompt({
         title: `Save changes to "${name}" before closing?`,
         description: "Your changes will be lost if you don't save them.",
         actions: [
@@ -726,7 +786,7 @@ export class LeoStore {
   async refreshFromDiskWithPrompt() {
     if (!this.canRefreshFromDisk()) return;
     const headline = this.state().selectedHeadline;
-    const res = await AlertDialog.show({
+    const res = await this.prompt({
       title: `Refresh "${headline}" from disk?`,
       description: "Syncs disk changes back into the outline (@clean / @file / @edit).",
       actions: [

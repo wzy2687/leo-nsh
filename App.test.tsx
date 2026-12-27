@@ -31,6 +31,20 @@ test("supports multi-file tabs and switching between outlines", async () => {
   expect(app.texts()).toContain("Welcome to Leo NSH");
 });
 
+test("AI sharing is opt-in and stops on request or switching outlines", async () => {
+  const app = await openDesktop();
+  expect(app.texts()).not.toContain("Disconnect AI");
+  await app.type("id:minibuffer-input", "connect-ai\n");
+  await app.press("id:disconnect-ai");
+  expect(app.texts()).not.toContain("Disconnect AI");
+  await app.type("id:minibuffer-input", "connect-ai\n");
+  await app.waitFor("id:disconnect-ai");
+  await app.press("id:btn-new");
+  expect(app.texts()).not.toContain("Disconnect AI");
+  await app.press("demo.leo");
+  expect(app.texts()).not.toContain("Disconnect AI");
+});
+
 test("inserts node with inline rename, undoes and redoes", async () => {
   const app = await openDesktop();
 

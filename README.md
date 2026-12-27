@@ -6,6 +6,12 @@ Thank you to the **[NSH (Native Shell)](https://github.com/longbridge/nsh)** tea
 
 [命令与保存事件速查（中文）](docs/commands.md)
 
+## AI assistants
+
+Open an outline and choose **Run → Connect AI to This Outline**. Give your local assistant [ai-read.md](ai-read.md) to set up the bundled LeoNSH Skill. The CLI reads unsaved content and sends edits to the running editor. Each batch is one **Outline → Undo** step. Changes stay in memory until saved. Use **Disconnect AI** on the status bar or switch outlines to stop sharing.
+
+The connection is off by default. While enabled, local processes with access to the per-session credentials can read and edit the connected outline. The CLI accepts no arbitrary file paths or scripts. Use the editor to save outlines with external files, save hooks or personal settings.
+
 ## Architecture
 
 - **Rust Core Engine (`ext/leonsh-native/`)**: Zero Python/PyQt dependencies, exposed to TSX via `#[native_module("leonsh-native")]`:
@@ -282,7 +288,15 @@ nsh test
 
 # Type-check Rust + TSX
 nsh check
+
+# Build the development CLI and view the offline command guide
+cargo run --locked --manifest-path ext/leonsh-ai/Cargo.toml --bin leonsh -- guide
+
+# Build a desktop distribution on the host platform (Python 3, NSH and Cargo)
+python scripts/package.py
 ```
+
+Use [scripts/package.py](scripts/package.py) for desktop releases. Pass `--nsh path/to/nsh` if needed. It stages the editor, CLI, Skill template, setup guide, examples and license notices under a fresh `target/desktop-*` directory and rebuilds the Windows or Linux archive. The macOS app is ad hoc signed for local use.
 
 The app embeds the offline assets in [preview/dist](preview/dist). Only maintainers changing the browser renderer or its dependencies need Node.js. Run the following commands and commit the updated assets together with the source.
 

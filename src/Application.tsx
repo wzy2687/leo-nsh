@@ -9,6 +9,7 @@ export function App() {
   installSettings();
   store.followSettings();
   installAppMenu();
+  cleanup(() => store.disconnectAI(false));
   const title = computed(() => {
     const path = store.fileName();
     const name = path ? displayName(path) : "LeoNSH";
