@@ -239,7 +239,7 @@ Settings open with ⌘, (the gear in the toolbar, the app menu, or `show-setting
 - **Appearance**: follow the system, light or dark; eleven themes, each with a light and a dark side (Neutral, Leo, Solarized, Nord, GitHub, Gruvbox, Dracula, One, Catppuccin, Tokyo Night, High Contrast); an accent color; and each color of the theme one by one. A theme pasted from shadcn/ui or tweakcn (the `cssVars` JSON, or CSS with `:root` and `.dark`) is added to the list.
 - **Editor** includes word wrap, font, size, line height, line numbers, tab width, default language, highlighting, guides, folding, whitespace, rulers, bracket closing and indentation.
 - **Outline**: headline size, row height, indentation, icon boxes.
-- **Files and scripts**: reopening the last session, asking about files changed outside, the Leo ID of new nodes, the Python program for `@language python`.
+- **Files and scripts** covers session restore, external changes, the node ID format, Leo ID and the Python program for `@language python`.
 - **Shortcuts**: press + on a command and then the keys; × removes one; every command goes back to its default.
 - **As JSON**: everything that was changed, to edit by hand or carry to another machine.
 
@@ -247,7 +247,14 @@ Use **Settings → Editor → Word wrap**, **View → Word Wrap**, the body cont
 
 LeoNSH creates `~/leo-nsh/mySettings.leo` with an `@settings` root on first startup. On Windows this is `%USERPROFILE%\leo-nsh\mySettings.leo`. Choose **Settings → Open mySettings.leo** to edit the outline. Changes made in Settings are written directly to this file. A document's own `@settings` takes priority while that document is active, followed by personal settings and then built-in defaults.
 
-LeoNSH leaves Leo Editor's `~/.leo/myLeoSettings.leo` alone. To reuse selected preferences, commands or save hooks, copy their nodes under the new `@settings` root, save and restart LeoNSH. For new nodes, set `leo_id` in LeoNSH or leave it empty to use `LEOID` or the login name. Existing GNXs stay unchanged.
+LeoNSH leaves Leo Editor's `~/.leo/myLeoSettings.leo` alone. To reuse selected preferences, commands or save hooks, copy their nodes under the new `@settings` root, save and restart LeoNSH.
+
+**Settings → Files and scripts → New node IDs (GNX)** controls how LeoNSH assigns IDs to new nodes, including the first node of a new outline. You can also set it under `@settings` in `mySettings.leo` or in an individual outline.
+
+- `@string gnx-kind = uuid` (default) generates a random UUID v4 for each new node. This lets computers sharing a Leo ID create nodes independently.
+- `@string gnx-kind = none` uses Leo's traditional `user.YYYYMMDDHHMMSS.sequence` format. The prefix comes from `leo_id`, then `LEOID` or the login name. LeoNSH also accepts `legacy` for this option.
+
+Existing GNXs keep their values, so both formats can coexist in one file. Clones share the original GNX. Pasting an independent copy assigns fresh GNXs while preserving clone relationships within the copy.
 
 To choose a different personal file, set `LEONSH_SETTINGS_FILE` to its full `.leo` or `.leojs` path. An empty value disables the personal file. Legacy LeoNSH preferences from app storage migrate once. The old copy is removed only after a successful migration.
 

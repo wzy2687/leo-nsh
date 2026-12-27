@@ -2589,10 +2589,136 @@ print(json.dumps({"logs": logs, "mutations": mutations, "ops": ops, "error": err
 mod tests {
     use super::*;
 
+    fn assert_v4(gnx: &str) {
+        let id = uuid::Uuid::parse_str(gnx).unwrap();
+        assert_eq!(id.get_version_num(), 4);
+        assert_eq!(id.get_variant(), uuid::Variant::RFC4122);
+        assert_eq!(id.to_string(), gnx);
+    }
+
     #[test]
-    fn leo_id_applies_to_the_first_node_and_never_rewrites_existing_gnxs() {
+    fn independent_edits_of_the_same_file_get_distinct_uuids_even_with_the_same_leo_id() {
         let mut ws = Workspace::new();
-        ws.set_user_settings(&BTreeMap::from([("leo_id".into(), "firstUser".into())]));
+        ws.set_user_settings(&BTreeMap::from([("leo_id".into(), "wzy".into())]));
+        ws.new_outline();
+        assert_v4(&ws.state_dto().selected_gnx);
+        let base = r#"<leo_file><vnodes><v t="wzy.20261224223500.1"><vh>root</vh></v></vnodes><tnodes/></leo_file>"#;
+        let mut ids = HashSet::new();
+        for headline in ["b1", "b2"] {
+            ws.open_xml(base, "").unwrap();
+            ws.run_command(&format!("insert-child {headline}")).unwrap();
+            let id = ws.state_dto().selected_gnx;
+            assert_v4(&id);
+            assert!(ids.insert(id.clone()));
+            ws.run_command("clone-node").unwrap();
+            let o = &ws.active_doc().unwrap().outline;
+            for reopened in [
+                xml::parse_leo_xml(&xml::write_leo_xml(o).unwrap()).unwrap(),
+                leojs::parse_leojs(&leojs::write_leojs(o).unwrap()).unwrap(),
+            ] {
+                assert_eq!(reopened.gnx_at(&[0]), Some("wzy.20261224223500.1"));
+                assert_eq!(reopened.gnx_at(&[0, 0]), Some(id.as_str()));
+                assert_eq!(reopened.gnx_at(&[0, 1]), Some(id.as_str()));
+                assert_eq!(reopened.nodes[&id].headline, headline);
+            }
+        }
+    }
+
+    #[test]
+    fn gnx_kind_follows_live_outline_settings_and_copies_keep_internal_clones() {
+        let mut ws = Workspace::new();
+        ws.set_user_settings(&BTreeMap::from([
+            ("gnx-kind".into(), "none".into()),
+            ("leo_id".into(), "TestUser".into()),
+        ]));
+        ws.new_outline();
+        let o = &mut ws.active_doc_mut().unwrap().outline;
+        let root = o.root_children[0].clone();
+        assert!(root.starts_with("TestUser."));
+        o.set_headline(&[0], "@settings".into()).unwrap();
+        let setting = o.insert_child(&[0], "@string gnx-kind = UUID").unwrap();
+        let original = o.gnx_at(&setting).unwrap().to_owned();
+        let child = o.insert_child(&[0], "child").unwrap();
+        assert_v4(o.gnx_at(&child).unwrap());
+        let cloned = o.clone_node(&setting).unwrap();
+        assert_eq!(o.gnx_at(&cloned), Some(original.as_str()));
+        let clip = o.copy_subtree(&[0]).unwrap();
+        let copy = o.paste_subtree(&[0], &clip, false).unwrap();
+        assert_v4(o.gnx_at(&copy).unwrap());
+        assert_v4(o.gnx_at(&[1, 0]).unwrap());
+        assert_eq!(o.gnx_at(&[1, 0]), o.gnx_at(&[1, 1]));
+        assert_ne!(o.gnx_at(&[1, 0]), Some(original.as_str()));
+        o.delete_node(&copy).unwrap();
+        o.set_headline(&setting, "@string gnx_kind = none".into()).unwrap();
+        let next = o.insert_child(&[0], "later").unwrap();
+        assert!(o.gnx_at(&next).unwrap().starts_with("TestUser."));
+        assert_eq!(o.gnx_at(&[0]), Some(root.as_str()));
+        assert_eq!(o.gnx_at(&cloned), Some(original.as_str()));
+    }
+
+    #[test]
+    fn personal_gnx_kind_round_trips_and_takes_effect_on_reopen() {
+        let dir = scratch("gnx_setting");
+        let path = dir.join("mySettings.leo");
+        let mut ws = Workspace::new();
+        ws.read_personal_settings(&path);
+        let mut previous: Option<String> = None;
+        for kind in ["none", "uuid"] {
+            ws.update_personal_settings(&serde_json::json!([
+                {"name":"gnx-kind", "kind":"string", "value":kind},
+                {"name":"leo_id", "kind":"string", "value":"TestUser"}
+            ]).to_string()).unwrap();
+            let settings = xml::parse_leo_xml(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(settings.node_at(&[0, 0]).unwrap().headline, format!("@string gnx-kind = {kind}"));
+            if let Some(old) = previous.as_deref() {
+                assert_eq!(settings.gnx_at(&[0, 0]), Some(old));
+            }
+            previous = Some(settings.gnx_at(&[0, 0]).unwrap().to_owned());
+            ws = Workspace::new();
+            ws.read_personal_settings(&path);
+            ws.new_outline();
+            let id = ws.state_dto().selected_gnx;
+            if kind == "uuid" {
+                assert_v4(&id);
+            } else {
+                assert!(id.starts_with("TestUser."));
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unchanged_auto_code_keeps_the_saved_child_gnx() {
+        let dir = scratch("auto_code_gnx");
+        let path = dir.join("book.leo");
+        let mut ws = Workspace::new();
+        let base = r#"<leo_file><vnodes><v t="root"><vh>@auto example.py</vh>
+            <v t="wzy.20261224223500.1"><vh>f</vh></v></v></vnodes>
+            <tnodes><t tx="root">@others
+</t><t tx="wzy.20261224223500.1">def f():
+    pass
+</t></tnodes></leo_file>"#;
+        ws.open_xml(base, "").unwrap();
+        ws.save_active(Some(path.to_str().unwrap())).unwrap();
+        assert!(dir.join("example.py").is_file());
+        ws.revert_active().unwrap();
+        let o = &ws.active_doc().unwrap().outline;
+        assert_eq!(o.gnx_at(&[0, 0]), Some("wzy.20261224223500.1"));
+        std::fs::write(dir.join("example.py"), "def other():\n    pass\n").unwrap();
+        ws.revert_active().unwrap();
+        let o = &ws.active_doc().unwrap().outline;
+        assert_v4(o.gnx_at(&[0, 0]).unwrap());
+        assert!(o.node_at(&[0, 0]).unwrap().body.contains("def other"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_leo_id_applies_to_the_first_node_and_never_rewrites_existing_gnxs() {
+        let mut ws = Workspace::new();
+        ws.set_user_settings(&BTreeMap::from([
+            ("gnx-kind".into(), "none".into()),
+            ("leo_id".into(), "firstUser".into()),
+        ]));
         ws.new_outline();
         let outline = &mut ws.active_doc_mut().unwrap().outline;
         let root = outline.gnx_at(&[0]).unwrap().to_owned();
@@ -2603,7 +2729,10 @@ mod tests {
         let cloned = outline.clone_node(&child).unwrap();
         let before = xml::write_leo_xml(outline).unwrap();
 
-        ws.set_user_settings(&BTreeMap::from([("leo_id".into(), "secondUser".into())]));
+        ws.set_user_settings(&BTreeMap::from([
+            ("gnx_kind".into(), "legacy".into()),
+            ("leo_id".into(), "secondUser".into()),
+        ]));
         assert_eq!(xml::write_leo_xml(&ws.active_doc().unwrap().outline).unwrap(), before);
         ws.open_xml(&before, "").unwrap();
         let reopened = &mut ws.active_doc_mut().unwrap().outline;
@@ -3427,6 +3556,7 @@ mod tests {
         outline.set_headline(&[0], "@settings".into()).unwrap();
         outline.insert_child(&[0], "@int tab-width = 6").unwrap();
         outline.insert_child(&[0], "@string leo_id = TestUser").unwrap();
+        outline.insert_child(&[0], "@string gnx-kind = none").unwrap();
         outline.insert_child(&[0], "@string my-key = personal").unwrap();
         let js = home.join("alternative.leojs");
         std::fs::write(&js, leojs::write_leojs(&outline).unwrap()).unwrap();

@@ -20,6 +20,7 @@ pub(crate) fn is_placeholder(headline: &str) -> bool {
 /// as Leo's markdown importer does: a node's depth below the root is its heading's level.
 /// Respects fenced code blocks (` ``` ` / `~~~`) so `#` comments inside code are never split.
 pub fn import_markdown_into(outline: &mut Outline, root_gnx: &str, content: &str) -> usize {
+    let kind = outline.gnx_kind();
     let mut preamble = Vec::new();
     // The node of each level above the line being read; the root is level 0.
     let mut stack: Vec<String> = vec![root_gnx.to_string()];
@@ -31,7 +32,7 @@ pub fn import_markdown_into(outline: &mut Outline, root_gnx: &str, content: &str
         root.children.clear();
     }
     let add_child = |outline: &mut Outline, parent: &str, headline: String| -> String {
-        let child = outline.alloc_node(headline, "");
+        let child = outline.alloc_node_with_kind(kind, headline, "");
         if let Some(parent) = outline.nodes.get_mut(parent) {
             parent.children.push(child.clone());
         }
@@ -196,11 +197,12 @@ pub fn import_code_into(outline: &mut Outline, root_gnx: &str, ext: &str, conten
     }
     root_body.push_str("@others\n");
 
+    let kind = outline.gnx_kind();
     let mut child_gnxs = Vec::with_capacity(sections.len());
     for (name, lines) in sections {
         let mut body = lines.join("\n");
         body.push('\n');
-        let g = outline.alloc_node(name, body);
+        let g = outline.alloc_node_with_kind(kind, name, body);
         child_gnxs.push(g);
     }
     let count = child_gnxs.len();

@@ -255,7 +255,7 @@ impl LeoEngine {
 
     /// Takes the user's settings, a JSON object of names to values (text, numbers or booleans),
     /// in place of those it had: the core uses `tab_width`, `body_pane_wraps`, `target_language`,
-    /// `leo_id` and `python_path`, and scripts read any of them (`c.config`).
+    /// `gnx-kind`, `leo_id` and `python_path`, and scripts read any of them (`c.config`).
     pub fn set_user_settings_json(&mut self, json: String) {
         let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&json) else {
             return;

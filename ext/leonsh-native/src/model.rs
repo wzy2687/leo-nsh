@@ -123,6 +123,7 @@ pub fn canonical_setting_name(name: &str) -> String {
 /// (which the app hands to the core) for the ones the core itself uses.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OutlineSettings {
+    pub gnx_kind: Option<GnxKind>,
     pub target_language: Option<String>,
     pub body_pane_wraps: Option<bool>,
     pub tab_width: Option<i32>,
@@ -135,6 +136,13 @@ impl OutlineSettings {
     pub fn take(&mut self, name: &str, value: &str) {
         let val = value.trim();
         match canonical_setting_name(name).as_str() {
+            "gnxkind" => {
+                self.gnx_kind = match val.to_ascii_lowercase().as_str() {
+                    "uuid" => Some(GnxKind::Uuid),
+                    "none" | "legacy" => Some(GnxKind::Legacy),
+                    _ => None,
+                };
+            }
             "targetlanguage" => {
                 if !val.is_empty() {
                     self.target_language = Some(normalize_editor_language(&val.to_lowercase()));
@@ -199,7 +207,15 @@ pub fn default_user_id() -> String {
     "leo".to_string()
 }
 
-/// Generates Leo-compatible global node indices: `<user>.<YYYYMMDDHHMMSS>.<seq>`.
+/// Leo's `@string gnx-kind`. LeoNSH defaults to independent UUIDs for offline edits.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum GnxKind {
+    #[default]
+    Uuid,
+    Legacy,
+}
+
+/// State for Leo's legacy `<user>.<YYYYMMDDHHMMSS>.<seq>` format.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GnxGenerator {
     pub user_id: String,
@@ -216,7 +232,15 @@ impl GnxGenerator {
         }
     }
 
-    pub fn next(&mut self, existing: &NodeMap) -> String {
+    pub fn next(&mut self, existing: &NodeMap, kind: GnxKind) -> String {
+        if kind == GnxKind::Uuid {
+            loop {
+                let candidate = uuid::Uuid::new_v4().to_string();
+                if !existing.contains_key(&candidate) {
+                    return candidate;
+                }
+            }
+        }
         let now = Local::now().format("%Y%m%d%H%M%S").to_string();
         if now != self.last_timestamp {
             self.last_timestamp = now;
@@ -347,7 +371,7 @@ impl Outline {
     pub(crate) fn new_empty_with_settings(user_id: String, defaults: OutlineSettings) -> Self {
         let mut gnx_gen = GnxGenerator::new(user_id);
         let mut nodes = NodeMap::new();
-        let gnx = gnx_gen.next(&nodes);
+        let gnx = gnx_gen.next(&nodes, defaults.gnx_kind.unwrap_or_default());
         nodes.insert(gnx.clone(), VNode::new(gnx.clone(), "New Outline", ""));
         Self {
             nodes,
@@ -429,7 +453,18 @@ impl Outline {
     }
 
     pub fn alloc_node(&mut self, headline: impl Into<String>, body: impl Into<String>) -> String {
-        let gnx = self.gnx_gen.next(&self.nodes);
+        self.alloc_node_with_kind(self.gnx_kind(), headline, body)
+    }
+
+    pub(crate) fn gnx_kind(&self) -> GnxKind {
+        self.parse_settings().gnx_kind.unwrap_or_default()
+    }
+
+    /// Resolve the setting once when importing many nodes into the same outline.
+    pub(crate) fn alloc_node_with_kind(
+        &mut self, kind: GnxKind, headline: impl Into<String>, body: impl Into<String>,
+    ) -> String {
+        let gnx = self.gnx_gen.next(&self.nodes, kind);
         let headline = one_line(&headline.into());
         self.nodes.insert(gnx.clone(), VNode::new(gnx.clone(), headline, body));
         gnx
@@ -1269,6 +1304,7 @@ impl Outline {
     /// The settings in effect: the outline's own (`@settings` trees), then the user's.
     pub fn parse_settings(&self) -> OutlineSettings {
         let mut settings = self.own_settings();
+        settings.gnx_kind = settings.gnx_kind.or(self.defaults.gnx_kind);
         if settings.target_language.is_none() {
             settings.target_language = self.defaults.target_language.clone();
         }
@@ -1875,9 +1911,10 @@ impl Outline {
             clip.root_gnx.clone()
         } else {
             // Deep copy with fresh GNXs (preserving internal clones inside the clipped subtree!)
+            let kind = self.gnx_kind();
             let mut gnx_map: HashMap<String, String> = HashMap::new();
             for old_gnx in clip.nodes.keys() {
-                let new_gnx = self.gnx_gen.next(&self.nodes);
+                let new_gnx = self.gnx_gen.next(&self.nodes, kind);
                 // Reserve placeholder so subsequent next() calls don't collide
                 self.nodes
                     .insert(new_gnx.clone(), VNode::new(new_gnx.clone(), "", ""));

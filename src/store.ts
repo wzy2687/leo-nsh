@@ -229,7 +229,7 @@ export class LeoStore {
 
   /**
    * Hands the user's settings to the core, now and whenever one changes: the core uses the tab
-   * width, wrapping, default language, Leo ID and Python program, and scripts read them all.
+   * width, wrapping, default language, node ID format, Leo ID and Python program. Scripts read them all.
    * Call once, where the app renders.
    */
   followSettings() {

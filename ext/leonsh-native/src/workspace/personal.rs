@@ -104,7 +104,7 @@ impl Edit {
         }
         if !matches!(self.kind.as_str(), "bool" | "int" | "string" | "float" | "color")
             || self.name.is_empty()
-            || !self.name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+            || !self.name.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
             || self.value.contains(['\n', '\r', '\0'])
         {
             return Err("Invalid setting or multiline value".into());
@@ -260,7 +260,7 @@ impl Workspace {
                 leojs::is_json_name(&name),
             )
         };
-        outline.gnx_gen.user_id = self.leo_id().unwrap_or_else(default_user_id);
+        self.dress(&mut outline);
         let before = Index::new(&outline);
         let original = outline.clone();
         apply(&mut outline, &edits, &before)?;

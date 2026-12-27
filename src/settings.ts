@@ -89,7 +89,12 @@ export const SETTINGS: SettingDef[] = [
   // Files and scripts
   { key: "restore_session", kind: "bool", default: true, group: "files", label: "Reopen the outlines of the last session at start", userOnly: true },
   { key: "check_external_changes", kind: "bool", default: true, group: "files", label: "Ask to reload files changed outside the app", help: "Checked when the window comes to the front. Save always checks.", userOnly: true },
-  { key: "leo_id", kind: "string", default: "", group: "files", label: "Leo ID", help: "The name in the ids (gnx) of nodes made here. Leave empty to use LEOID or the login name. Three characters or more, no blanks, dots or commas.", placeholder: "LEOID or login name", userOnly: true },
+  {
+    key: "gnx-kind", kind: "choice", default: "uuid", group: "files", label: "New node IDs (GNX)",
+    help: "UUID v4 lets different computers create nodes independently. Existing IDs stay unchanged. Clones share the original ID.",
+    choices: [{ value: "uuid", title: "UUID v4" }, { value: "none", title: "Leo ID + timestamp" }],
+  },
+  { key: "leo_id", kind: "string", default: "", group: "files", label: "Leo ID", help: "Prefix for the Leo ID + timestamp format. Leave empty to use LEOID or the login name. Three characters or more, no blanks, dots or commas.", placeholder: "LEOID or login name", userOnly: true },
   { key: "python_path", kind: "string", default: "", group: "files", label: "Python for @language python scripts", help: "Scripts are JavaScript or TypeScript and need nothing installed. A node that says @language python is handed to this program.", placeholder: "python3", userOnly: true },
 ];
 
@@ -126,6 +131,7 @@ function coerce(def: SettingDef, raw: unknown): SettingValue | undefined {
     }
     case "choice": {
       const t = String(raw).trim();
+      if (def.key === "gnx-kind" && t.toLowerCase() === "legacy") return "none";
       const hit = def.choices?.find((c) => c.value.toLowerCase() === t.toLowerCase());
       return hit ? hit.value : undefined;
     }

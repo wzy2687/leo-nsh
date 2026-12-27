@@ -352,11 +352,14 @@ pub fn read_external_node_deferred(
     }
     let content = read_text(&target).map_err(|e| format!("Failed reading {}: {e}", target.display()))?;
 
-    // Reimporting identical Markdown would replace the saved outline with new
-    // nodes and lose local directives that the Markdown writer intentionally omits.
+    // Reimporting unchanged @auto trees would discard saved GNXs, clones and
+    // local directives. Still split a flat source file on its first import.
     let markdown = matches!(kind.as_str(), "@auto-md" | "@auto-markdown")
         || (kind == "@auto" && matches!(target.extension().and_then(|s| s.to_str()), Some("md" | "markdown")));
-    if markdown && !mark_dirty && crate::importer::compose_auto_markdown(outline, &gnx) == content.replace('\r', "") {
+    let has_auto_tree = kind == "@auto" && !outline.nodes[&gnx].children.is_empty();
+    if !mark_dirty && (markdown || has_auto_tree)
+        && compose_external(outline, pos, settings)?.content == content.replace('\r', "")
+    {
         return Ok((target, 0));
     }
 

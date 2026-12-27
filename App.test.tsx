@@ -618,6 +618,24 @@ test("settings: what was chosen before is in effect from the start", async () =>
   expect(storedSettings(app).values).toEqual({ theme: "nord", color_scheme: "dark", tab_width: 2, outline_row_height: 36 });
 });
 
+test("settings: the GNX format defaults to UUID v4 and persists Leo's gnx-kind", async () => {
+  const app = await openMac();
+  await app.press("id:btn-settings");
+  await app.press("id:settings-page-files");
+  await app.waitFor("text:UUID v4");
+  await app.press("id:set-gnx-kind");
+  await app.press("text:Leo ID + timestamp");
+  await app.waitUntil(() => storedSettings(app).values?.["gnx-kind"] === "none");
+  expect(JSON.parse(app.storage()["test:settings-edits"])).toEqual([
+    { name: "gnx-kind", kind: "string", value: "none" },
+  ]);
+  await app.press("id:reset-gnx-kind");
+  await app.waitFor("text:UUID v4");
+  expect(JSON.parse(app.storage()["test:settings-edits"])).toEqual([
+    { name: "gnx-kind", kind: "string", value: "uuid" },
+  ]);
+});
+
 test("settings: an outline's @settings win over the user's, as in Leo", async () => {
   const app = await openMac();
   expect(app.texts()).toContain("Spaces: 4");
