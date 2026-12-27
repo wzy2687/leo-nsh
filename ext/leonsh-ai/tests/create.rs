@@ -43,6 +43,40 @@ impl Drop for Sandbox {
 }
 
 #[test]
+fn guide_examples_create_and_target_the_same_outline() {
+    let dir = Sandbox::new();
+    let output = Command::new(env!("CARGO_BIN_EXE_leonsh"))
+        .current_dir(&dir.0)
+        .env("LEONSH_AI_DIR", dir.0.join("not-a-directory"))
+        .arg("guide")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let guide = String::from_utf8(output.stdout).unwrap();
+    let mut examples = guide
+        .split("```json")
+        .skip(1)
+        .map(|block| block.split_once("```").unwrap().0.trim());
+    let tree = examples.next().unwrap();
+    let result = dir.create("abook.leojs", Some(tree.as_bytes()));
+    assert_eq!(result["nodeCount"], 5, "{result}");
+    let outline: Value =
+        serde_json::from_slice(&fs::read(dir.0.join("abook.leojs")).unwrap()).unwrap();
+    let chapter = &outline["vnodes"][0]["children"][1];
+    assert_eq!(chapter["vh"], "c2");
+    let edits = examples
+        .next()
+        .unwrap()
+        .replace("GNX_FROM_READ", chapter["gnx"].as_str().unwrap());
+    let batch: leonsh_ai::Batch = serde_json::from_str(&edits).unwrap();
+    assert_eq!(batch.edits.len(), 2);
+    for edit in batch.edits {
+        assert_eq!(edit.pos, "0/1");
+        assert_eq!(edit.gnx, chapter["gnx"]);
+    }
+}
+
+#[test]
 fn offline_xml_preserves_the_tree_and_never_runs_directives() {
     let dir = Sandbox::new();
     let name = "读书 笔记.leo";

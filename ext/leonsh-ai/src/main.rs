@@ -175,7 +175,7 @@ fn run(mut args: Vec<String>) -> Result<Value, String> {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || args == ["guide"] || args == ["--help"] || args == ["help"] {
-        print!("{}", include_str!("../guide.md"));
+        print!("{}", include_str!("../../../docs/ai-leo.md"));
         return;
     }
     let result = run(args).unwrap_or_else(|error| json!({"ok": false, "error": error}));

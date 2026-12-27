@@ -67,7 +67,10 @@ def main():
         # Sign nested code first. Distribution identities and notarization are separate.
         for item in (cli, app):
             subprocess.run(["codesign", "--force", "--sign", "-", str(item)], check=True)
-    subprocess.run([str(cli), "guide"], check=True, stdout=subprocess.DEVNULL)
+    resources = app / "Contents/Resources" if platform == "macos" else app
+    guide = subprocess.check_output([str(cli), "guide"], encoding="utf-8")
+    if guide != (resources / "docs/ai-leo.md").read_text(encoding="utf-8"):
+        raise ValueError("The bundled CLI and the Leo file guide are out of sync")
     if platform != "macos":
         # Replace the archive NSH made before the extra files were added.
         fmt = "zip" if platform == "windows" else "gztar"

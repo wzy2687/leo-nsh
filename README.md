@@ -8,6 +8,8 @@ Thank you to the **[NSH (Native Shell)](https://github.com/longbridge/nsh)** tea
 
 ## AI assistants
 
+Read the [Leo file guide for AI assistants](docs/ai-leo.md) or run `leonsh guide` offline. Both give the same instructions for creating outlines, identifying clones and editing the active document safely.
+
 **Create an outline offline.** Run `leonsh create notes.leo` for a single starter node, or pipe a UTF-8 JSON tree into `leonsh create notes.leo --stdin`. A node takes a single-line `headline` and optional `body` and `children`. Use a JSON array for multiple roots. The CLI supports both `.leo` and `.leojs`, assigns UUID v4 identifiers and refuses to overwrite existing files. The editor can stay closed. Use **Help → Connect AI… → Copy Offline Prompt** to install the Skill without enabling access to open outlines.
 
 ```json
