@@ -27,6 +27,46 @@ fn event(reader: &mut BufReader<TcpStream>) -> Value {
 }
 
 #[test]
+fn markdown_examples_preview_the_whole_outline_with_a_bundled_image() {
+    use std::io::Read;
+    let mut engine = LeoEngine::new();
+    assert_eq!(engine.run_command("open-md-examples".into()), "");
+    let doc = engine.ws.active_doc().unwrap();
+    assert_eq!(doc.display_name, "md-ex.leo");
+    assert!(doc.outline.file_path.is_none());
+    let url = engine.start_browser_preview();
+    let frame = event(&mut request_page(&url, "events", None));
+    let sections = frame["changed"].as_array().unwrap();
+    assert_eq!(sections[0]["title"], "Markdown 与图表示例");
+    assert_eq!(
+        sections
+            .iter()
+            .filter(|s| s["title"] == "同一段话，两处引用")
+            .count(),
+        2
+    );
+    assert!(sections.iter().all(|s| {
+        let title = s["title"].as_str().unwrap();
+        !title.starts_with("@ignore") && !title.starts_with("<<")
+    }));
+    let expanded = sections
+        .iter()
+        .find(|s| s["title"] == "在正文中展开专题")
+        .unwrap();
+    let body = expanded["markdown"].as_str().unwrap();
+    assert!(body.contains("观察方法") && body.contains("    def mean(values):"));
+    let picture = sections
+        .iter()
+        .find(|s| s["images"][0] == "app-icon.png")
+        .unwrap();
+    let mut bytes = Vec::new();
+    request_page(&url, &format!("image/{}/0", picture["id"]), None)
+        .read_to_end(&mut bytes)
+        .unwrap();
+    assert!(bytes.ends_with(include_bytes!("../../../../assets/app-icon.png")));
+}
+
+#[test]
 fn images_follow_inherited_path_changes_and_can_only_be_requested_by_index() {
     use std::io::Read;
     let mut token = [0; 8];

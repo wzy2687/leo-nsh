@@ -154,7 +154,13 @@ pub(crate) fn text_hash(text: &str) -> u64 {
     h.finish()
 }
 
+const MARKDOWN_EXAMPLES: &str = "md-ex.leo";
+
 impl OpenDoc {
+    pub(crate) fn is_markdown_example(&self) -> bool {
+        self.outline.file_path.is_none() && self.display_name == MARKDOWN_EXAMPLES
+    }
+
     fn new(id: u32, display_name: String, outline: Outline) -> Self {
         let mut history = Vec::new();
         if let Some(gnx) = outline.gnx_at(&outline.selected) {
@@ -533,6 +539,20 @@ impl Workspace {
             }
         }
         self.user_settings.get(&key).cloned()
+    }
+
+    // Like demo.leo, edits belong to the tab until Save As. Never reload a dirty example.
+    fn open_markdown_examples(&mut self) -> Result<(), String> {
+        if let Some(doc) = self.docs.iter().find(|doc| doc.is_markdown_example()) {
+            self.active_id = Some(doc.id);
+            return Ok(());
+        }
+        let mut outline = xml::parse_leo_xml(include_str!("../../../docs/md-ex.leo"))?;
+        self.dress(&mut outline);
+        let id = self.alloc_doc_id();
+        self.docs.push(OpenDoc::new(id, MARKDOWN_EXAMPLES.to_owned(), outline));
+        self.active_id = Some(id);
+        Ok(())
     }
 
     pub fn new_outline(&mut self) -> u32 {
@@ -2065,6 +2085,7 @@ print(json.dumps({"logs": logs, "mutations": mutations, "ops": ops, "error": err
             LeoCommandDto { name: "revert", does: "Revert the active outline to its last saved state on disk" },
             LeoCommandDto { name: "script-button", does: "Pin the selected node as a button in the script-button bar" },
             LeoCommandDto { name: "new-outline", does: "Open a fresh untitled outline tab" },
+            LeoCommandDto { name: "open-md-examples", does: "Open the built-in Markdown and diagram examples" },
             LeoCommandDto { name: "open", does: "Usage: open <path> — open a .leo outline from disk" },
             LeoCommandDto { name: "save", does: "Save the active outline to disk" },
             LeoCommandDto { name: "save-as", does: "Usage: save-as <path> — save the active outline to a new path" },
@@ -2106,7 +2127,7 @@ print(json.dumps({"logs": logs, "mutations": mutations, "ops": ops, "error": err
             None => (trimmed.to_lowercase(), ""),
         };
 
-        if self.save_hook.is_some() && matches!(cmd.as_str(), "new-outline" | "open" | "revert" | "execute-script" | "run-script") {
+        if self.save_hook.is_some() && matches!(cmd.as_str(), "new-outline" | "open" | "open-md-examples" | "revert" | "execute-script" | "run-script") {
             return Err(format!("{cmd} is unavailable inside a save hook"));
         }
         match cmd.as_str() {
@@ -2114,6 +2135,10 @@ print(json.dumps({"logs": logs, "mutations": mutations, "ops": ops, "error": err
             "new-outline" => {
                 self.new_outline();
                 Ok("Created new outline".to_string())
+            }
+            "open-md-examples" => {
+                self.open_markdown_examples()?;
+                Ok(format!("Opened {MARKDOWN_EXAMPLES}"))
             }
             "open" => {
                 if arg.is_empty() {
@@ -3190,6 +3215,31 @@ mod tests {
         assert!(composed.contains("## Setup"), "{composed}");
         assert!(composed.contains("#### Deep"), "{composed}");
         assert!(composed.contains("Details"), "{composed}");
+    }
+
+    #[test]
+    fn saving_markdown_examples_under_the_same_name_keeps_the_copy_separate() {
+        let mut token = [0; 8];
+        getrandom::fill(&mut token).unwrap();
+        let dir = std::env::temp_dir().join(format!("leonsh-examples-{}", u64::from_ne_bytes(token)));
+        std::fs::create_dir(&dir).unwrap();
+        let target = dir.join("md-ex.leo");
+        let path = target.to_str().unwrap();
+        let mut ws = Workspace::new();
+        ws.run_command("open-md-examples").unwrap();
+        let copy = ws.active_id.unwrap();
+        ws.active_doc_mut().unwrap().outline.set_headline(&[0], "My notes".into()).unwrap();
+        assert!(ws.save_active(None).is_err());
+        ws.save_active(Some(path)).unwrap();
+
+        ws.run_command("open-md-examples").unwrap();
+        assert_ne!(ws.active_id, Some(copy));
+        assert_eq!(ws.active_doc().unwrap().outline.node_at(&[0]).unwrap().headline, "Markdown 与图表示例");
+        assert!(ws.close_file(copy));
+        ws.open_file(path).unwrap();
+        assert_eq!(ws.active_doc().unwrap().outline.node_at(&[0]).unwrap().headline, "My notes");
+        std::fs::remove_file(target).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]

@@ -67,6 +67,7 @@ impl BrowserPreview {
             selected: Some(Vec::new()),
         });
         let gnx = root.clone();
+        let example = doc.is_markdown_example();
         std::thread::Builder::new()
             .name("markdown-preview".into())
             .spawn(move || {
@@ -75,7 +76,7 @@ impl BrowserPreview {
                     let mut snapshot = input.borrow_and_update().clone();
                     let mut page = renderer.render(&snapshot.nodes, &gnx, &snapshot.base);
                     let (pages, current) = watch::channel(renderer.frame(&page, &snapshot));
-                    tokio::spawn(serve(listener, host, path, current));
+                    tokio::spawn(serve(listener, host, path, current, example));
                     // Dropping the sender ends the runtime, listener and all event streams.
                     while input.changed().await.is_ok() {
                         sleep(Duration::from_millis(80)).await;
@@ -290,7 +291,13 @@ fn updates(previous: &Page, frame: &Frame) -> String {
     )
 }
 
-async fn serve(listener: TcpListener, host: String, path: String, page: watch::Receiver<Frame>) {
+async fn serve(
+    listener: TcpListener,
+    host: String,
+    path: String,
+    page: watch::Receiver<Frame>,
+    example: bool,
+) {
     let slots = Arc::new(tokio::sync::Semaphore::new(16));
     while let Ok((socket, _)) = listener.accept().await {
         let Ok(slot) = slots.clone().try_acquire_owned() else {
@@ -299,7 +306,7 @@ async fn serve(listener: TcpListener, host: String, path: String, page: watch::R
         let (host, path, current) = (host.clone(), path.clone(), page.clone());
         tokio::spawn(async move {
             let _slot = slot;
-            let _ = respond(socket, &host, &path, current).await;
+            let _ = respond(socket, &host, &path, current, example).await;
         });
     }
 }
@@ -337,6 +344,7 @@ async fn respond(
     host: &str,
     path: &str,
     mut current: watch::Receiver<Frame>,
+    example: bool,
 ) -> io::Result<()> {
     let req = timeout(Duration::from_secs(3), request(&mut socket, host)).await?;
     let route = req.as_deref().and_then(|p| p.strip_prefix(path));
@@ -405,12 +413,18 @@ async fn respond(
             let Some((base, url)) = entry else {
                 return write(&mut socket, NOT_FOUND).await;
             };
-            let Some((mime, data)) = tokio::task::spawn_blocking(move || images::read(&base, &url)).await?
-            else {
-                return write(&mut socket, NOT_FOUND).await;
-            };
-            image = data;
-            (mime, &image, false)
+            // The built-in outline has no directory on disk. Once saved, use normal @path resolution.
+            if example && base == Path::new("../assets") && url == "app-icon.png" {
+                ("image/png", include_bytes!("../../../assets/app-icon.png"), false)
+            } else {
+                let Some((mime, data)) =
+                    tokio::task::spawn_blocking(move || images::read(&base, &url)).await?
+                else {
+                    return write(&mut socket, NOT_FOUND).await;
+                };
+                image = data;
+                (mime, &image, false)
+            }
         }
         _ => return write(&mut socket, NOT_FOUND).await,
     };

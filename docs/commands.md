@@ -85,13 +85,14 @@ g.es(script_args[0], p.h, p.numberOfChildren())
 
 ## 内置命令表
 
-以下列出 Minibuffer 可补全的 57 个内置命令，另附脚本执行命令。可用浏览器或编辑器的查找功能搜索中文用途或英文命令名。
+以下列出 Minibuffer 可补全的内置命令，另附脚本执行命令。可用浏览器或编辑器的查找功能搜索中文用途或英文命令名。
 
 ### 文档与外部文件
 
 | 命令 | 用途 | 示例 |
 | --- | --- | --- |
 | `new-outline` | 新建大纲 | |
+| `open-md-examples` | 打开内置的 Markdown 与专业图表示例 | 等同于 Help → Markdown Examples (md-ex.leo) |
 | `open` | 打开大纲文件 | `open D:/notes/book.leo` |
 | `save` | 保存当前文档 | |
 | `save-as` | 另存为，可带路径 | `save-as D:/notes/new.leo` |

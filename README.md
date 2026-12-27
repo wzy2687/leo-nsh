@@ -39,6 +39,8 @@ Click an editor to make its node current for the outline and Preview. Closing a 
 
 ## Live Markdown preview in a browser
 
+Choose **Help → Markdown Examples (md-ex.leo)** or run `open-md-examples` in the Minibuffer to explore [the complete sample outline](docs/md-ex.leo). The built-in copy opens in an editable tab. Selecting the menu item again returns to the same tab with your edits intact. Use **Save As** to keep a copy. If you move it, adjust the image node's `@path` to point to the directory containing `app-icon.png`.
+
 Right-click a Markdown node in the outline and choose **Preview Subtree in Browser**. Use `@language md` or `@language markdown` in the body or an ancestor, or select an `@auto-md` tree. The default browser opens a read-only page with a table of contents. The selected node is the document title. Its children start at heading level one, including those in collapsed branches. Section definitions such as `<< topic >>` expand at their references. The preview skips `@ignore` branches and renders each body as a separate Markdown block.
 
 Select or edit a descendant to highlight it in the browser's table of contents and scroll it into view if needed. Changes to text, headings and tree order appear without saving. Switching tabs keeps the original root pinned. Selecting a node outside that tree leaves the page in place.

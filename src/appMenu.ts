@@ -231,7 +231,15 @@ function build(): MenuItem[] {
       ],
     },
     { label: "Window", submenu: [{ role: "minimize" }, { role: "zoom" }] },
-    { label: "Help", submenu: [command("Keyboard Shortcuts", "showShortcuts"), command("Settings…", "showSettings")] },
+    {
+      label: "Help",
+      submenu: [
+        leo("Markdown Examples (md-ex.leo)", "open-md-examples", away),
+        separator,
+        command("Keyboard Shortcuts", "showShortcuts"),
+        command("Settings…", "showSettings"),
+      ],
+    },
   ];
 }
 

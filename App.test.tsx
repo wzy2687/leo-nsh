@@ -374,6 +374,25 @@ test("preview keeps fenced table examples literal and updates a live table", asy
   expect(app.texts()).toContain("56");
 });
 
+test("browser preview: Markdown Examples opens an editable help tab and reuses it", async () => {
+  const app = await openMac();
+  const examples = () => app.type("id:minibuffer-input", "open-md-examples\n");
+  await examples();
+  expect(app.texts()).toContain("md-ex.leo");
+  expect(app.texts()).toContain("第一期 · Markdown 排版");
+  expect(app.texts()).toContain("第二期 · 专业图表");
+  expect(app.openedUrls()).toEqual([]);
+  await app.rightClick("label:Markdown 与图表示例");
+  await app.chooseMenuItem("Preview Subtree in Browser");
+  expect(app.openedUrls().length).toBe(1);
+  await app.press("label:表格与对齐");
+  await app.type("id:body-editor", "Edited sample");
+  await app.press("demo.leo");
+  await examples();
+  expect(app.texts().some(t => t.includes("Edited sample"))).toBe(true);
+  expect(app.openedUrls().length).toBe(1);
+});
+
 test("browser preview: right-click a Markdown root, keep it pinned and stop from another outline", async () => {
   const app = await openMac();
   await app.press("id:btn-new");
