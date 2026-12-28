@@ -4,6 +4,8 @@ import type { DockAreaLayout, DockNode, EditorSelection } from "nsh/base";
 import type { LeoStore } from "./store";
 import type { WorkspaceStateDto } from "./types";
 
+const MAX_BODY_TABS = 12;
+
 interface TabInfo {
   id: string;
   gnx: string;
@@ -132,6 +134,26 @@ export class BodyTabs {
   private remove(layout: Layout, keep: (key: string) => boolean) {
     const center = prune(layout.dock.center, keep, true);
     layout.dock = center ? { center } : row([]);
+  }
+
+  private visit(layout: Layout, tab: BodyTab) {
+    // Map order is least to most recently visited. encodeLayout preserves that
+    // order separately from the visual order in each dock group.
+    layout.tabs.delete(tab.key);
+    layout.tabs.set(tab.key, tab);
+    if (layout.tabs.size <= MAX_BODY_TABS) return;
+
+    // Old layouts can be over the limit by more than one. Even with a
+    // floating editor active, the main window needs one docked editor.
+    const docked = new Set(groups(layout.dock.center).flatMap((g) => g.panels));
+    for (const key of layout.tabs.keys()) {
+      if (layout.tabs.size <= MAX_BODY_TABS) break;
+      if (key === tab.key || (docked.size === 1 && docked.has(key))) continue;
+      docked.delete(key);
+      layout.tabs.delete(key);
+    }
+    this.remove(layout, (key) => layout.tabs.has(key));
+    layout.floating = layout.floating.filter((panel) => layout.tabs.has(panel.key));
   }
 
   private track(layout: Layout, path: string | null) {
@@ -267,6 +289,7 @@ export class BodyTabs {
       layout.dock = { ...layout.dock };
     }
     layout.active = tab.key;
+    this.visit(layout, tab);
   }
 
   sync(state: WorkspaceStateDto, { typing = false, reset = false } = {}) {

@@ -1243,6 +1243,36 @@ test("settings: every command's keys can be recorded, and a theme is read past c
   expect(theme?.dark).toEqual({ background: "#000000" });
 });
 
+test("body tabs: the 12 most recently visited editors survive across groups and reopening", async () => {
+  const app = await openMac();
+  await app.setViewport(1900, 820);
+  const command = (cmd: string) => app.type("id:minibuffer-input", cmd + "\n");
+  await app.press("id:btn-new");
+  await command("insert-node N1");
+  await app.type("id:body-editor", "keep these edits");
+  for (let i = 2; i <= 11; i++) await command("insert-node N" + i);
+  expect(app.count("id:body-tab-0")).toBe(12);
+  await app.press("label:Edit node New Outline");
+  await command("insert-node N12");
+  expect(app.count("id:body-tab-0")).toBe(12);
+  expect(app.count("label:Edit node N1")).toBe(0);
+  expect(app.count("label:Edit node New Outline")).toBe(1);
+  await app.press("id:outline-tree >> text:N1");
+  expect(app.value("id:body-editor")).toBe("keep these edits");
+  expect(app.count("label:Edit node N2")).toBe(0);
+  await app.press("label:Edit node N3");
+  await app.press("label:Edit node N1");
+  await app.press("id:toggle-editor-split");
+  await command("save-as target/ui-test-tabs-" + Date.now() + "/tabs.leo");
+  await app.waitFor("text:saved: tabs.leo");
+  const restored = await openMac(app.storage());
+  await restored.waitFor("id:body-editor-right");
+  await restored.type("id:minibuffer-input", "insert-node N13\n");
+  expect(restored.count("id:body-tab-0") + restored.count("id:body-tab-1")).toBe(12);
+  expect(restored.count("label:Edit node N3")).toBe(1);
+  expect(restored.count("label:Edit node N4")).toBe(0);
+}, 30000);
+
 test("body tabs: split, edit both sides, switch outlines and merge", async () => {
   const app = await openDesktop();
   await app.press("id:btn-new");
