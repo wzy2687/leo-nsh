@@ -26,7 +26,9 @@ description: 离线创建 .leo 或 .leojs 文件，或通过本机 LeoNSH 读取
 
 ## 应用修改
 
+已有路径的大纲在首次未保存的修改 5 秒后自动保存，关闭时立即保存。AI 的 `apply` 同样会触发自动保存，可能运行已授权的保存钩子并写入外部文件。如果用户要求先预览或暂不保存，先给出修改方案，等待确认后再调用 `apply`。
+
 - 仅在用户要求修改时写入。基于同一版本构造 `apply --stdin` 的 UTF-8 JSON，使用实际的 pos 和 gnx。Windows PowerShell 传入中文时先将当前进程的 `$OutputEncoding` 设为无 BOM 的 UTF-8，或用 Python 的 subprocess 传 UTF-8 字节。
 - 克隆共享内容，改标题、正文或子树会影响其他位置。辨明用户意图，保留 `@language`、`@others`、`<< 专题 >>` 等 Leo 语义。替换正文前先读取全文。未获授权不要删除节点、改保存钩子或个人配置。
 - 一次相关修改放在一批里。遇到 `stale_revision`、`wrong_node`、超时或连接中断，先核对现状和用户刚做的修改。不要只换版本号重发。遇到 `user_busy` 时等用户结束输入或对话框。
-- 成功后重新读取验证，说明改动和保存状态。默认留在编辑器供检查，可用 **Outline → Undo** 整批撤销。只有用户要求保存并明确要保留当前文件的全部未保存改动时才用 `save --revision REV`。遇到 `save_in_app` 或 `disk_changed`，说明原因并交给用户在界面处理。
+- 成功后重新读取验证，用最新的 `context` 核对改动和保存状态。可用 **Outline → Undo** 整批撤销。只有用户要求立即保存且当前文件仍有未保存改动时才用 `save --revision REV`。遇到 `save_in_app` 或 `disk_changed`，说明原因并交给用户在界面处理。

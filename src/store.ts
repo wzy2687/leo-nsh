@@ -18,6 +18,7 @@ import type {
 export const MAKE_BUTTON = "script-button";
 // Local opt-in only. An outline's @settings must never grant AI access.
 const AI_AUTO_KEY = "leonsh:ai-auto-connect";
+const AUTO_SAVE_MS = 5000;
 export const NAV_SCOPES = ["Entire outline", "Subtree only", "Node only"] as const;
 export const FIND_SCOPES = ["Entire outline", "Subtree only", "Node only"] as const;
 
@@ -95,6 +96,8 @@ export class LeoStore {
   /** The text of the headline that is being typed: its editor sets this while it is there. */
   renameDraft: (() => string) | null = null;
   private leaving: Promise<boolean> | null = null;
+  // One deadline per outline. A string means the save needs manual attention.
+  private autoSaves = new Map<number, { timer: ReturnType<typeof setTimeout> } | string>();
   readonly outlineFocusRequests = signal(0);
   readonly bodyFocusRequests = signal(0);
   readonly activePane = signal<"outline" | "body">("outline");
@@ -323,6 +326,7 @@ export class LeoStore {
     }
     settings.setOutlineSettings(next.outlineSettings ?? {});
     this.state.set(next);
+    this.syncAutoSaves(next.files);
     if (this.aiSession && this.aiSession.file !== next.activeFileId) this.stopAISession();
     if (switched && this.aiAutomatic() && !this.leaving) this.startAISession();
     this.bodyTabs.sync(next, { reset: forceBodyReset });
@@ -482,6 +486,7 @@ export class LeoStore {
     const next = JSON.parse(this.engine.stateJson()) as WorkspaceStateDto;
     settings.setOutlineSettings(next.outlineSettings ?? {});
     this.state.set(next);
+    this.syncAutoSaves(next.files);
     tabs.sync(next, { typing: true });
     this.syncBrowserPreview();
   }
@@ -638,10 +643,61 @@ export class LeoStore {
     }
   }
 
+  private syncAutoSaves(files: OpenFileDto[]) {
+    // Keep the first deadline while typing or switching tabs. A manual save,
+    // revert or closed file cancels it. Untitled files have no destination.
+    for (const [id, pending] of this.autoSaves) {
+      if (files.some(f => f.id === id && f.changed && f.hasPath)) continue;
+      if (typeof pending !== "string") clearTimeout(pending.timer);
+      this.autoSaves.delete(id);
+    }
+    for (const file of files) {
+      if (file.changed && file.hasPath && !this.autoSaves.has(file.id)) {
+        this.scheduleAutoSave(file.id, AUTO_SAVE_MS);
+      }
+    }
+  }
+
+  private scheduleAutoSave(id: number, delay: number) {
+    const timer = setTimeout(() => {
+      const file = this.files().find(f => f.id === id);
+      if (!file?.changed || !file.hasPath) return;
+      if (this.leaving || this.promptCount || this.checkingExternal || (file.active && this.editingId())) {
+        this.scheduleAutoSave(id, 500);
+        return;
+      }
+      this.tryAutoSave(file);
+    }, delay);
+    this.autoSaves.set(id, { timer });
+  }
+
+  private tryAutoSave(file: OpenFileDto): string {
+    const pending = this.autoSaves.get(file.id);
+    if (typeof pending === "string") return pending;
+    if (pending) clearTimeout(pending.timer);
+    const error = this.engine.autoSaveFile(file.id);
+    // Do not run a failing hook (or a save2 that edits the outline) in a loop.
+    if (error) {
+      this.autoSaves.set(file.id, error);
+      this.engine.appendLog("error", `Auto-save paused for ${displayName(file.path)}. ${error}`);
+      this.lowerTab.set("log");
+    }
+    this.refresh();
+    if (!error) this.persistSession();
+    return error;
+  }
+
+  stopAutoSaves() {
+    for (const pending of this.autoSaves.values()) {
+      if (typeof pending !== "string") clearTimeout(pending.timer);
+    }
+    this.autoSaves.clear();
+  }
+
   async saveActive(): Promise<boolean> {
     this.takeRename();
     const currentPath = this.state().filePath;
-    if (!isFilePath(currentPath)) {
+    if (!currentPath || !this.files().some(f => f.active && f.hasPath)) {
       return this.saveAsWithDialog();
     }
     const docId = this.state().activeFileId;
@@ -654,9 +710,10 @@ export class LeoStore {
   }
 
   async checkExternalChanges(mode: "focus" | "beforeSave"): Promise<"proceed" | "reloaded" | "cancel"> {
-    if (this.checkingExternal || this.files().length === 0) return "proceed";
+    if (this.checkingExternal) return "cancel";
+    if (this.files().length === 0) return "proceed";
     if (mode === "focus" && !settings.bool("check_external_changes")) return "proceed";
-    const changes = JSON.parse(this.engine.checkExternalChangesJson()) as ExternalChangesDto;
+    const changes = JSON.parse(this.engine.checkExternalChangesJson(mode === "focus")) as ExternalChangesDto;
     const totalExt = changes.externalChanged.length;
     if (!changes.leoChanged && totalExt === 0) return "proceed";
 
@@ -732,9 +789,14 @@ export class LeoStore {
     const docId = this.state().activeFileId;
     if (docId === null) return false;
     const suggested = displayName(this.state().filePath ?? "untitled.leo");
-    const path = await NativeDialogs.chooseSaveFile(suggested);
-    if (!path) return false;
-    return this.saveTo(docId, path);
+    this.promptCount++;
+    try {
+      const path = await NativeDialogs.chooseSaveFile(suggested);
+      if (!path) return false;
+      return await this.saveTo(docId, path);
+    } finally {
+      this.promptCount--;
+    }
   }
 
   private async saveTo(docId: number, path: string): Promise<boolean> {
@@ -766,14 +828,13 @@ export class LeoStore {
     return err === "";
   }
 
-  /**
-   * Asks about every outline with changes that are not saved, before the app or its window
-   * goes. True: they are saved or given up, and it may go.
-   */
+  /** Save before window close or Quit, including outlines in background tabs. */
   confirmLeaving(): Promise<boolean> {
-    // One round of questions at a time, whoever asks (the window's close button, Quit).
-    this.leaving ??= this.askAboutUnsaved().then(async (ok) => {
+    if (this.leaving) return this.leaving;
+    if (this.promptCount || this.checkingExternal) return Promise.resolve(false);
+    this.leaving = this.saveBeforeLeaving().then(async (ok) => {
       if (ok) {
+        this.stopAutoSaves();
         this.stopAISession();
         this.stopBrowserPreview();
         await this.aiPreferenceWrite;
@@ -786,50 +847,38 @@ export class LeoStore {
     return this.leaving;
   }
 
-  private async askAboutUnsaved(): Promise<boolean> {
+  private async saveBeforeLeaving(): Promise<boolean> {
     this.takeRename();
     for (const file of this.files().filter((f) => f.changed)) {
-      const res = await this.prompt({
-        title: `Save changes to "${displayName(file.path)}" before closing?`,
-        description: "Your changes will be lost if you don't save them.",
-        actions: [
-          { id: "save", label: "Save", role: "default" },
-          { id: "discard", label: "Don't Save", role: "destructive" },
-          { id: "cancel", label: "Cancel", role: "cancel" },
-        ],
-      });
-      if (!res.action || res.action === "cancel") return false;
-      if (res.action === "save") {
-        this.engine.switchFile(file.id);
-        this.refresh(true);
-        if (!(await this.saveActive()) || this.files().some((f) => f.id === file.id && f.changed)) return false;
-      }
+      if (!(await this.saveBeforeClose(file.id))) return false;
     }
     return true;
   }
 
+  private async saveBeforeClose(id: number): Promise<boolean> {
+    const file = this.files().find(f => f.id === id);
+    if (!file?.changed) return true;
+    const error = file.hasPath ? this.tryAutoSave(file) : "";
+    if (file.hasPath && !error) return true;
+    const res = await this.prompt({
+      title: `Save changes to "${displayName(file.path)}" before closing?`,
+      description: (error ? error + "\n" : "") + "Your changes will be lost if you don't save them.",
+      actions: [
+        { id: "save", label: "Save", role: "default" },
+        { id: "discard", label: "Don't Save", role: "destructive" },
+        { id: "cancel", label: "Cancel", role: "cancel" },
+      ],
+    });
+    if (res.action !== "save") return res.action === "discard";
+    if (!this.engine.switchFile(id)) return false;
+    this.refresh(true);
+    return await this.saveActive() && !this.files().some(f => f.id === id && f.changed);
+  }
+
   async closeWithPrompt(file: OpenFileDto) {
+    if (this.leaving || this.promptCount || this.checkingExternal) return;
     this.takeRename();
-    file = this.files().find((f) => f.id === file.id) ?? file;
-    if (file.changed) {
-      const name = displayName(file.path);
-      const res = await this.prompt({
-        title: `Save changes to "${name}" before closing?`,
-        description: "Your changes will be lost if you don't save them.",
-        actions: [
-          { id: "save", label: "Save", role: "default" },
-          { id: "discard", label: "Don't Save", role: "destructive" },
-          { id: "cancel", label: "Cancel", role: "cancel" },
-        ],
-      });
-      if (!res.action || res.action === "cancel") return;
-      if (res.action === "save") {
-        this.engine.switchFile(file.id);
-        this.refresh(true);
-        const saved = await this.saveActive();
-        if (!saved || this.files().some((f) => f.id === file.id && f.changed)) return;
-      }
-    }
+    if (!(await this.saveBeforeClose(file.id))) return;
     this.engine.closeFile(file.id);
     this.refresh(true);
     this.persistSession();

@@ -125,6 +125,29 @@ fn structural_edits_require_current_paths_and_cannot_delete_the_only_root() {
 }
 
 #[test]
+fn applying_edits_allows_the_editor_to_auto_save_and_invalidates_the_old_revision() {
+    let mut ws = Workspace::new();
+    let id = ws.new_outline();
+    let file = std::env::temp_dir().join(format!("leonsh-ai-auto-{}.leojs", uuid::Uuid::new_v4()));
+    ws.save_active(Some(file.to_str().unwrap())).unwrap();
+    let mut session = Session::new(id, "auto".into());
+    let ctx = session.execute(&mut ws, Request::Context).unwrap();
+    let batch = json!({"cmd":"apply","revision":ctx["revision"],"edits":[
+        {"op":"set-body","pos":"0","gnx":ctx["selected"]["gnx"],"body":"AI edit"}
+    ]});
+    let edited = request(&mut session, &mut ws, batch).unwrap();
+    assert_eq!(edited["changed"], true);
+    ws.auto_save_doc(id).unwrap();
+    let saved = session.execute(&mut ws, Request::Context).unwrap();
+    assert_eq!(saved["changed"], false);
+    assert_ne!(edited["revision"], saved["revision"]);
+    let mut check = Workspace::new();
+    check.open_file(file.to_str().unwrap()).unwrap();
+    assert_eq!(check.get_body_at("0"), "AI edit");
+    fs::remove_file(file).unwrap();
+}
+
+#[test]
 fn save_checks_disk_and_never_runs_hooks_or_writes_external_files() {
     let mut ws = Workspace::new();
     let mut s = Session::new(ws.new_outline(), "one".into());

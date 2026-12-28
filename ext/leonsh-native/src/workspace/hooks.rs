@@ -215,7 +215,12 @@ impl Workspace {
         true
     }
 
-    pub(super) fn save_with_hooks(&mut self, id: u32, target: String) -> Result<String, String> {
+    pub(super) fn save_with_hooks(
+        &mut self,
+        id: u32,
+        target: String,
+        expected: Option<super::FileStamp>,
+    ) -> Result<String, String> {
         let doc = self
             .docs
             .iter()
@@ -226,7 +231,7 @@ impl Workspace {
         if (local.is_empty() && self.personal.hooks.is_empty())
             || self.editing_personal_settings(doc, &target)
         {
-            return self.write_doc(id, target);
+            return self.write_doc(id, target, expected);
         }
         if !local.is_empty() && doc.trusted_hooks.as_ref() != Some(&snapshot(&target, &local)) {
             local.clear();
@@ -240,7 +245,7 @@ impl Workspace {
             .chain(&local)
             .filter(|h| h.tag == "save1")
             .try_for_each(|hook| self.invoke_hook(hook, &before));
-        let result = prepared.and_then(|_| self.write_doc(id, target.clone()));
+        let result = prepared.and_then(|_| self.write_doc(id, target.clone(), expected));
         let after = serde_json::json!({
             "tag":"save2", "fileName":target, "ok":result.is_ok(), "error":result.as_ref().err()
         });

@@ -307,7 +307,7 @@ impl Workspace {
     }
 }
 
-fn replace(path: &Path, text: &str, expected: Option<FileStamp>) -> std::io::Result<()> {
+pub(super) fn replace(path: &Path, text: &str, expected: Option<FileStamp>) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }

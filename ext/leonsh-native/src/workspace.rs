@@ -73,6 +73,7 @@ pub struct LogLineDto {
 pub struct OpenFileDto {
     pub id: u32,
     pub path: String,
+    pub has_path: bool,
     pub changed: bool,
     pub active: bool,
 }
@@ -134,6 +135,8 @@ pub struct OpenDoc {
     pub last_find_key: Option<String>,
     /// Disk mtime/size stamps for `.leo` and synced external files to detect external modifications.
     pub file_stamps: HashMap<PathBuf, FileStamp>,
+    // Ignoring a reload prompt must not authorize a later automatic overwrite.
+    ignored_stamps: HashMap<PathBuf, FileStamp>,
     /// For each external file: a hash of the text its node composed when the file was last read
     /// or written. A node whose text no longer matches has changed, whatever kind of edit it was
     /// (typing, moving, deleting, undo), and its file is written on the next save.
@@ -176,6 +179,7 @@ impl OpenDoc {
             pinned_buttons: Vec::new(),
             last_find_key: None,
             file_stamps: HashMap::new(),
+            ignored_stamps: HashMap::new(),
             file_sigs: HashMap::new(),
             later_uas: leojs::LaterUas::new(),
             read_as_json: false,
@@ -256,6 +260,12 @@ impl OpenDoc {
                 }
             }
         }
+    }
+
+    fn changed_on_disk(&self, path: &Path, on_focus: bool) -> bool {
+        let Some(previous) = self.file_stamps.get(path) else { return false };
+        let Some(current) = FileStamp::of(path) else { return !on_focus };
+        current != *previous && !(on_focus && self.ignored_stamps.get(path) == Some(&current))
     }
 
     fn effective_path(&self) -> String {
@@ -814,10 +824,37 @@ impl Workspace {
             return Err("No file path specified".to_string());
         };
 
-        self.save_with_hooks(doc_id, target)
+        self.save_with_hooks(doc_id, target, None)
     }
 
-    fn write_doc(&mut self, doc_id: u32, target: String) -> Result<String, String> {
+    /// A timer or window close must not select another tab, grant script
+    /// permissions, recreate a deleted file or overwrite an external edit.
+    pub fn auto_save_doc(&mut self, id: u32) -> Result<(), String> {
+        let doc = self.docs.iter().find(|d| d.id == id).ok_or("Outline is no longer open")?;
+        if !doc.outline.changed {
+            return Ok(());
+        }
+        let target = doc.outline.file_path.as_deref().ok_or("Choose Save As first")?;
+        let path = Path::new(target);
+        let stamp = doc.file_stamps.get(path).copied().ok_or("Check the file on disk")?;
+        if doc.changed_on_disk(path, false)
+            || atfile::external_file_targets(&doc.outline)
+                .iter()
+                .any(|(_, p)| doc.changed_on_disk(p, false))
+        {
+            return Err("A file changed on disk. Use Save to review the changes.".into());
+        }
+        if !self.pending_save_hooks(id, target).is_empty() {
+            return Err("Use Save to review local save hooks.".into());
+        }
+        self.save_with_hooks(id, target.to_owned(), Some(stamp))?;
+        if self.docs.iter().any(|d| d.id == id && d.outline.changed) {
+            return Err("A save hook made further changes. Review them before saving again.".into());
+        }
+        Ok(())
+    }
+
+    fn write_doc(&mut self, doc_id: u32, target: String, expected: Option<FileStamp>) -> Result<String, String> {
         let doc = self.docs.iter_mut().find(|d| d.id == doc_id).ok_or("Outline is no longer open")?;
         // Ensure relative @file/@clean/@edit paths resolve against the target .leo path.
         // Until the outline file itself is written the outline is still where it was: a save
@@ -888,7 +925,15 @@ impl Workspace {
                     let _ = std::fs::create_dir_all(parent);
                 }
             }
-            std::fs::write(&target, serialized).map_err(|e| format!("Failed to write {target}: {e}"))
+            if let Some(stamp) = expected {
+                // Write beside the original, recheck the stamp after running
+                // hooks and serializing, then replace the file in one step.
+                let path = std::fs::canonicalize(&target).map_err(|e| format!("Failed to access {target}: {e}"))?;
+                personal::replace(&path, &serialized, Some(stamp))
+            } else {
+                std::fs::write(&target, serialized)
+            }
+            .map_err(|e| format!("Failed to write {target}: {e}"))
         })();
         if let Err(e) = wrote {
             // The outline is not at `target`: the next plain save goes where it went before.
@@ -909,6 +954,7 @@ impl Workspace {
             .unwrap_or(&target)
             .to_string();
         doc.outline.changed = false;
+        doc.ignored_stamps.clear();
         crate::model::update_nodes(&mut doc.outline.nodes, |n| n.dirty, |n| n.dirty = false);
         let name = doc.display_name.clone();
         doc.is_personal = self.personal.matches(&target);
@@ -929,6 +975,10 @@ impl Workspace {
     /// Checks whether the active `.leo` file or any of its tracked external `@<file>` files
     /// have changed on disk since Leo last read or wrote them.
     pub fn check_external_changes(&self) -> ExternalChangesDto {
+        self.external_changes(false)
+    }
+
+    pub fn external_changes(&self, on_focus: bool) -> ExternalChangesDto {
         let Some(doc) = self.active_doc() else {
             return ExternalChangesDto {
                 leo_changed: false,
@@ -937,34 +987,22 @@ impl Workspace {
             };
         };
 
-        let mut leo_changed = false;
         let leo_path = doc.outline.file_path.clone();
-        if let Some(ref lp) = leo_path {
-            let p = PathBuf::from(lp);
-            if let (Some(prev), Some(curr)) = (doc.file_stamps.get(&p), FileStamp::of(&p)) {
-                if *prev != curr {
-                    leo_changed = true;
-                }
-            }
-        }
+        let leo_changed = leo_path.as_deref().is_some_and(|p| doc.changed_on_disk(Path::new(p), on_focus));
 
         let mut external_changed = Vec::new();
         for (pos, ext_path) in atfile::external_file_targets(&doc.outline) {
-            if let (Some(prev), Some(curr)) =
-                (doc.file_stamps.get(&ext_path), FileStamp::of(&ext_path))
-            {
-                if *prev != curr {
-                    let headline = doc
-                        .outline
-                        .node_at(&pos)
-                        .map(|n| n.headline.clone())
-                        .unwrap_or_default();
-                    external_changed.push(ChangedExternalDto {
-                        pos_id: encode_pos(&pos),
-                        headline,
-                        path: ext_path.display().to_string(),
-                    });
-                }
+            if doc.changed_on_disk(&ext_path, on_focus) {
+                let headline = doc
+                    .outline
+                    .node_at(&pos)
+                    .map(|n| n.headline.clone())
+                    .unwrap_or_default();
+                external_changed.push(ChangedExternalDto {
+                    pos_id: encode_pos(&pos),
+                    headline,
+                    path: ext_path.display().to_string(),
+                });
             }
         }
 
@@ -1026,25 +1064,21 @@ impl Workspace {
             for c in changed {
                 doc.file_sigs.remove(&PathBuf::from(c.path));
             }
+            for (path, stamp) in &mut doc.file_stamps {
+                if let Some(current) = FileStamp::of(path) {
+                    *stamp = current;
+                }
+            }
+            doc.ignored_stamps.clear();
         }
-        self.acknowledge_external_changes();
     }
 
-    /// Marks current disk stamps as acknowledged (used when the user chooses Ignore).
+    /// Suppress repeat focus prompts only. Save still checks the original stamps.
     pub fn acknowledge_external_changes(&mut self) {
-        let Some(doc) = self.active_doc_mut() else {
-            return;
-        };
-        if let Some(ref lp) = doc.outline.file_path {
-            let p = PathBuf::from(lp);
-            if let Some(st) = FileStamp::of(&p) {
-                doc.file_stamps.insert(p, st);
-            }
-        }
-        for (_, ext_path) in atfile::external_file_targets(&doc.outline) {
-            if let Some(st) = FileStamp::of(&ext_path) {
-                doc.file_stamps.insert(ext_path, st);
-            }
+        if let Some(doc) = self.active_doc_mut() {
+            doc.ignored_stamps = doc.file_stamps.keys()
+                .filter_map(|p| FileStamp::of(p).map(|s| (p.clone(), s)))
+                .collect();
         }
     }
 
@@ -1091,6 +1125,7 @@ impl Workspace {
         let mut revert_notes = Vec::new();
         if let Some(doc) = self.active_doc_mut() {
             doc.outline = parsed;
+            doc.ignored_stamps.clear();
             doc.file_stamps = stamps;
             doc.file_sigs.clear();
             doc.later_uas = later_uas;
@@ -1121,6 +1156,7 @@ impl Workspace {
             .map(|d| OpenFileDto {
                 id: d.id,
                 path: d.effective_path(),
+                has_path: d.outline.file_path.is_some(),
                 changed: d.outline.changed,
                 active: self.active_id == Some(d.id),
             })
@@ -3804,6 +3840,77 @@ mod tests {
         assert!(ws.pending_save_hooks(id, settings.to_str().unwrap()).is_empty());
         ws.save_doc(id, Some(settings.to_str().unwrap())).unwrap();
         assert_eq!(ws.logs.iter().filter(|l| l.text.starts_with("event:")).count(), 4);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn auto_save_ignores_clean_tabs_and_keeps_conflicts_for_review() {
+        let dir = scratch("autosave_conflicts");
+        let file = dir.join("notes.leo");
+        let mut ws = Workspace::new();
+        let id = ws.new_outline();
+        ws.set_body_at("0", "one".into());
+        assert!(ws.auto_save_doc(id).is_err());
+        ws.save_active(Some(file.to_str().unwrap())).unwrap();
+        let logs = ws.logs.len();
+        ws.auto_save_doc(id).unwrap();
+        assert_eq!(ws.logs.len(), logs);
+        ws.set_body_at("0", "unsaved".into());
+        std::fs::write(&file, "changed elsewhere").unwrap();
+        assert!(ws.external_changes(true).leo_changed);
+        ws.acknowledge_external_changes();
+        assert!(!ws.external_changes(true).leo_changed);
+        assert!(ws.check_external_changes().leo_changed);
+        assert!(ws.auto_save_doc(id).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "changed elsewhere");
+        std::fs::remove_file(&file).unwrap();
+        assert!(ws.auto_save_doc(id).is_err());
+        assert!(!file.exists());
+        assert!(ws.active_doc().unwrap().outline.changed);
+        assert_eq!(ws.get_body_at("0"), "unsaved");
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn auto_save_respects_hook_consent_and_preserves_the_active_tab() {
+        let dir = scratch("autosave_hooks");
+        let path = dir.join("test.leo").to_string_lossy().into_owned();
+        let mut ws = Workspace::new();
+        let id = ws.new_outline();
+        ws.save_active(Some(&path)).unwrap();
+        with_save_hooks(&mut ws.active_doc_mut().unwrap().outline, "p.b = 'before'", "p.b = 'after'");
+        let other = ws.new_outline();
+        let original = std::fs::read(&path).unwrap();
+        assert!(ws.auto_save_doc(id).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert!(ws.decide_save_hooks(id, &path, ws.pending_save_hooks(id, &path), true));
+        // The write succeeded, but save2 left an edit that must not be discarded on close.
+        assert!(ws.auto_save_doc(id).unwrap_err().contains("further changes"));
+        assert_eq!(ws.active_id, Some(other));
+        let saved = xml::parse_leo_xml(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved.node_at(&[0]).unwrap().body, "before");
+        ws.switch_file(id);
+        assert_eq!(ws.get_body_at("0"), "after");
+        assert!(ws.active_doc().unwrap().outline.changed);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn auto_save_checks_external_files_even_on_a_background_tab() {
+        let (mut ws, dir, leo) = outline_with_file("autosave_atfile", "a.py", "@others\n", ("code", "a = 1\n"));
+        let id = ws.active_id.unwrap();
+        ws.set_body_at("0/0", "a = 2\n".into());
+        ws.auto_save_doc(id).unwrap();
+        let external = dir.join("a.py");
+        assert!(std::fs::read_to_string(&external).unwrap().contains("a = 2"));
+        let saved = std::fs::read(&leo).unwrap();
+        ws.set_body_at("0/0", "a = 3\n".into());
+        let other = ws.new_outline();
+        std::fs::write(&external, "outside change").unwrap();
+        assert!(ws.auto_save_doc(id).is_err());
+        assert_eq!(ws.active_id, Some(other));
+        assert_eq!(std::fs::read(&leo).unwrap(), saved);
+        assert_eq!(std::fs::read_to_string(external).unwrap(), "outside change");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

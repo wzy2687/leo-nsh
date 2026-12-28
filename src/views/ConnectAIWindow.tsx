@@ -47,7 +47,7 @@ function Setup() {
             </Text>
           </View>
           <Text class="text-sm text-muted-foreground">
-            Local tools under your account can use the LeoNSH CLI to read and edit the active outline, including unsaved changes. Access follows the active tab and resumes after restart. Turn it off with Disconnect AI in the status bar.
+            Local tools under your account can read and edit the active outline, including unsaved changes. Edits to existing files auto-save after 5 seconds or on close and can trigger trusted hooks and external writes. Access follows the active tab and resumes after restart. Choose Disconnect AI in the status bar to turn it off.
           </Text>
         </View>
         <View class="gap-2">

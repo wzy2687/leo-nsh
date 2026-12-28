@@ -14,6 +14,7 @@ export interface TreeNodeDto {
 export interface OpenFileDto {
   id: number;
   path: string;
+  hasPath: boolean;
   changed: boolean;
   active: boolean;
 }

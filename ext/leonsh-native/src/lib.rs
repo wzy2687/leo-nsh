@@ -554,8 +554,8 @@ impl LeoEngine {
     }
 
     /// Checks whether the active `.leo` file or any synced `@<file>` changed externally on disk; returns JSON `ExternalChangesDto`.
-    pub fn check_external_changes_json(&self) -> String {
-        serde_json::to_string(&self.ws.check_external_changes())
+    pub fn check_external_changes_json(&self, on_focus: bool) -> String {
+        serde_json::to_string(&self.ws.external_changes(on_focus))
             .unwrap_or_else(|_| r#"{"leoChanged":false,"leoPath":null,"externalChanged":[]}"#.to_string())
     }
 
@@ -578,6 +578,11 @@ impl LeoEngine {
     /// The user chose Overwrite: the next save writes the outline over the files that changed outside.
     pub fn overwrite_external_changes(&mut self) {
         self.ws.overwrite_external_changes();
+    }
+
+    /// Saves a changed file in place without switching tabs. Returns an error if the user must intervene.
+    pub fn auto_save_file(&mut self, id: u32) -> String {
+        self.ws.auto_save_doc(id).err().unwrap_or_default()
     }
 
     /// Restores recent file paths from persisted client storage (JSON array of path strings).

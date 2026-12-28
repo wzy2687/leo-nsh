@@ -22,7 +22,7 @@ Choose **Help → Connect AI… → Enable & Copy Prompt** once and paste the pr
 
 Automatic access is off by default. Enabling it lets local processes with access to the session credentials read and edit the active outline, including unsaved changes. LeoNSH remembers your choice locally and opens a fresh session when you switch outlines or restart. **Disconnect AI** in the status bar stops sharing and disables automatic access. For temporary access to just one outline, use `connect-ai` in the Minibuffer with automatic access off.
 
-Each edit batch is one **Outline → Undo** step. Edits stay in memory until saved. Online commands work only on the active outline. Use the editor to save outlines with external files, save hooks or personal settings.
+Each edit batch is one **Outline → Undo** step. Online commands work only on the active outline. Edits made with `apply` follow the same automatic save rules as typing. If you want to review a proposal before it reaches disk, ask the assistant to show a plan before calling `apply`.
 
 ## Architecture
 
@@ -56,6 +56,12 @@ Drag a node tab to the left, right, top or bottom edge of an editor to split it.
 On desktop, keep at least one tab in the main window. Drag another tab outside the window or right-click it and choose **Float in New Window**. Use **Return to Main Window** or close the floating window to put it back. Direct drag between windows is unavailable.
 
 Click an editor to make its node current for the outline and Preview. Closing a node tab leaves its edits in the outline. Saving writes the changes from all groups and floating editors.
+
+## Automatic saving
+
+LeoNSH saves each modified outline to its existing path five seconds after the first unsaved edit, including AI edits. Continued typing and switching between files leave that deadline in place. Closing a file tab, closing the main window or quitting flushes pending changes immediately. New outlines and built-in examples need a destination. Use **Save As** or choose where to save when closing.
+
+Automatic saves run trusted save hooks and update external files just like Save. If a file changed on disk, a hook needs approval or a write fails, the outline stays open for review. See **Log** and use **Save** to resolve the issue. A hook that edits the outline after saving also pauses automatic saves to prevent a loop.
 
 ## Live Markdown preview in a browser
 

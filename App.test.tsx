@@ -1079,7 +1079,84 @@ test("rename: a headline that is being typed is kept when something else is done
   expect(app.count("id:outline-tree >> text:Second Title")).toBe(2);
 });
 
-test("close: outlines that are not saved are asked about before the window or the app goes", async () => {
+test("auto-save: after five seconds two dirty files save without switching tabs or losing text", async () => {
+  const app = await openMac();
+  const dir = "target/ui-autosave-" + Date.now();
+  const command = (cmd: string) => app.type("id:minibuffer-input", cmd + "\n");
+  await app.press("id:btn-new");
+  await command("save-as " + dir + "/one.leo");
+  await app.waitFor("text:saved: one.leo");
+  const start = Date.now();
+  await app.type("id:body-editor", "first draft");
+  await app.press("id:btn-new");
+  await command("save-as " + dir + "/two.leojs");
+  await app.waitFor("text:saved: two.leojs");
+  await app.type("id:body-editor", "second draft");
+  expect(app.texts()).toContain("Modified");
+  await app.waitUntil(() => !app.texts().includes("Modified"), { timeout: 9000 });
+  expect(Date.now() - start >= 4800).toBe(true);
+  expect(app.value("id:body-editor")).toBe("second draft");
+  expect(app.count("text:saved: one.leo")).toBe(2);
+  expect(app.count("text:saved: two.leojs")).toBe(2);
+  expect(app.dialogs().length).toBe(0);
+  const reopened = await openMac();
+  await reopened.type("id:minibuffer-input", "open " + dir + "/one.leo\n");
+  expect(reopened.value("id:body-editor")).toBe("first draft");
+  await reopened.type("id:minibuffer-input", "open " + dir + "/two.leojs\n");
+  expect(reopened.value("id:body-editor")).toBe("second draft");
+}, 18000);
+
+test("auto-save: closing the main window immediately saves background edits and the current headline", async () => {
+  const app = await openMac();
+  const dir = "target/ui-close-save-" + Date.now();
+  const command = (cmd: string) => app.type("id:minibuffer-input", cmd + "\n");
+  await app.press("id:btn-new");
+  await command("save-as " + dir + "/one.leo");
+  await app.type("id:body-editor", "in background");
+  await app.press("id:btn-new");
+  await command("save-as " + dir + "/two.leo");
+  await app.keyboard.press("f2");
+  await app.type("id:inline-headline-input", "Unsubmitted title");
+  app.onDialog(() => "Cancel");
+  await app.window("main").pressClose();
+  await app.waitUntil(() => app.window("main").state() === null);
+  expect(app.dialogs().length).toBe(0);
+  const reopened = await openMac();
+  await reopened.type("id:minibuffer-input", "open " + dir + "/one.leo\n");
+  expect(reopened.value("id:body-editor")).toBe("in background");
+  await reopened.type("id:minibuffer-input", "open " + dir + "/two.leo\n");
+  expect(reopened.texts()).toContain("Unsubmitted title");
+});
+
+test("auto-save: closing a file tab saves immediately, but Cancel keeps conflicting edits open", async () => {
+  const app = await openMac();
+  const path = "target/ui-tab-save-" + Date.now() + "/mine.leo";
+  await app.press("id:btn-new");
+  await app.type("id:minibuffer-input", "save-as " + path + "\n");
+  await app.type("id:body-editor", "in a file tab");
+  await app.keyboard.press("mod+w");
+  await app.waitUntil(() => !app.texts().includes("mine.leo"));
+  expect(app.dialogs().length).toBe(0);
+  await app.type("id:minibuffer-input", "open " + path + "\n");
+  expect(app.value("id:body-editor")).toBe("in a file tab");
+  const other = await openMac();
+  await other.type("id:minibuffer-input", "open " + path + "\n");
+  await other.type("id:body-editor", "from another window");
+  await other.keyboard.press("mod+s");
+  await other.waitFor("text:saved: mine.leo");
+  await app.type("id:body-editor", "local changes");
+  app.onDialog(() => "Cancel");
+  await app.window("main").pressClose();
+  await app.waitUntil(() => app.dialogs().length === 1);
+  expect(app.window("main").state()).not.toBeNull();
+  expect(app.value("id:body-editor")).toContain("local changes");
+  expect(app.texts()).toContain("Modified");
+  const check = await openMac();
+  await check.type("id:minibuffer-input", "open " + path + "\n");
+  expect(check.value("id:body-editor")).toContain("from another window");
+});
+
+test("close: untitled outlines are asked about before the window or the app goes", async () => {
   const app = await openMac();
   await app.press("id:btn-insert");
   await app.type("id:inline-headline-input", "Unsaved Work\n");

@@ -10,6 +10,7 @@ export function App() {
   store.followSettings();
   installAppMenu();
   cleanup(() => store.stopAISession());
+  cleanup(() => store.stopAutoSaves());
   const title = computed(() => {
     const path = store.fileName();
     const name = path ? displayName(path) : "LeoNSH";
@@ -17,8 +18,7 @@ export function App() {
     return `${name}${dirty} — LeoNSH`;
   });
 
-  // Outlines with changes that are not saved are asked about before the app goes: when it is
-  // told to quit (also by the system, at logout or shutdown), and when its window is closed.
+  // Both Quit (including logout) and the close button flush pending saves.
   let main: WindowRef | undefined;
   cleanup(
     Application.on("quitRequest", async () => {
