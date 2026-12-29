@@ -37,6 +37,23 @@ fn post_click(url: &str, id: usize, origin: Option<&str>) -> String {
 }
 
 #[test]
+fn both_preview_pages_serve_the_app_icon_without_an_example_outline() {
+    use std::io::Read;
+    let mut engine = LeoEngine::new();
+    engine.new_outline();
+    for kind in [PreviewKind::Markdown, PreviewKind::MindMap] {
+        let url = engine.start_preview(kind);
+        let mut html = String::new();
+        request_page(&url, "", None).read_to_string(&mut html).unwrap();
+        assert!(html.contains(r#"<link rel="icon" type="image/png" href="app-icon.png">"#));
+        let mut response = Vec::new();
+        request_page(&url, "app-icon.png", None).read_to_end(&mut response).unwrap();
+        assert!(response.starts_with(b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\n"));
+        assert!(response.ends_with(include_bytes!("../../../../assets/app-icon.png")));
+    }
+}
+
+#[test]
 fn preview_click_reveals_the_exact_clone_in_the_pinned_file() {
     check_clone_click(PreviewKind::MindMap, "<< Topic >>");
     check_clone_click(PreviewKind::Markdown, "Topic");

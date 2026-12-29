@@ -492,6 +492,7 @@ async fn write(socket: &mut TcpStream, text: &str) -> io::Result<()> {
 }
 
 const NOT_FOUND: &str = "HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n";
+const APP_ICON: &[u8] = include_bytes!("../../../assets/app-icon.png");
 
 async fn respond(
     mut socket: TcpStream,
@@ -523,6 +524,7 @@ async fn respond(
             ("text/html", include_bytes!("browser_preview/mindmap.html"), false)
         }
         Some("") => ("text/html", include_bytes!("browser_preview.html"), false),
+        Some("app-icon.png") => ("image/png", APP_ICON, false),
         Some("content.js") => (
             "text/javascript",
             include_bytes!("browser_preview/content.js"),
@@ -598,7 +600,7 @@ async fn respond(
             };
             // The built-in outline has no directory on disk. Once saved, use normal @path resolution.
             if server.example && base == Path::new("../assets") && url == "app-icon.png" {
-                ("image/png", include_bytes!("../../../assets/app-icon.png"), false)
+                ("image/png", APP_ICON, false)
             } else {
                 let Some((mime, data)) =
                     tokio::task::spawn_blocking(move || images::read(&base, &url)).await?
