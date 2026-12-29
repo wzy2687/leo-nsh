@@ -53,6 +53,9 @@ impl Inputs {
 impl Client {
     fn comparison(&self, token: &str, path: &str) -> Result<(Record, Inputs)> {
         path_key(path)?;
+        if !self.binding.scope.allows(path) || files::binary(path) {
+            return Err("not a synced text file".into());
+        }
         let record = load(&self.db, path)?;
         if record.problem.is_none() || record.pending.is_some() || record.scan_problem.is_some() {
             return Err("sync again before comparing".into());
@@ -61,7 +64,9 @@ impl Client {
             return Err("local file changed; sync and review again".into());
         }
         let remote = Remote::new(&self.binding.server, token)?;
-        let head = index(remote.manifest(&self.binding.identity)?)?.remove(path).ok_or("no remote file")?;
+        let head = index(remote.manifest(&self.binding.identity)?, &self.binding.scope)?
+            .remove(path)
+            .ok_or("no remote file")?;
         if self.tracked_elsewhere(&head, path)?
             || record.base.as_ref().is_some_and(|b| b.file_id != head.file_id || b.revision > head.revision)
         {
@@ -70,12 +75,15 @@ impl Client {
         let read = |d: &String| -> Result<String> { Ok(String::from_utf8(snapshot(&self.db, d)?)?) };
         let base = record.base.as_ref().and_then(|b| b.digest.as_ref()).map(read).transpose()?;
         let local = record.local.as_ref().map(read).transpose()?;
-        if let Some(text) = &local {
+        let standalone = head.batch.is_none() && path.to_ascii_lowercase().ends_with(".leo");
+        if standalone && let Some(text) = &local {
             validate(text.as_bytes(), Version::Local)?;
         }
         let theirs = if head.digest.is_some() {
             let data = remote.download(&head)?;
-            validate(&data, Version::Remote)?;
+            if standalone {
+                validate(&data, Version::Remote)?;
+            }
             cache(&self.db, &data)?;
             Some(String::from_utf8(data)?)
         } else {
@@ -86,10 +94,14 @@ impl Client {
 
     pub(super) fn review(&self, token: &str, path: &str) -> Result<Value> {
         let (record, inputs) = self.comparison(token, path)?;
-        let (mut fields, reason) = inputs.fields()?;
+        let (mut fields, reason) = if inputs.head.batch.is_some() || !path.to_ascii_lowercase().ends_with(".leo") {
+            (vec![], json!(record.problem))
+        } else {
+            inputs.fields()?
+        };
         let whole = fields.is_empty();
         if whole {
-            fields.push(json!({"gnx":"", "label":path, "field":"XML",
+            fields.push(json!({"gnx":"", "label":path, "field":"File",
                 "base":inputs.base, "local":inputs.local, "remote":inputs.remote}));
         }
         Ok(json!({"path":path, "revision":inputs.head.revision, "device":inputs.head.device_id,
@@ -103,7 +115,7 @@ impl Client {
         token: &str,
         path: &str,
         choice: Resolution,
-        cancel: &desktop::Cancellation,
+        plan: &mut desktop::Plan,
     ) -> Result<Option<String>> {
         let (mut record, inputs) = self.comparison(token, path)?;
         if record.local != choice.local_digest
@@ -117,7 +129,8 @@ impl Client {
             "local" => inputs.local,
             "remote" => inputs.remote,
             "both" if inputs.remote.is_some() && inputs.local.is_some() => {
-                let copy = format!("{} (local {}).leo", &path[..path.len() - 4], Uuid::new_v4().simple());
+                let (stem, ext) = path.rsplit_once('.').ok_or("missing extension")?;
+                let copy = format!("{stem} (local {}).{ext}", Uuid::new_v4().simple());
                 path_key(&copy)?;
                 duplicate = Some(copy);
                 inputs.remote
@@ -134,6 +147,24 @@ impl Client {
             ),
             _ => return Err("unknown resolution".into()),
         };
+        if inputs.head.batch.is_some() || !path.to_ascii_lowercase().ends_with(".leo") {
+            let remote = Remote::new(&self.binding.server, token)?;
+            let heads = index(remote.manifest(&self.binding.identity)?, &self.binding.scope)?;
+            if heads.get(path) != Some(&inputs.head) {
+                return Err("remote changed; compare again".into());
+            }
+            let mut rows = BTreeMap::new();
+            for member in remote.group(inputs.head.revision)? {
+                let p = member.path.clone();
+                if heads.get(&p) != Some(&member) || plan.protected(&p) {
+                    return Err("save and sync the entire group first".into());
+                }
+                rows.insert(p.clone(), load(&self.db, &p)?);
+            }
+            rows.get_mut(path).ok_or("missing group member")?.keep_copy = duplicate.clone();
+            self.reconcile_group(&remote, &heads, rows, Some(plan), Some((path, data.as_deref().map(str::as_bytes))))?;
+            return Ok(duplicate);
+        }
         let digest = if let Some(bytes) = data.as_deref().map(str::as_bytes) {
             files::check_size(bytes.len() as u64)?;
             validate(bytes, Version::Result)?;
@@ -144,7 +175,7 @@ impl Client {
         if files::digest(&self.binding.root, path)? != record.local {
             return Err("edited while reviewing; sync again".into());
         }
-        cancel.check()?;
+        plan.cancel.check()?;
         let head = inputs.head;
         let before = record.local.clone();
         if digest == head.digest {
@@ -166,6 +197,7 @@ impl Client {
         }
         record.problem = None;
         save(&self.db, path, &record)?;
+        plan.ready.push(path.into());
         Ok(duplicate)
     }
 }

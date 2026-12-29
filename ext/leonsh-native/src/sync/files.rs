@@ -1,6 +1,6 @@
 //! Disk access is confined to the selected root. A scan failure is never
 //! interpreted as the deletion of a subtree.
-use super::Result;
+use super::{Result, Scope};
 use leo_sync_protocol::{MAX_BYTES, hash, path_key};
 use std::{
     collections::BTreeSet,
@@ -10,14 +10,83 @@ use std::{
 };
 use uuid::Uuid;
 
-pub(super) fn eligible(path: &str) -> bool {
+pub(super) fn outline(path: &str) -> bool {
+    matches!(extension(path).as_str(), "leo" | "leojs")
+}
+
+fn extension(path: &str) -> String {
+    path.rsplit_once('.').map_or(String::new(), |(_, s)| s.to_ascii_lowercase())
+}
+
+pub(super) fn binary(path: &str) -> bool {
+    matches!(
+        extension(path).as_str(),
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "webp"
+            | "gif"
+            | "bmp"
+            | "svg"
+            | "ico"
+            | "avif"
+            | "tif"
+            | "tiff"
+            | "pdf"
+            | "docx"
+            | "xlsx"
+            | "pptx"
+            | "zip"
+            | "mp3"
+            | "mp4"
+            | "wav"
+            | "webm"
+            | "bin"
+    )
+}
+
+pub(super) fn supported(path: &str) -> bool {
+    if path.split('/').any(|p| p.starts_with(['.', '~']) || p.ends_with('~')) {
+        return false;
+    }
     let name = path.rsplit('/').next().unwrap().to_ascii_lowercase();
-    name.ends_with(".leo")
-        && !name.starts_with('~')
-        && name != "mysettings.leo"
-        && name != ".leo"
-        && !name.starts_with(".#")
-        && !name.starts_with(".~")
+    if matches!(name.as_str(), "mysettings.leo" | "myleosettings.leo" | "mysettings.leojs" | "myleosettings.leojs") {
+        return false;
+    }
+    outline(path)
+        || binary(path)
+        || matches!(
+            extension(path).as_str(),
+            "md" | "markdown"
+                | "txt"
+                | "rst"
+                | "org"
+                | "csv"
+                | "py"
+                | "rs"
+                | "go"
+                | "js"
+                | "ts"
+                | "jsx"
+                | "tsx"
+                | "java"
+                | "c"
+                | "cc"
+                | "cpp"
+                | "cxx"
+                | "h"
+                | "hpp"
+                | "cs"
+                | "html"
+                | "css"
+                | "sql"
+                | "lua"
+                | "rb"
+                | "sh"
+                | "swift"
+                | "kt"
+                | "tex"
+        )
 }
 
 fn check_link(m: &fs::Metadata) -> Result<()> {
@@ -34,7 +103,7 @@ fn check_link(m: &fs::Metadata) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn list(root: &Path) -> Result<BTreeSet<String>> {
+pub(super) fn list(root: &Path, scope: &Scope) -> Result<BTreeSet<String>> {
     if root.canonicalize()? != root || !root.is_dir() {
         return Err("workspace unavailable or redirected".into());
     }
@@ -45,13 +114,13 @@ pub(super) fn list(root: &Path) -> Result<BTreeSet<String>> {
         for entry in fs::read_dir(root.join(&prefix))? {
             let entry = entry?;
             let name = entry.file_name().into_string().map_err(|_| "non-UTF-8 filename")?;
-            if name.eq_ignore_ascii_case(".git") {
+            if name.starts_with(['.', '~']) || scope.excluded(&format!("{prefix}{name}")) {
                 continue;
             }
             let path = format!("{prefix}{name}");
             let m = fs::symlink_metadata(entry.path())?;
             check_link(&m)?;
-            if !m.is_dir() && !eligible(&path) {
+            if !m.is_dir() && !scope.allows(&path) {
                 continue;
             }
             let key = path_key(&path)?;
@@ -72,7 +141,7 @@ pub(super) fn list(root: &Path) -> Result<BTreeSet<String>> {
 
 fn target(root: &Path, name: &str, create_dirs: bool) -> Result<PathBuf> {
     path_key(name)?;
-    if !eligible(name) || root.canonicalize()? != root {
+    if !supported(name) || root.canonicalize()? != root {
         return Err("invalid target or root".into());
     }
     let mut path = root.to_owned();

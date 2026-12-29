@@ -5,12 +5,17 @@ use quick_xml::{Reader, events::Event};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub(super) fn read(source: &str, version: Version) -> Result<Outline, MergeError> {
+    let outline = raw(source, version)?;
+    check_dependencies(&outline, version)?;
+    Ok(outline)
+}
+
+pub(super) fn raw(source: &str, version: Version) -> Result<Outline, MergeError> {
     let source = source.strip_prefix('\u{feff}').unwrap_or(source);
     let invalid = |message| MergeError::InvalidXml { version, message };
     check_xml(source).map_err(invalid)?;
     let outline = xml::parse_leo_xml(source).map_err(invalid)?;
     structure::validate(&outline).map_err(|e| invalid(format!("{e:?}")))?;
-    check_dependencies(&outline, version)?;
     Ok(outline)
 }
 

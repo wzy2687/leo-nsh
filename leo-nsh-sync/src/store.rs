@@ -25,9 +25,11 @@ pub struct Store(Connection);
 #[cfg(test)]
 mod tests;
 
-const COLUMNS: &str = "v.rev,v.file,v.path,v.digest,v.size,v.device,v.request,v.created";
+const COLUMNS: &str = "v.rev,v.file,v.path,v.digest,v.size,v.device,v.request,v.created,
+    (SELECT batch FROM batches WHERE rev=v.rev)";
 fn revision(row: &rusqlite::Row) -> rusqlite::Result<Revision> {
     Ok(Revision {
+        batch: row.get(8)?,
         revision: row.get(0)?,
         file_id: row.get(1)?,
         path: row.get(2)?,
@@ -48,7 +50,7 @@ impl Store {
         let db = Connection::open(path)?;
         db.busy_timeout(Duration::from_secs(5))?;
         db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
-        if init {
+        if init || !db.table_exists(None, "batches")? {
             db.execute_batch(include_str!("schema.sql"))?;
         }
         Ok(Self(db))
@@ -141,10 +143,78 @@ impl Store {
     }
 
     pub fn commit(&mut self, identity: Identity, c: Commit) -> Result<Revision> {
+        let tx = self.0.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (rev, fresh) = Self::append(&tx, &identity, c, None)?;
+        if !fresh && rev.batch.is_some() {
+            return Err(Error::Conflict("group_required", rev.revision));
+        }
+        tx.commit()?;
+        Ok(rev)
+    }
+
+    pub fn group(&self, identity: Identity, rev: i64) -> Result<Vec<Revision>> {
+        let mut stmt = self.0.prepare(&format!(
+            "SELECT {COLUMNS} FROM versions v WHERE v.workspace=?1 AND
+            (v.rev=?2 OR v.rev IN (SELECT rev FROM batches WHERE batch=(SELECT batch FROM batches WHERE rev=?2)))
+            ORDER BY v.rev"
+        ))?;
+        let rows =
+            stmt.query_map(params![identity.workspace_id, rev], revision)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        if rows.is_empty() {
+            return Err(Error::NotFound);
+        }
+        Ok(rows)
+    }
+
+    pub fn batch(&mut self, identity: Identity, items: Vec<Commit>) -> Result<Vec<Revision>> {
+        use leo_sync_protocol::{MAX_GROUP, MAX_MEMBERS};
+        use std::collections::HashSet;
+        let ids: HashSet<_> = items.iter().map(|c| c.file_id).collect();
+        if items.is_empty() || items.len() > MAX_MEMBERS || items.len() != ids.len() {
+            return Err(Error::Invalid("invalid group membership"));
+        }
+        let tx = self.0.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut results = Vec::with_capacity(items.len());
+        let mut fresh = None;
+        let mut size = 0;
+        for c in items {
+            let (mut r, new) = Self::append(&tx, &identity, c, Some(&ids))?;
+            if *fresh.get_or_insert(new) != new {
+                return Err(Error::Conflict("mixed_replay", r.revision));
+            }
+            size += r.size;
+            if size > MAX_GROUP as u64 {
+                return Err(Error::Invalid("group too large"));
+            }
+            let first = results.first().map_or(r.revision, |v: &Revision| v.revision);
+            if new && ids.len() > 1 {
+                tx.execute("INSERT INTO batches(rev,batch) VALUES(?1,?2)", params![r.revision, first])?;
+                r.batch = Some(first);
+            } else if !new && r.batch != (ids.len() > 1).then_some(first) {
+                return Err(Error::Conflict("mixed_replay", r.revision));
+            }
+            results.push(r);
+        }
+        if fresh == Some(false) && results[0].batch.is_some() {
+            let count: usize =
+                tx.query_row("SELECT count(*) FROM batches WHERE batch=?1", [results[0].revision], |r| r.get(0))?;
+            if count != results.len() {
+                return Err(Error::Conflict("incomplete_replay", results[0].revision));
+            }
+        }
+        tx.commit()?;
+        Ok(results)
+    }
+
+    fn append(
+        tx: &Connection,
+        identity: &Identity,
+        c: Commit,
+        members: Option<&std::collections::HashSet<Uuid>>,
+    ) -> Result<(Revision, bool)> {
         let content = c.verify().map_err(Error::Invalid)?;
         let key = path_key(&c.path).map_err(Error::Invalid)?;
         let ws = identity.workspace_id;
-        let tx = self.0.transaction_with_behavior(TransactionBehavior::Immediate)?;
         // Check receipts before the version comparison: the original reply
         // may have been lost and other devices may have committed since.
         let receipt = tx
@@ -154,14 +224,14 @@ impl Store {
             WHERE workspace=?1 AND device=?2 AND request=?3"
                 ),
                 params![ws, identity.device_id, c.request_id],
-                |r| Ok((revision(r)?, r.get::<_, i64>(8)?)),
+                |r| Ok((revision(r)?, r.get::<_, i64>(9)?)),
             )
             .optional()?;
         if let Some((prev, expected)) = receipt {
             if prev.file_id != c.file_id || prev.path != c.path || prev.digest != c.digest || expected != c.expected {
                 return Err(Error::Conflict("request_id_reused", prev.revision));
             }
-            return Ok(prev);
+            return Ok((prev, false));
         }
         let current = tx
             .query_row(
@@ -178,7 +248,17 @@ impl Store {
             return Err(Error::Conflict("stale_revision", actual));
         }
         if let Some(head) = current.as_ref() {
-            if c.delete && (head.digest.is_none() || head.path != c.path) {
+            if let Some(batch) = head.batch {
+                let mut q =
+                    tx.prepare("SELECT file FROM versions JOIN batches USING(rev) WHERE batch=?1 AND workspace=?2")?;
+                for id in q.query_map(params![batch, ws], |r| r.get::<_, Uuid>(0))? {
+                    let id = id?;
+                    if !members.is_some_and(|set| set.contains(&id)) {
+                        return Err(Error::Conflict("group_required", actual));
+                    }
+                }
+            }
+            if c.delete && (head.path != c.path || (head.digest.is_none() && head.batch.is_none())) {
                 return Err(Error::Conflict("invalid_delete", actual));
             }
         }
@@ -216,7 +296,6 @@ impl Store {
             params![ws, c.file_id, key, rev],
         )?;
         let result = tx.query_row(&format!("SELECT {COLUMNS} FROM versions v WHERE rev=?1"), [rev], revision)?;
-        tx.commit()?;
-        Ok(result)
+        Ok((result, true))
     }
 }

@@ -28,6 +28,11 @@ CREATE TABLE IF NOT EXISTS versions (
 );
 CREATE INDEX IF NOT EXISTS file_history ON versions(workspace,file,rev);
 CREATE INDEX IF NOT EXISTS changes ON versions(workspace,rev);
+CREATE TABLE IF NOT EXISTS batches (
+    rev INTEGER PRIMARY KEY REFERENCES versions(rev),
+    batch INTEGER NOT NULL REFERENCES versions(rev)
+);
+CREATE INDEX IF NOT EXISTS batch_history ON batches(batch);
 CREATE TABLE IF NOT EXISTS heads (
     workspace BLOB NOT NULL REFERENCES workspaces(id),
     file BLOB NOT NULL,

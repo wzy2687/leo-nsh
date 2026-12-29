@@ -7,6 +7,8 @@ use uuid::Uuid;
 
 pub const MAX_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_REQUEST: usize = MAX_BYTES * 4 / 3 + 16 * 1024;
+pub const MAX_GROUP: usize = 64 * 1024 * 1024;
+pub const MAX_MEMBERS: usize = 256;
 
 pub fn hash(data: &[u8]) -> String {
     use std::fmt::Write;
@@ -49,6 +51,9 @@ pub struct Identity {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Revision {
+    /// First revision of this atomic group. Older and independent files omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch: Option<i64>,
     pub revision: i64,
     pub file_id: Uuid,
     pub path: String,

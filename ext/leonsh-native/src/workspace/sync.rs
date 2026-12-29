@@ -25,28 +25,53 @@ impl Workspace {
         busy: bool,
         install: impl FnOnce() -> crate::sync::Result<()>,
     ) -> crate::sync::Result<Vec<u32>> {
-        let target = absolute(path);
-        if self.sync_blocked(busy).contains(&target) {
+        let name = path.file_name().and_then(|s| s.to_str()).ok_or("invalid file name")?;
+        self.apply_sync_group(
+            path.parent().ok_or("missing parent")?,
+            &[(name.to_owned(), bytes.map(Vec::from))].into(),
+            busy,
+            install,
+        )
+    }
+
+    pub(crate) fn apply_sync_group(
+        &mut self,
+        root: &Path,
+        group: &crate::sync::content::Payload,
+        busy: bool,
+        install: impl FnOnce() -> crate::sync::Result<()>,
+    ) -> crate::sync::Result<Vec<u32>> {
+        let targets: HashMap<_, _> = group.keys().map(|p| (absolute(&root.join(p)), p)).collect();
+        if self.sync_blocked(busy).iter().any(|p| targets.contains_key(p)) {
             return Err("waiting for local edits to be saved".into());
         }
         let mut updates = Vec::new();
         for doc in &self.docs {
             let Some(file) = doc.outline.file_path.as_deref().map(Path::new) else { continue };
-            if absolute(file) != target {
+            let Some(&name) = targets.get(&absolute(file)) else {
+                if doc.file_stamps.keys().any(|f| targets.contains_key(&absolute(f))) {
+                    return Err("source belongs to another open outline".into());
+                }
                 continue;
-            }
-            if doc.file_stamps.get(file).copied() != FileStamp::of(file) {
+            };
+            if doc.file_stamps.get(file).copied() != FileStamp::of(file)
+                || doc
+                    .file_stamps
+                    .iter()
+                    .any(|(p, s)| targets.contains_key(&absolute(p)) && FileStamp::of(p).as_ref() != Some(s))
+            {
                 return Err("open file changed on disk; review it first".into());
             }
-            let next = if let Some(bytes) = bytes {
-                let src = std::str::from_utf8(bytes)?.trim_start_matches('\u{feff}');
-                let mut outline = xml::parse_leo_xml(src)?;
+            let next = if let Some(bytes) = &group[name] {
+                let (mut outline, later, json) = crate::sync::content::hydrate(name, bytes, group)?;
                 self.dress(&mut outline);
                 outline.file_path.clone_from(&doc.outline.file_path);
                 outline.restore_sync_view(&doc.outline);
                 outline.changed = false;
                 crate::model::update_nodes(&mut outline.nodes, |n| n.dirty, |n| n.dirty = false);
                 let mut clean = OpenDoc::new(doc.id, doc.display_name.clone(), outline);
+                clean.later_uas = later;
+                clean.read_as_json = json;
                 clean.pinned_buttons =
                     doc.pinned_buttons.iter().filter(|(_, g)| clean.outline.nodes.contains_key(g)).cloned().collect();
                 Some(clean)
@@ -63,6 +88,12 @@ impl Workspace {
                 if let Some(stamp) = FileStamp::of(&file) {
                     doc.file_stamps.insert(file, stamp);
                 }
+                for (_, source) in atfile::external_file_targets(&doc.outline) {
+                    if let Some(stamp) = FileStamp::of(&source) {
+                        doc.file_stamps.insert(source, stamp);
+                    }
+                }
+                doc.remember_file_texts(None);
                 *self.docs.iter_mut().find(|d| d.id == id).unwrap() = doc;
             } else {
                 self.close_file(id);

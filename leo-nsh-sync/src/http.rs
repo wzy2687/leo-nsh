@@ -78,8 +78,13 @@ pub fn router(db: Store) -> Router {
         .route("/v1/history/{file}", get(history))
         .route("/v1/revisions/{revision}", get(download))
         .route("/v1/commit", post(commit))
+        .route("/v1/groups/{revision}", get(group))
         .route("/v1/events", get(events))
         .layer(DefaultBodyLimit::max(MAX_REQUEST))
+        .route(
+            "/v1/batch",
+            post(batch).layer(DefaultBodyLimit::max(leo_sync_protocol::MAX_GROUP * 4 / 3 + 1024 * 1024)),
+        )
         .layer(axum::middleware::map_response(|mut r: Response| async move {
             r.headers_mut().insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
             r
@@ -103,6 +108,20 @@ async fn commit(State(app): State<App>, headers: HeaderMap, Json(c): Json<Commit
     let rev = app.call(credential(&headers)?, move |s, id| s.commit(id, c)).await?;
     app.wake.send_replace(());
     Ok(Json(rev))
+}
+
+async fn group(State(app): State<App>, headers: HeaderMap, Path(rev): Path<i64>) -> Result<impl IntoResponse> {
+    app.call(credential(&headers)?, move |s, id| s.group(id, rev).map(Json)).await
+}
+
+async fn batch(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(items): Json<Vec<Commit>>,
+) -> Result<impl IntoResponse> {
+    let revisions = app.call(credential(&headers)?, move |s, id| s.batch(id, items)).await?;
+    app.wake.send_replace(());
+    Ok(Json(revisions))
 }
 
 /// Notifications are hints, not a durable change log. Subscribe before the

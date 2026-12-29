@@ -95,6 +95,43 @@ impl Remote {
         }
         Ok(data)
     }
+    pub fn history(&self, id: uuid::Uuid) -> Result<Vec<Revision>> {
+        Ok(serde_json::from_slice(&self.get(&format!("history/{id}"))?)?)
+    }
+    pub fn group(&self, rev: i64) -> Result<Vec<Revision>> {
+        Ok(serde_json::from_slice(&self.get(&format!("groups/{rev}"))?)?)
+    }
+    pub fn batch(&self, items: &[Commit], identity: &Identity) -> Result<Option<Vec<Revision>>> {
+        let mut response = self
+            .agent
+            .post(format!("{}/v1/batch", self.url))
+            .header("Authorization", &self.auth)
+            .header("Content-Type", "application/json")
+            .send(serde_json::to_vec(items)?)?;
+        let status = response.status();
+        let bytes = response.body_mut().with_config().limit(2 * 1024 * 1024).read_to_vec()?;
+        if status == 409 {
+            return Ok(None);
+        }
+        if status != 200 {
+            return Err(format!("group commit failed: HTTP {status}").into());
+        }
+        let receipts: Vec<Revision> = serde_json::from_slice(&bytes)?;
+        if receipts.len() != items.len()
+            || items.iter().zip(&receipts).any(|(c, r)| {
+                c.file_id != r.file_id
+                    || c.request_id != r.request_id
+                    || c.path != r.path
+                    || c.digest != r.digest
+                    || identity.device_id != r.device_id
+                    || r.revision <= c.expected
+                    || r.batch != (items.len() > 1).then_some(receipts[0].revision)
+            })
+        {
+            return Err("mismatched group receipt".into());
+        }
+        Ok(Some(receipts))
+    }
     /// None means another device won the compare-and-swap; refresh before retrying.
     pub fn commit(&self, c: &Commit, identity: &Identity) -> Result<Option<Revision>> {
         let mut res = self

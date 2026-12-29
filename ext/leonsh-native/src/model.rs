@@ -1301,6 +1301,32 @@ impl Outline {
         }
     }
 
+    /// A regenerated Markdown subtree has new GNXs. Use a headline trail
+    /// only for navigation, and only where both trees have unique matches.
+    #[cfg(feature = "sync")]
+    fn imported_position(&self, old: &Self, pos: &[usize]) -> Option<PosPath> {
+        let depth = (1..pos.len()).find(|&d| {
+            matches!(old.node_at(&pos[..d]).and_then(|n| n.at_file_directive()), Some(("@auto-md" | "@auto-markdown", _)))
+        })?;
+        let root = &pos[..depth];
+        let mut next = self.follow_trail(&old.trail_of(root)?)?;
+        if self.node_at(&next)?.headline != old.node_at(root)?.headline {
+            return None;
+        }
+        for d in depth..pos.len() {
+            let title = &old.node_at(&pos[..=d])?.headline;
+            let unique = |o: &Self, parent: &[usize]| {
+                let mut hits = o.node_at(parent)?.children.iter().enumerate()
+                    .filter(|(_, id)| &o.nodes[*id].headline == title);
+                let index = hits.next()?.0;
+                hits.next().is_none().then_some(index)
+            };
+            unique(old, &pos[..d])?;
+            next.push(unique(self, &next)?);
+        }
+        Some(next)
+    }
+
     /// Reuse local view state across a content-only sync. A trail includes
     /// clone ordinals, so inserting a sibling doesn't jump to the first clone.
     #[cfg(feature = "sync")]
@@ -1308,6 +1334,7 @@ impl Outline {
         let locate = |pos: &[usize]| {
             old.trail_of(pos).and_then(|t| self.follow_trail(&t))
                 .or_else(|| self.find_position_of_gnx(old.gnx_at(pos)?))
+                .or_else(|| self.imported_position(old, pos))
         };
         let selected = locate(&old.selected);
         let hoists = old.hoist_stack.iter().map_while(|p| locate(p)).collect::<Vec<_>>();

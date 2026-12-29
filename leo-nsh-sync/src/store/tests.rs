@@ -10,6 +10,48 @@ fn setup() -> (Store, Identity) {
 }
 
 #[test]
+fn groups_are_atomic_replayable_and_cannot_be_split() {
+    let (mut db, id) = setup();
+    let a = Commit::new(Uuid::new_v4(), "a.leo".into(), 0, Some(b"v1"));
+    let b = Commit::new(Uuid::new_v4(), "b.md".into(), 0, Some(b"markdown"));
+    let mut invalid = b.clone();
+    invalid.expected = 9;
+    assert!(db.batch(id.clone(), vec![a.clone(), invalid]).is_err());
+    assert!(db.manifest(id.clone()).unwrap().files.is_empty());
+    let group = vec![a.clone(), b.clone()];
+    let r = db.batch(id.clone(), group.clone()).unwrap();
+    assert_eq!(db.batch(id.clone(), group).unwrap(), r);
+    assert_eq!(db.group(id.clone(), r[1].revision).unwrap(), r);
+    assert!(db.batch(id.clone(), vec![a.clone()]).is_err());
+    assert!(db.commit(id.clone(), Commit::new(a.file_id, a.path, r[0].revision, Some(b"split"))).is_err());
+    let deleted = db
+        .batch(
+            id.clone(),
+            vec![
+                Commit::new(a.file_id, "a.leo".into(), r[0].revision, None),
+                Commit::new(b.file_id, "b.md".into(), r[1].revision, Some(b"markdown")),
+            ],
+        )
+        .unwrap();
+    // Further source edits retain a tombstone until an explicit restore.
+    let next = db
+        .batch(
+            id.clone(),
+            vec![
+                Commit::new(a.file_id, "a.leo".into(), deleted[0].revision, None),
+                Commit::new(b.file_id, "b.md".into(), deleted[1].revision, Some(b"changed")),
+            ],
+        )
+        .unwrap();
+    assert!(next[0].digest.is_none());
+    assert_eq!(db.group(id.clone(), r[0].revision).unwrap(), r);
+    let ws = db.create_workspace("other").unwrap();
+    let (_, token) = db.register(ws, "d").unwrap();
+    let other = db.authenticate(&hash(token.as_bytes())).unwrap();
+    assert!(db.group(other, r[0].revision).is_err());
+}
+
+#[test]
 fn optimistic_concurrency_is_per_file_and_retries_are_idempotent() {
     let (mut db, id) = setup();
     let file = Uuid::new_v4();
@@ -35,7 +77,7 @@ fn rename_tombstone_and_explicit_restore_preserve_identity() {
     let first = db.commit(id.clone(), Commit::new(file, "a".into(), 0, Some(b""))).unwrap();
     let moved = db.commit(id.clone(), Commit::new(file, "dir/b".into(), first.revision, Some(b""))).unwrap();
     let tomb = db.commit(id.clone(), Commit::new(file, "dir/b".into(), moved.revision, None)).unwrap();
-    assert_eq!(db.manifest(id.clone()).unwrap().files, [tomb.clone()]);
+    assert_eq!(db.manifest(id.clone()).unwrap().files.as_slice(), std::slice::from_ref(&tomb));
     assert!(db.download(id.clone(), tomb.revision).is_err());
     assert_eq!(db.download(id.clone(), moved.revision).unwrap(), b"");
     for p in ["DIR/B", "dir", "dir/b/sub"] {

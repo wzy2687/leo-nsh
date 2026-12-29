@@ -97,12 +97,16 @@ fn reconcile(base: &Outline, b: &[String], l: &[String], r: &[String]) -> Option
     if old.len() != b.len() || left.len() != l.len() || right.len() != r.len() {
         return None; // Cannot unambiguously match repeated occurrences.
     }
-    // No side may reorder surviving base siblings while the other edits
-    // this list. A one-sided reorder was already accepted above.
-    if !l.iter().filter(|g| old.contains(g)).eq(b.iter().filter(|g| left.contains(g)))
-        || !r.iter().filter(|g| old.contains(g)).eq(b.iter().filter(|g| right.contains(g)))
-    {
-        return None;
+    let reordered_left = !l.iter().filter(|g| old.contains(g)).eq(b.iter().filter(|g| left.contains(g)));
+    let reordered_right = !r.iter().filter(|g| old.contains(g)).eq(b.iter().filter(|g| right.contains(g)));
+    if reordered_left || reordered_right {
+        // A move is compatible with independent insertions only if both
+        // neighbours of every insertion still delimit the same gap.
+        return match (reordered_left, reordered_right) {
+            (true, false) if left == old && right.is_superset(&old) => insert_after_move(b, l, r),
+            (false, true) if right == old && left.is_superset(&old) => insert_after_move(b, r, l),
+            _ => None,
+        };
     }
     let anchors = b.iter().filter(|g| left.contains(g) && right.contains(g));
     let mut li = l.iter().filter(|g| !old.contains(g) || right.contains(g)).peekable();
@@ -130,6 +134,35 @@ fn reconcile(base: &Outline, b: &[String], l: &[String], r: &[String]) -> Option
     // The same new GNX inserted at different gaps must not become a clone.
     let unique: HashSet<_> = out.iter().collect();
     (unique.len() == out.len()).then_some(out)
+}
+
+fn insert_after_move(base: &[String], moved: &[String], edited: &[String]) -> Option<Vec<String>> {
+    let positions: HashMap<_, _> = moved.iter().enumerate().map(|(i, g)| (g, i)).collect();
+    let mut gaps = HashMap::new();
+    let mut start = 0;
+    for (i, anchor) in edited.iter().enumerate() {
+        let Some(&index) = positions.get(anchor) else { continue };
+        if start < i {
+            let previous = start.checked_sub(1).map(|k| &edited[k]);
+            if previous != index.checked_sub(1).map(|k| &moved[k]) {
+                return None;
+            }
+            gaps.insert(anchor, &edited[start..i]);
+        }
+        start = i + 1;
+    }
+    if start < edited.len() && moved.last() != base.last() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(edited.len());
+    for id in moved {
+        if let Some(items) = gaps.get(id) {
+            out.extend_from_slice(items);
+        }
+        out.push(id.clone());
+    }
+    out.extend_from_slice(&edited[start..]);
+    Some(out)
 }
 
 /// Topological validation also visits components disconnected by a merge.

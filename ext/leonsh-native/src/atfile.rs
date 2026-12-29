@@ -52,7 +52,7 @@ pub fn expand_tilde(raw: &str) -> PathBuf {
 }
 
 /// Extracts `@path <dir>` from a node's headline or body lines (headline first, then body).
-fn node_at_path_segments(node: &VNode) -> Vec<String> {
+pub(crate) fn node_at_path_segments(node: &VNode) -> Vec<String> {
     let mut segs = Vec::new();
     let h = node.headline.trim();
     if let Some(rest) = h.strip_prefix("@path ") {
@@ -335,6 +335,18 @@ pub fn read_external_node_deferred(
     mark_dirty: bool,
     settings: Option<&OutlineSettings>,
 ) -> Result<(PathBuf, usize), String> {
+    import_external(outline, pos, mark_dirty, settings, None)
+}
+
+/// Sync may supply a verified in-memory group member. Never open a path
+/// from a downloaded outline while preparing or validating a group.
+pub(crate) fn import_external(
+    outline: &mut Outline,
+    pos: &[usize],
+    mark_dirty: bool,
+    settings: Option<&OutlineSettings>,
+    staged: Option<&str>,
+) -> Result<(PathBuf, usize), String> {
     if is_ignored(outline, pos) {
         return Err("Node is under @ignore".to_string());
     }
@@ -350,7 +362,10 @@ pub fn read_external_node_deferred(
     if kind == "@nosent" {
         return Ok((target, 0)); // Written, never read.
     }
-    let content = read_text(&target).map_err(|e| format!("Failed reading {}: {e}", target.display()))?;
+    let content = match staged {
+        Some(s) => s.trim_start_matches('\u{feff}').to_owned(),
+        None => read_text(&target).map_err(|e| format!("Failed reading {}: {e}", target.display()))?,
+    };
 
     // Reimporting unchanged @auto trees would discard saved GNXs, clones and
     // local directives. Still split a flat source file on its first import.
@@ -389,7 +404,11 @@ pub fn read_external_node_deferred(
             }
         }
         "@file" | "@thin" => {
-            let n = sync_file_raw(outline, &gnx, &content)?;
+            let parsed = sentinels::parse(&content, &gnx)?;
+            if staged.is_some() && (parsed.file_root_gnx != gnx || !parsed.warnings.is_empty()) {
+                return Err("External sentinels are ambiguous or do not match the outline GNX".into());
+            }
+            let (_, n) = sentinels::apply(outline, &gnx, parsed);
             if mark_dirty && n > 0 {
                 outline.changed = true;
             }

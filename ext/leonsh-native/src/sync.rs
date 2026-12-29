@@ -1,9 +1,12 @@
-//! File synchronization for standalone outlines. The CLI runs blocking
+//! File synchronization for outlines, external sources and attachments. The CLI runs blocking
 //! passes on closed files. The desktop adapter stages changes on a worker
 //! and hands the final installation back to the editor.
+pub(crate) mod content;
 mod credentials;
 pub(crate) mod desktop;
 mod files;
+mod groups;
+mod history;
 mod remote;
 mod review;
 #[cfg(test)]
@@ -24,8 +27,36 @@ use uuid::Uuid;
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 type Digest = Option<String>;
 
+#[derive(Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Scope {
+    pub extras: bool,
+    pub exclude: String,
+}
+
+impl Scope {
+    fn excluded(&self, path: &str) -> bool {
+        let Ok(key) = path_key(path) else { return false };
+        self.exclude
+            .split([',', '\n'])
+            .filter_map(|s| path_key(s.trim().trim_end_matches('/')).ok())
+            .any(|p| key == p || key.starts_with(&format!("{p}/")))
+    }
+    fn allows(&self, path: &str) -> bool {
+        files::supported(path) && (self.extras || path.to_ascii_lowercase().ends_with(".leo")) && !self.excluded(path)
+    }
+    fn check(&self) -> Result<()> {
+        for s in self.exclude.split([',', '\n']).map(str::trim).filter(|s| !s.is_empty()) {
+            path_key(s.trim_end_matches('/'))?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct Binding {
+    #[serde(default)]
+    scope: Scope,
     root: PathBuf,
     server: String,
     identity: Identity,
@@ -34,6 +65,7 @@ struct Binding {
 
 #[derive(Default, Serialize, Deserialize)]
 struct Record {
+    batch: Option<Uuid>,
     base: Option<Revision>,
     local: Digest,
     pending: Option<Transfer>,
@@ -112,14 +144,25 @@ impl Client {
     /// First-contact dry run. Only metadata is fetched. No local path or
     /// local content is sent to the service.
     pub fn preview(root: &Path, server: &str, workspace: Uuid, token: &str) -> Result<BTreeMap<String, String>> {
+        Self::preview_with(root, server, workspace, token, &Scope::default())
+    }
+    pub fn preview_with(
+        root: &Path,
+        server: &str,
+        workspace: Uuid,
+        token: &str,
+        scope: &Scope,
+    ) -> Result<BTreeMap<String, String>> {
+        scope.check()?;
         let root = root.canonicalize()?;
-        let mut names = files::list(&root)?;
+        let mut names = files::list(&root, scope)?;
         let remote = Remote::new(server, token)?;
         let identity = remote.identity()?;
         if identity.workspace_id != workspace {
             return Err("wrong workspace".into());
         }
-        let heads = index(remote.manifest(&identity)?)?;
+        let heads = index(remote.manifest(&identity)?, scope)?;
+        let local = names.clone();
         names.extend(heads.keys().cloned());
         check_names(&names)?;
         let mut result = BTreeMap::new();
@@ -134,7 +177,7 @@ impl Client {
             let action = match (data, heads.get(&path)) {
                 (None, Some(r)) if r.digest.is_some() => "download".into(),
                 (None, _) => "absent".into(),
-                (Some(bytes), head) => match validate(&bytes, Version::Local) {
+                (Some(bytes), head) => match content::preview(scope, &path, &bytes, &local) {
                     Err(e) => e.to_string(),
                     Ok(()) => match head {
                         None => "upload".into(),
@@ -150,6 +193,17 @@ impl Client {
     /// No implicit discovery. A different URL, root or workspace needs its own
     /// binding. Credentials are supplied per call and are not persisted here.
     pub fn enable(state: &Path, root: &Path, server: &str, workspace: Uuid, token: &str) -> Result<Self> {
+        Self::enable_with(state, root, server, workspace, token, Scope::default())
+    }
+    pub fn enable_with(
+        state: &Path,
+        root: &Path,
+        server: &str,
+        workspace: Uuid,
+        token: &str,
+        scope: Scope,
+    ) -> Result<Self> {
+        scope.check()?;
         let root = root.canonicalize()?;
         if !root.is_dir() || !state.is_dir() || state.canonicalize()?.starts_with(&root) {
             return Err("choose an existing state directory outside the workspace".into());
@@ -163,7 +217,7 @@ impl Client {
         if identity.workspace_id != workspace {
             return Err("token belongs to a different workspace".into());
         }
-        let binding = Binding { root, server: server.into(), identity, enabled: true };
+        let binding = Binding { scope, root, server: server.into(), identity, enabled: true };
         let db = Connection::open(path)?;
         db.execute_batch(
             "BEGIN;
@@ -219,7 +273,7 @@ impl Client {
             return Err("sync disabled".into());
         }
         let root = &self.binding.root;
-        let disk = files::list(root)?;
+        let disk = files::list(root, &self.binding.scope)?;
         let tx = self.db.transaction()?;
         let known = paths(&tx)?;
         for path in disk.union(&known) {
@@ -247,7 +301,7 @@ impl Client {
                 save(&tx, path, &record)?;
             }
         }
-        if files::list(root)? != disk {
+        if files::list(root, &self.binding.scope)? != disk {
             return Err("workspace changed during scan".into());
         }
         tx.commit()?;
@@ -268,10 +322,11 @@ impl Client {
         let remote = Remote::new(&self.binding.server, token)?;
         let manifest = remote.manifest(&self.binding.identity)?;
         self.cursor = manifest.files.iter().map(|r| r.revision).max().unwrap_or(0);
-        let mut heads = index(manifest)?;
+        let mut heads = index(manifest, &self.binding.scope)?;
         let mut names = paths(&self.db)?;
         names.extend(heads.keys().cloned());
         check_names(&names)?;
+        self.sync_groups(&remote, &mut names, &heads, editor.as_deref_mut())?;
         for name in names {
             if let Some(plan) = &editor {
                 plan.cancel.check()?;
@@ -354,7 +409,7 @@ impl Client {
                         if stale_retries >= 8 {
                             return Err("concurrent changes; retry on next pass".into());
                         }
-                        *heads = index(remote.manifest(&self.binding.identity)?)?;
+                        *heads = index(remote.manifest(&self.binding.identity)?, &self.binding.scope)?;
                         if let Some(plan) = editor.as_deref_mut()
                             && plan.skip(path, record, heads.get(path))
                         {
@@ -491,11 +546,11 @@ impl Client {
     }
 }
 
-fn index(m: Manifest) -> Result<BTreeMap<String, Revision>> {
+fn index(m: Manifest, scope: &Scope) -> Result<BTreeMap<String, Revision>> {
     let mut map = BTreeMap::new();
     for entry in m.files {
         path_key(&entry.path)?;
-        if !files::eligible(&entry.path) {
+        if !scope.allows(&entry.path) {
             continue;
         }
         if entry.revision <= 0 || map.insert(entry.path.clone(), entry).is_some() {

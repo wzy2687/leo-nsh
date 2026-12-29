@@ -23,9 +23,11 @@ export function SyncView() {
     return Array.from(names, path => {
       const issue = problems[path];
       const conflict = issue?.startsWith('{"error":"Conflicts"');
-      const compare = !waiting[path] && (conflict || issue?.startsWith("no common version") ||
+      const groupConflict = issue?.startsWith(path + ": ") && (issue.includes("overlapping text edits") ||
+        issue.includes("no common version") || issue.includes('"error":"Conflicts"'));
+      const compare = !waiting[path] && (groupConflict || conflict || issue?.startsWith("no common version") ||
         issue?.startsWith("delete versus edit") || issue?.startsWith("deleted path"));
-      return { path, compare, problem: conflict ? "Conflicting edits" : issue,
+      return { path, compare, history: !!versions[path], problem: conflict ? "Conflicting edits" : issue,
         note: waiting[path] || (issue ? "Paused" : pending.has(path) ? "Pending" : "Synced · v" + versions[path]) };
     });
   };
@@ -53,6 +55,9 @@ export function SyncView() {
                 {row().compare ?
                   <SyncButton id={"compare-" + row().path} label="Compare" disabled={sync.running()} press={() => void sync.compare(row().path)} />
                   : <Text class={hint}>{row().note}</Text>}
+                <If when={row().history}>
+                  <SyncButton id={"history-" + row().path} label="History" disabled={sync.running()} press={() => void sync.showHistory(row().path)} />
+                </If>
               </View>
               <If when={!!row().problem}>
                 <Text class="text-xs text-destructive">{row().problem}</Text>
@@ -148,12 +153,57 @@ function Comparison() {
   );
 }
 
+function History() {
+  const sync = store.workspaceSync;
+  const h = () => sync.history()!;
+  const confirm = signal(false);
+  const summary = () => h().members.map(m =>
+    m.path + "   v" + m.current + " → v" + m.revision + (m.deleted ? "   (delete)" : "") + "\n" + m.diff
+  ).join("\n\n");
+  return (
+    <View class="flex-1 bg-background">
+      <View class="gap-1 border-b border-border px-4 py-3">
+        <Text role="header" class="text-sm font-semibold text-foreground">{h().path} · current v{h().head}</Text>
+        <Text class={hint}>Select a version to compare it with the current server version. Restoring creates a new version for the entire group.</Text>
+      </View>
+      <View class="flex-1 flex-row">
+        <Scroll class="w-60 border-r border-border bg-muted/30" contentClass="gap-1 p-2">
+          <Each of={h().versions} key={v => v.revision}>{v =>
+            <Button testID={"version-" + v().revision} disabled={sync.running()} class="gap-1 rounded-md p-2 hover:bg-accent"
+              classList={{ "bg-accent": h().selected === v().revision }}
+              onPress={() => { confirm.set(false); void sync.showHistory(h().path, v().revision); }}>
+              <Text class={label}>v{v().revision} · {v().digest ? v().size + " bytes" : "Deleted"}</Text>
+              <Text class={hint}>{new Date(v().created_at * 1000).toLocaleString()} · {v().device_id.slice(0, 8)}</Text>
+            </Button>
+          }</Each>
+        </Scroll>
+        <View class="flex-1 gap-2 p-3">
+          <Text class={label}>{h().selected ? "Selected v" + h().selected + " · " + h().members.length + " file(s)" : "Select a version"}</Text>
+          <Each of={[h()]} key={item => item.selected ?? 0}>{() =>
+            <Editor testID="history-diff" readOnly softWrap value={summary()} fontFamily={editorFontFamily()}
+              accessibilityLabel="Version differences" class="flex-1 rounded-md border border-border" />
+          }</Each>
+        </View>
+      </View>
+      <View class="flex-row items-center gap-2 border-t border-border p-3">
+        <Text class="flex-1 text-xs text-muted-foreground">{sync.reviewError() || (confirm() ?
+          "Restore all listed files, including deletions? Other devices will receive this change." : "Save and sync local changes before restoring.")}</Text>
+        <SyncButton id="history-close" label="Close" disabled={sync.running()} press={() => sync.history.set(null)} />
+        <SyncButton id="history-restore" label={confirm() ? "Confirm Restore" : "Restore as New Version"} primary
+          disabled={sync.running() || !h().selected || h().head === h().selected}
+          press={() => { if (confirm()) void sync.restoreVersion(); else confirm.set(true); }} />
+      </View>
+    </View>
+  );
+}
+
 export function SyncReviewWindow() {
   const sync = store.workspaceSync;
   return (
-    <Window id="sync-review" parent="main" title="Resolve Sync Conflicts" open={!!sync.review()}
+    <Window id="sync-review" parent="main" title={sync.history() ? "Version History" : "Resolve Sync Conflicts"} open={!!sync.review() || !!sync.history()}
       defaultSize={{ width: 1080, height: 730 }} minSize={{ width: 820, height: 500 }}
-      onOpenChange={({ open }) => { if (!open) sync.review.set(null); }}>
+      onOpenChange={({ open }) => { if (!open) { sync.review.set(null); sync.history.set(null); } }}>
+      <If when={!!sync.history()}><History /></If>
       <If when={!!sync.review()}><Comparison /></If>
     </Window>
   );

@@ -29,13 +29,54 @@ impl Cancellation {
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "camelCase")]
 enum Request {
-    Test { server: String, token: String },
-    Preview { server: String, token: String, root: String },
-    Enable { server: String, token: String, root: String, identity: Identity },
-    Sync { id: Uuid, upload: bool, refresh: bool },
-    Review { id: Uuid, path: String },
-    Resolve { id: Uuid, path: String, choice: review::Resolution },
-    Wait { id: Uuid, cursor: i64 },
+    Test {
+        server: String,
+        token: String,
+    },
+    Preview {
+        server: String,
+        token: String,
+        root: String,
+        #[serde(default)]
+        scope: Scope,
+    },
+    Enable {
+        server: String,
+        token: String,
+        root: String,
+        identity: Identity,
+        #[serde(default)]
+        scope: Scope,
+    },
+    History {
+        id: Uuid,
+        path: String,
+        revision: Option<i64>,
+    },
+    Restore {
+        id: Uuid,
+        path: String,
+        revision: i64,
+        expected: i64,
+    },
+    Sync {
+        id: Uuid,
+        upload: bool,
+        refresh: bool,
+    },
+    Review {
+        id: Uuid,
+        path: String,
+    },
+    Resolve {
+        id: Uuid,
+        path: String,
+        choice: review::Resolution,
+    },
+    Wait {
+        id: Uuid,
+        cursor: i64,
+    },
 }
 
 #[derive(Default)]
@@ -45,13 +86,14 @@ pub(super) struct Plan {
     root: PathBuf,
     upload: bool,
     refresh: bool,
-    waiting: BTreeMap<String, &'static str>,
+    pub(super) waiting: BTreeMap<String, &'static str>,
     pub(super) ready: Vec<String>,
+    pub(super) groups: Vec<Vec<String>>,
     pub(super) versions: BTreeMap<String, i64>,
 }
 
 impl Plan {
-    fn protected(&self, path: &str) -> bool {
+    pub(super) fn protected(&self, path: &str) -> bool {
         let file = self.root.join(path);
         self.blocked.contains(&file) || file.canonicalize().is_ok_and(|p| self.blocked.contains(&p))
     }
@@ -93,6 +135,7 @@ mod tests {
         policy.upload = true;
         assert!(!policy.skip(path, &record, None));
         let head = Revision {
+            batch: None,
             revision: 3,
             file_id: Uuid::new_v4(),
             path: path.into(),
@@ -133,17 +176,17 @@ fn request(raw: &str, blocked: HashSet<PathBuf>, cancel: Cancellation) -> Result
     let mut batch = None;
     let value = match serde_json::from_str(raw)? {
         Request::Test { server, token } => json!({"identity":Remote::new(&server, &token)?.identity()?}),
-        Request::Preview { server, token, root: input } => {
+        Request::Preview { server, token, root: input, scope } => {
             let root = root(&input)?;
             let identity = Remote::new(&server, &token)?.identity()?;
-            let files = Client::preview(&root, &server, identity.workspace_id, &token)?;
+            let files = Client::preview_with(&root, &server, identity.workspace_id, &token, &scope)?;
             json!({"identity":identity, "files":files})
         }
-        Request::Enable { server, token, root: input, identity } => {
+        Request::Enable { server, token, root: input, identity, scope } => {
             let root = root(&input)?;
             let id = Uuid::new_v4();
             let dir = credentials::create(id, &root)?;
-            let client = Client::enable(&dir, &root, &server, identity.workspace_id, &token)?;
+            let client = Client::enable_with(&dir, &root, &server, identity.workspace_id, &token, scope)?;
             if client.binding.identity != identity {
                 return Err("device changed; preview again".into());
             }
@@ -168,6 +211,17 @@ fn request(raw: &str, blocked: HashSet<PathBuf>, cancel: Cancellation) -> Result
             batch = Some(Batch { client, plan });
             json!({"ready":true})
         }
+        Request::History { id, path, revision } => {
+            let (client, token) = open(id)?;
+            json!({"history":client.history(&token,&path,revision)?})
+        }
+        Request::Restore { id, path, revision, expected } => {
+            let (client, token) = open(id)?;
+            let mut plan = Plan { root: client.binding.root.clone(), blocked, cancel, ..Plan::default() };
+            client.restore_with(&token, &path, revision, expected, Some(&mut plan))?;
+            batch = Some(Batch { client, plan });
+            json!({"ready":true})
+        }
         Request::Review { id, path } => {
             let (client, token) = open(id)?;
             let plan = Plan { root: client.binding.root.clone(), blocked, ..Plan::default() };
@@ -178,12 +232,11 @@ fn request(raw: &str, blocked: HashSet<PathBuf>, cancel: Cancellation) -> Result
         }
         Request::Resolve { id, path, choice } => {
             let (client, token) = open(id)?;
-            let mut plan = Plan { root: client.binding.root.clone(), blocked, ..Plan::default() };
+            let mut plan = Plan { root: client.binding.root.clone(), blocked, cancel, ..Plan::default() };
             if plan.protected(&path) {
                 return Err("save local edits and compare again".into());
             }
-            let copy = client.resolve(&token, &path, choice, &cancel)?;
-            plan.ready.push(path);
+            let copy = client.resolve(&token, &path, choice, &mut plan)?;
             batch = Some(Batch { client, plan });
             json!({"ready":true, "copy":copy})
         }
@@ -242,6 +295,20 @@ impl Batch {
     pub(crate) fn finish(mut self, ws: &mut Workspace, busy: bool) -> Result<Value> {
         let mut changed = Vec::new();
         let mut status = self.client.status()?;
+        for files in std::mem::take(&mut self.plan.groups) {
+            match self.client.install_group(&files, Some((ws, busy))) {
+                Ok(ids) => {
+                    changed.extend(ids);
+                    status.pending.retain(|p| !files.contains(p));
+                }
+                Err(e) => {
+                    for path in files {
+                        self.plan.waiting.insert(path.clone(), "Waiting to apply group");
+                        status.problems.insert(path, e.to_string());
+                    }
+                }
+            }
+        }
         for path in std::mem::take(&mut self.plan.ready) {
             match self.apply(ws, &path, busy) {
                 Ok(ids) => {

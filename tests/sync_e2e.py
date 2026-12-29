@@ -53,9 +53,9 @@ def stop(process):
     process.stdout.close()
 
 
-def lost_reply(server, client, data, address, temp):
+def lost_reply(server, client, data, address, temp, grouped=False):
     """Simulate losing the first response *after* the server committed it."""
-    ws = invoke(server, "init", data, "lost-reply")["workspace_id"]
+    ws = invoke(server, "init", data, f"lost-reply-{grouped}")["workspace_id"]
     token = invoke(server, "register", data, ws, "laptop")["token"]
     sent = []
 
@@ -68,8 +68,13 @@ def lost_reply(server, client, data, address, temp):
                 upstream.request(self.command, self.path, body, headers)
                 response = upstream.getresponse()
                 content = response.read()
-                if self.path == "/v1/commit" and response.status == 200:
-                    sent.append((json.loads(body)["request_id"], json.loads(content)["revision"]))
+                if self.path == ("/v1/batch" if grouped else "/v1/commit") and response.status == 200:
+                    requests, receipts = json.loads(body), json.loads(content)
+                    if grouped:
+                        assert len(requests) == len(receipts) == 2
+                        sent.append(([r["request_id"] for r in requests], [r["revision"] for r in receipts]))
+                    else:
+                        sent.append((requests["request_id"], receipts["revision"]))
                     if len(sent) == 1:
                         self.send_error(503)
                         return
@@ -85,25 +90,29 @@ def lost_reply(server, client, data, address, temp):
         def log_message(self, *args):
             pass
 
-    state, root = temp / "retry-state", temp / "retry-root"
+    state, root = temp / f"retry-state-{grouped}", temp / f"retry-root-{grouped}"
     state.mkdir()
     root.mkdir()
     file = root / "retry.leo"
-    file.write_bytes(document(text="version one"))
+    if grouped:
+        file.write_bytes(document("external").replace(b"<vh>external</vh>", b"<vh>@edit note.txt</vh>"))
+        file = root / "note.txt"
+    file.write_bytes(b"version one" if grouped else document(text="version one"))
     with HTTPServer(("127.0.0.1", 0), Forward) as proxy:
         worker = threading.Thread(target=proxy.serve_forever, daemon=True)
         worker.start()
         try:
             base = f"http://127.0.0.1:{proxy.server_port}"
-            invoke(client, "enable", state, root, base, ws, token=token)
+            invoke(client, "enable-all" if grouped else "enable", state, root, base, ws, token=token)
             result = invoke(client, "sync", state, token=token, exit_code=1)
             assert "retry.leo" in result["pending"]
             assert not invoke(client, "sync", state, token=token)["pending"]
             assert len(sent) == 2 and sent[0] == sent[1]
-            file.write_bytes(document(text="version two"))
+            file.write_bytes(b"version two" if grouped else document(text="version two"))
             invoke(client, "sync", state, token=token)
             assert len(sent) == 3 and sent[2][1] > sent[1][1] and sent[2][0] != sent[1][0]
-            print("Lost commit reply recovered across a client restart, with exactly one revision.")
+            assert len(invoke(client, "history", state, "retry.leo", token=token)["versions"]) == 2
+            print("Lost reply recovered across a client restart, one revision per file. Grouped =", grouped)
         finally:
             proxy.shutdown()
             worker.join()
@@ -310,6 +319,7 @@ def check(server, client, temp):
         call(2, code=2)
         print("Tombstone propagation, delete/edit conflict and device revocation passed.")
         lost_reply(server, client, data, addr, temp)
+        lost_reply(server, client, data, addr, temp, grouped=True)
     finally:
         stop(proc)
 

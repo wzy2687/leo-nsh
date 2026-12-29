@@ -25,6 +25,18 @@ def main(server):
             (root / "draft.leo").write_bytes(document("chapter", text=""))
             token = invoke(server, "register", data, ws, name)["token"]
             devices.append(dict(root=str(root), token=token))
+        ws = invoke(server, "init", data, "book")["workspace_id"]
+        for name in ("writer", "reader"):
+            root = folder / name
+            root.mkdir()
+            (root / "draft.leo").write_bytes(
+                b'<leo_file><vnodes><v t="a" a="E"><vh>@auto-md book.md</vh>'
+                b'<v t="chapter"><vh>Chapter</vh></v></v></vnodes>'
+                b'<tnodes><t tx="a">@language markdown\n</t><t tx="chapter">body\n</t></tnodes></leo_file>'
+            )
+            (root / "book.md").write_bytes(b"# Chapter\nbody\n")
+            token = invoke(server, "register", data, ws, name)["token"]
+            devices.append(dict(root=str(root), token=token))
         proc, addr = start(server, data, "127.0.0.1:0")
         entry = repo / f"SyncLive-{uuid.uuid4().hex}.test.tsx"
         try:
@@ -36,6 +48,8 @@ def main(server):
             contents = [(folder / d / "draft.leo").read_bytes() for d in ("office", "home")]
             assert contents[0] == contents[1]
             assert "resolved" in ET.fromstring(contents[0]).find("./tnodes/t[@tx='root']").text
+            for name in ("writer", "reader"):
+                assert b"synced-chapter" in (folder / name / "book.md").read_bytes()
             for name in ("office", "home"):
                 (copy,) = (folder / name).glob("draft (local *).leo")
                 assert "private-copy" in ET.parse(copy).find("./tnodes/t[@tx='root']").text

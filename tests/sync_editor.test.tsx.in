@@ -2,16 +2,17 @@ import { expect, open, test } from "nsh/test";
 const { devices, server } = /*config*/;
 const key = "leonsh:workspace-sync-v1";
 const wait = { timeout: 18000 };
-async function connect(i: number) {
+async function connect(i: number, extras = false) {
   const app = await open("./TestApp.tsx", { platform: "windows", width: 1200, height: 800 });
   const { root, token } = devices[i];
   await app.type("id:minibuffer-input", "open " + root + "/draft.leo\n");
-  await app.waitFor("text:项目");
+  await app.waitFor(extras ? "text:@auto-md book.md" : "text:项目");
   await app.press("id:tab-sync");
   await app.press("id:sync-settings");
   await app.type("id:sync-root", root);
   await app.type("id:sync-server", server);
   await app.type("id:sync-token", token);
+  if (extras) await app.press("id:sync-extras");
   await app.press("id:sync-preview");
   await app.waitUntil(() => app.texts().some(t => t.includes("First sync")), wait);
   expect(app.storage()[key]).toBeUndefined();
@@ -66,6 +67,15 @@ test("editors refresh clean files, keep drafts, resolve a field conflict and dis
   await b.waitUntil(() => b.value("id:body-editor") === a.value("id:body-editor"), wait);
   await b.waitUntil(() => b.texts().some(t => t.includes("draft (local ")), wait);
   await a.waitUntil(() => a.texts().some(t => t.includes("draft (local ")), wait);
+  await b.press("id:history-draft.leo");
+  await b.waitFor("id:version-4", wait);
+  await b.press("id:version-4");
+  await b.waitUntil(() => b.value("id:history-diff")?.includes("later-change") === true, wait);
+  await b.press("id:history-restore");
+  await b.waitFor("text:Confirm Restore");
+  await b.press("id:history-restore");
+  await b.waitUntil(() => b.value("id:body-editor")?.includes("later-change") === false, wait);
+  await a.waitUntil(() => a.value("id:body-editor") === b.value("id:body-editor"), wait);
   await b.press("id:sync-settings");
   await b.press("id:sync-toggle");
   await b.waitUntil(() => !JSON.parse(b.storage()[key]).enabled, wait);
@@ -76,4 +86,28 @@ test("editors refresh clean files, keep drafts, resolve a field conflict and dis
   await paused.waitFor("text:Sync is off");
   await paused.press("id:sync-settings");
   await paused.waitFor("text:Resume Sync");
+});
+
+test("external Markdown refresh and conflict resolution follow the active chapter", async () => {
+  const writer = await connect(2, true);
+  const reader = await connect(3, true);
+  await reader.waitFor("id:history-book.md", wait);
+  await reader.press("id:outline-tree >> text:Chapter");
+  await writer.press("id:outline-tree >> text:Chapter");
+  await writer.type("id:body-editor", "synced-chapter");
+  await writer.type("id:minibuffer-input", "save\n");
+  await reader.waitUntil(() => reader.value("id:body-editor")?.includes("synced-chapter") === true, wait);
+  const versions = () => writer.texts().filter(t => t.startsWith("Synced · v")).join();
+  const before = versions();
+  await reader.type("id:body-editor", "other-edit");
+  await writer.type("id:body-editor", "writer-edit");
+  await writer.type("id:minibuffer-input", "save\n");
+  await writer.waitUntil(() => !!versions() && versions() !== before, wait);
+  await reader.type("id:minibuffer-input", "save\n");
+  await reader.waitFor("id:compare-book.md", wait);
+  await reader.press("id:compare-book.md");
+  await reader.waitFor("id:sync-result", wait);
+  expect(reader.value("id:sync-result")).toMatch("other-edit");
+  await reader.press("id:sync-remote");
+  await reader.waitUntil(() => reader.value("id:body-editor")?.includes("writer-edit") === true, wait);
 });

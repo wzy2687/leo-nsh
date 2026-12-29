@@ -225,6 +225,19 @@ fn legacy_collision_and_competing_new_node_placements_are_not_clones() {
 }
 
 #[test]
+fn move_and_new_siblings_merge_only_at_intact_gaps() {
+    let b = tree("A B C D", &[]);
+    let l = tree("B A C D", &[]);
+    let r = tree("A B C X D Y", &[]);
+    for o in [run(&b, &l, &r).unwrap(), run(&b, &r, &l).unwrap()] {
+        assert_eq!(o.root_children, ["B", "A", "C", "X", "D", "Y"]);
+    }
+    for other in ["A X B C D", "X A B C D", "A B D C"] {
+        assert!(run(&b, &l, &tree(other, &[])).is_err());
+    }
+}
+
+#[test]
 fn simultaneous_moves_conflict_while_clones_keep_both_new_references() {
     let base = tree("x p q", &[]);
     let a = tree("p q", &[("p", "x")]);

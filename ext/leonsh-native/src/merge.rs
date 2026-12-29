@@ -3,6 +3,8 @@
 //! and check that neither destination has advanced before publishing the result.
 
 mod input;
+mod lines;
+pub(crate) use lines::merge_lines;
 mod structure;
 #[cfg(test)]
 mod tests;
@@ -67,6 +69,21 @@ pub enum MergeError {
 }
 
 pub struct LeoMerge;
+
+#[cfg(feature = "sync")]
+pub(crate) fn parse_group_xml(s: &str) -> Result<Outline, String> {
+    input::raw(s, Version::Result).map_err(|e| format!("{e:?}"))
+}
+
+#[cfg(feature = "sync")]
+pub(crate) fn validate_graph(o: &Outline) -> Result<(), String> {
+    structure::validate(o).map_err(|e| format!("{e:?}"))
+}
+
+#[cfg(feature = "sync")]
+pub(crate) fn combine_group(base: &Outline, local: &Outline, remote: &Outline) -> Result<Outline, String> {
+    combine(base, local, remote).map_err(|e| serde_json::to_string(&e).unwrap())
+}
 
 impl LeoMerge {
     /// Check a standalone snapshot before a first upload or a one-sided
@@ -242,7 +259,8 @@ fn merge_node(b: &VNode, l: &VNode, r: &VNode, base: &Outline, conflicts: &mut V
     VNode {
         gnx: id.clone(),
         headline: field(id, Field::Headline, &b.headline, &l.headline, &r.headline, conflicts),
-        body: field(id, Field::Body, &b.body, &l.body, &r.body, conflicts),
+        body: merge_lines(&b.body, &l.body, &r.body)
+            .unwrap_or_else(|| field(id, Field::Body, &b.body, &l.body, &r.body, conflicts)),
         marked: field(id, Field::Marked, &b.marked, &l.marked, &r.marked, conflicts),
         ua: attributes(id, Field::VAttribute, &b.ua, &l.ua, &r.ua, conflicts),
         tua: attributes(id, Field::TAttribute, &b.tua, &l.tua, &r.tua, conflicts),

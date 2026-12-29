@@ -8,6 +8,12 @@ type Identity = { device_id: string; workspace_id: string };
 type Config = {
   id: string; root: string; server: string; identity: Identity; name: string;
   enabled: boolean; upload: boolean; refresh: boolean;
+  scope?: { extras: boolean; exclude: string };
+};
+type History = {
+  path: string; head: number; selected: number | null;
+  versions: { revision: number; device_id: string; created_at: number; size: number; digest: string | null }[];
+  members: { path: string; revision: number; current: number; deleted: boolean; diff: string }[];
 };
 type Status = { pending: string[]; problems: Record<string, string> };
 export type ReviewField = {
@@ -19,6 +25,7 @@ export type Review = {
   device: string; local_device: string; deleted: boolean; whole: boolean; reason: unknown; fields: ReviewField[];
 };
 type Reply = {
+  history?: History;
   error?: string; ready?: boolean; status?: Status; versions?: Record<string, number>;
   waiting?: Record<string, string>; changed?: number[]; cursor?: number;
   id?: string; identity?: Identity; files?: Record<string, string>; review?: Review;
@@ -33,6 +40,7 @@ export class WorkspaceSync {
   readonly error = signal("");
   readonly last = signal("");
   readonly review = signal<Review | null>(null);
+  readonly history = signal<History | null>(null);
   readonly reviewError = signal("");
   private timer?: ReturnType<typeof setTimeout>;
   private generation = 0;
@@ -74,6 +82,7 @@ export class WorkspaceSync {
       this.waiting.set({});
     }
     this.config.set(config);
+    this.history.set(null);
     this.error.set("");
     this.review.set(null);
     if (config.enabled) this.schedule(0);
@@ -148,6 +157,45 @@ export class WorkspaceSync {
         if (cursor === undefined) this.schedule(5000);
         else void this.listen(config.id, cursor, gen);
       }
+    }
+  }
+
+  async showHistory(path: string, revision?: number) {
+    const c = this.config();
+    if (!c?.enabled || this.running()) return;
+    this.running.set(true);
+    this.reviewError.set("");
+    try {
+      const reply = await this.request({ action: "history", id: c.id, path, revision });
+      if (reply.error || !reply.history) throw new Error(reply.error ?? "Could not load history");
+      if (this.config() === c && (!revision || this.history()?.path === path)) this.history.set(reply.history);
+    } catch (e) {
+      this.reviewError.set(String(e));
+    } finally {
+      this.running.set(false);
+      if (this.queued) this.schedule(120);
+    }
+  }
+
+  async restoreVersion() {
+    const c = this.config(), h = this.history();
+    if (!c?.enabled || !h?.selected || this.running()) return;
+    this.cancel();
+    const gen = this.generation;
+    this.running.set(true);
+    this.reviewError.set("");
+    try {
+      const result = this.finish(await this.request({
+        action: "restore", id: c.id, path: h.path, revision: h.selected, expected: h.head,
+      }), gen, true);
+      if (!result) return;
+      if (result.status?.problems[h.path]) throw new Error(result.status.problems[h.path]);
+      this.history.set(null);
+    } catch (e) {
+      this.reviewError.set(String(e));
+    } finally {
+      this.running.set(false);
+      this.schedule(200);
     }
   }
 

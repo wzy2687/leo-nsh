@@ -1,6 +1,6 @@
 # LeoNSH 工作区多机同步与三方合并
 
-> **当前进度**。前三期已实现。先按 [独立同步服务说明](../leo-nsh-sync/README.md) 创建工作区和设备，再在桌面版打开 **Settings → Sync**。当前仅自动同步独立的 UTF-8 XML `.leo` 文件，单文件上限 16 MiB。外部文件组、附件、`.leojs` 和历史恢复属于后续阶段。
+> **第四期已接入桌面版和开发客户端。** 按 [独立同步服务说明](../leo-nsh-sync/README.md) 升级服务端，再到 **Settings → Sync** 配置本机工作区。默认范围仍为独立的 UTF-8 XML `.leo`。勾选 **Include external files and attachments** 并预览后可同步外部文件、附件和 `.leojs`。从 **Sync → History** 比较或恢复版本。
 
 **同步默认关闭。每台机器都必须由用户指定本地目录和服务地址，并明确启用同步。** 未配置的机器只在本地读写文件。`ln-pim-workspace` 是示例目录名，LeoNSH 不会自动创建或识别同名目录来启用同步。
 
@@ -20,7 +20,7 @@ cargo +1.98.0 run --manifest-path ext/leonsh-native/Cargo.toml --example leo-mer
 
 - 共同版本通常为 `MergeBase::Xml`。仅当确认同一文档最初没有任何节点时，才可用 `--empty-base` 替代 `base.leo`，对应 `MergeBase::Empty`。丢失共同版本时传 `MergeBase::Missing`，引擎拒绝合并。不要用空文件或默认节点代替共同版本。
 - 成功时示例创建新文件，退出码为 0。节点或结构冲突时向标准错误输出 JSON，退出码为 1。输入错误、外部依赖、校验或文件操作失败时退出码为 2。示例不覆盖已有文件，不向 XML 写入冲突标记。
-- 首期支持独立的 UTF-8 Leo XML 大纲。正文按整个字段比较。双方同时重排、克隆位置不明确、存在需要联动的外部文件、输入结构或元数据无法可靠读取时，保留原始版本供人工处理。`.leojs`、按行合并和 Git 驱动尚未接入。
+- 独立合并命令接受 UTF-8 Leo XML 大纲。正文支持按行三方合并。双方同时重排、克隆位置不明确、存在需要联动的外部文件、输入结构或元数据无法可靠读取时，保留原始版本供人工处理。文件组和 `.leojs` 由同步客户端处理。Git 驱动尚未接入。
 
 ### 如何验证
 
@@ -40,7 +40,7 @@ python tests/leo_merge_compat.py ext/leonsh-native/target/debug/examples/leo-mer
 
 ## 第二期已实现的工作区同步
 
-**先用独立的测试目录，关闭参与测试的文档。** [开发客户端](../ext/leonsh-native/examples/leo-sync.rs) 直接读写磁盘，尚不能感知编辑器内未保存的输入。服务端可以存储任意文件内容，当前 [客户端](../ext/leonsh-native/src/sync.rs) 只同步独立的 `.leo` 文件，排除 `mySettings.leo`、临时文件和 `.git`。需要外部文件的大纲会报告问题，不触发脚本或回写外部文件。单文件上限 16 MiB。
+**先用独立的测试目录，关闭参与测试的文档。** [开发客户端](../ext/leonsh-native/examples/leo-sync.rs) 直接读写磁盘，无法感知编辑器内未保存的输入。服务端可以存储任意文件内容。[客户端](../ext/leonsh-native/src/sync.rs) 的默认范围排除个人设置、临时文件、`.git` 和依赖外部文件的大纲。单文件上限 16 MiB。
 
 ### 配置与试用
 
@@ -71,6 +71,10 @@ $env:LEO_SYNC_TOKEN = [System.Net.NetworkCredential]::new('', (Read-Host 'Device
 
 | 开发命令 | 行为 |
 | --- | --- |
+| `preview-all ROOT SERVER WORKSPACE_ID` | 预览包含外部文件与附件的范围。可先设置环境变量 `LEO_SYNC_EXCLUDE`，例如 `private/,exports/book.md` |
+| `enable-all STATE ROOT SERVER WORKSPACE_ID` | 用相同的排除规则启用扩展范围。范围保存在绑定中 |
+| `history STATE PATH [REVISION]` | 查看相对路径的历史。指定版本时比较整组内容，返回当前 `head` |
+| `restore STATE PATH REVISION EXPECTED_HEAD` | 将所选旧版本作为新版本提交，最后一个参数填写刚比较过的 `head` |
 | `scan STATE` | 离线扫描并持久化本地修改或删除，不连接服务 |
 | `status STATE` | 查看上次扫描的待处理路径和问题，无需设备令牌 |
 | `sync STATE` | 扫描并执行一轮同步，先保存本地队列，再读取远端清单 |
@@ -85,7 +89,7 @@ $env:LEO_SYNC_TOKEN = [System.Net.NetworkCredential]::new('', (Read-Host 'Device
 
 客户端先持久化请求，再提交并核对回执，最后复查磁盘、写回并推进共同版本。服务端支持按文件 ID 改名。开发客户端还没有改名确认界面，直接在磁盘改名可能会表现为删除和新建，远端同 ID 改名会暂停并提示人工核对。删除记录和历史快照目前持续保留，尚未按期限清理。
 
-### 第二期自动化测试
+### 工作区自动化测试
 
 先构建上述客户端，再从仓库根目录执行下列命令。`tests/sync_e2e.py` 只在临时目录和随机回环端口运行，使用真实服务进程和不同本地根目录，覆盖断网、三台设备同时提交、三方合并、回执丢失、超限文件、冲突隔离、删除、通知和撤销令牌。
 
@@ -94,6 +98,8 @@ cargo +1.98.0 test --locked --manifest-path leo-nsh-sync/Cargo.toml --workspace
 cargo +1.98.0 test --locked --manifest-path ext/leonsh-native/Cargo.toml --features sync --lib -- sync::
 cargo +1.98.0 build --locked --manifest-path leo-nsh-sync/Cargo.toml
 python tests/sync_e2e.py leo-nsh-sync/target/debug/leo-nsh-sync.exe ext/leonsh-native/target/debug/examples/leo-sync.exe
+python tests/sync_files.py leo-nsh-sync/target/debug/leo-nsh-sync.exe ext/leonsh-native/target/debug/examples/leo-sync.exe
+python tests/sync_editor.py leo-nsh-sync/target/debug/leo-nsh-sync.exe
 ```
 
 ## 工作区与设备
@@ -129,7 +135,7 @@ python tests/sync_e2e.py leo-nsh-sync/target/debug/leo-nsh-sync.exe ext/leonsh-n
 
 1. 在服务端运行一次 `init` 创建工作区，对每台设备分别运行 `register`。保留工作区 ID 和各自的令牌。多机访问请先配置 HTTPS 反向代理。
 2. 在 LeoNSH 左下角选择 **Sync → Settings**，或打开 **Settings → Sync**。用 **Browse…** 选择已有的本地目录，填写 **Server address** 和本机的 **Device token**。例如同机试用可填 `http://127.0.0.1:7816`。设备显示名只在本机使用。
-3. **Test Connection** 只验证身份和工作区，不发送本地路径、文件清单或内容。点击 **Preview** 显式扫描本地并下载远端清单。确认工作区 ID、上传与下载计划。不同内容的同名文件没有共同版本时，客户端等待人工选择。
+3. **Test Connection** 只验证身份和工作区，不发送本地路径、文件清单或内容。按需选择扩展范围和排除项。点击 **Preview** 显式扫描本地并下载远端清单。确认工作区 ID、上传与下载计划。没有共同版本的同名文本差异需人工处理，二进制附件会保留两份。
 4. 点击 **Save & Enable** 开始同步。改变目录、地址或令牌后要重新预览。第二台设备可以从空目录开始，收到更新后可直接打开相应文件。未点击启用时，关闭窗口不会启用或保存新配置。
 5. **Disable Sync** 取消后续传输和重连，保留工作区、令牌和同步历史。已经发出的请求可能在服务器端完成。**Resume Sync** 沿用原绑定。要更换目录、服务器或设备，停用后在下方重新配置并确认。废弃设备应在服务端运行 `revoke`。
 
@@ -269,7 +275,7 @@ def merge_field(base, local, remote):
 | 修改标题 | 修改正文 | 分别采纳两个字段 |
 | 修改标题 | 改成相同的标题 | 应用一次 |
 | 修改标题 | 改成另一个标题 | 仅报告标题冲突 |
-| 修改正文第一段 | 修改正文最后一段 | 第一期按整个正文字段报告冲突，第四期再按行合并互不重叠的修改 |
+| 修改正文第一段 | 修改正文最后一段 | 按行合并互不重叠的修改，同一行不同修改留给用户确认 |
 | 修改同一段文字 | 对同一处做不同修改 | 保留共同版本及双方内容，请用户确认 |
 
 ### 3. 合并结构与克隆关系
@@ -282,6 +288,7 @@ def merge_field(base, local, remote):
 | 两边在同一父节点的末尾分别追加全新节点，原列表未变 | 保留双方追加的节点，按服务端接收顺序排列，各自内部的顺序不变 |
 | 两边在同一中间位置插入不同节点，顺序无法确定 | 保留两个节点，请用户确认顺序 |
 | 一边移动节点，另一边只改正文 | 移动目标明确且合法时，采用新位置和修改后的正文 |
+| 一边重排兄弟节点，另一边插入新节点 | 原插入位置两侧仍相邻且方向相同时，保留重排和插入。边界插入要求对应首尾节点不变 |
 | 两边把同一位置的节点移到不同父节点 | 交给用户选择，不能擅自增加一个克隆 |
 | 一边删除节点，另一边未修改该位置、节点或子树 | 接受删除，保留仍被其他位置引用的节点 |
 | 一边删除最后一个引用，另一边修改节点或在其下新增子节点 | 报告删除与修改冲突，保留修改内容和新增子树 |
@@ -338,11 +345,17 @@ nsh test App.test.tsx
 python tests/sync_editor.py leo-nsh-sync/target/debug/leo-nsh-sync.exe
 ```
 
-## 外部文件与附件
+## 第四期 · 外部文件与附件
+
+已有绑定升级后不会扩大同步范围。先将原来的修改同步完，选择 **Disable Sync**，在下方重新填写设备令牌，勾选 **Include external files and attachments**，选择 **Preview → Save & Enable** 建立新的本机绑定。**Resume Sync** 继续使用原来的范围。其他设备也需各自确认。
+
+扩展范围覆盖目录内所有受支持的文件，包括未被大纲引用的文件。在 **Exclude files or folders** 中用逗号分隔工作区相对路径，例如 `private/,exports/book.md`。文件夹规则覆盖子目录，不支持通配符。排除只影响本机，不会删除其他设备或服务端的内容。首次同步前核对预览清单。
+
+除大纲外，[支持的扩展名](../ext/leonsh-native/src/sync/files.rs) 包括 Markdown、纯文本、常见源代码、图片、PDF、Office 文档、ZIP 和部分影音文件。文本需为 UTF-8。每组最多 256 个文件、合计 64 MiB。隐藏路径、个人设置和不支持的扩展名不参与同步。
 
 部分大纲的正文只存在于外部文件。当前 [保存逻辑](../ext/leonsh-native/src/workspace.rs) 在外部文件已同步到磁盘时，可以让 [XML 写入器](../ext/leonsh-native/src/xml.rs) 省略 `@file`、`@thin` 和部分 `@edit` 节点的正文及子树。例如，仓库样例 [LeoPyRef.leo](../tests/fixtures/LeoPyRef.leo) 中的 `@file ../doc/leoAttic.txt` 没有对应的 `<t>` 正文元素。只传输 `.leo` 无法还原这份文件的内容。
 
-| 文件或指令 | 目标行为 |
+| 文件或指令 | 当前行为 |
 | --- | --- |
 | 独立的 `.leo`、`.leojs` | 使用同一套节点合并规则，写回时保留原格式 |
 | `@auto-md` | 先合并 Markdown 源文件，再重新导入。当前 [导入器](../ext/leonsh-native/src/importer.rs) 会重建子节点，不能按旧 GNX 强行对齐 |
@@ -353,11 +366,18 @@ python tests/sync_editor.py leo-nsh-sync/target/debug/leo-nsh-sync.exe
 
 解析 [外部文件指令](../ext/leonsh-native/src/atfile.rs) 和 `@path` 后，检查实际目标是否仍在工作区内。例如 `docs/md-ex.leo` 通过 `@path ../assets` 引用同一工作区下的图片，可以随工作区同步。绝对路径、越界路径、指向区外的符号链接及目标设备无法区分的同名路径应列出提示，不自动写入。
 
-在文件组同步实现前，发现外部依赖时列出受影响的文件并暂停该组自动同步。实现后，先暂存整组文件并校验，再统一发布版本。中途失败时从备份恢复，避免出现新大纲引用旧源文件的状态。
+同一源文件关联的多个大纲一起提交。客户端校验整组快照并记录待处理操作，服务端在一个 SQLite 事务内核对所有版本并提交。回执丢失时重放整组原请求。磁盘逐个原子替换，后续文件写入失败会尝试逆序回滚。断电或回滚受阻时保留本地快照和日志，下一次同步继续核对。其他程序在替换期间可能短暂看到不同版本。
+
+重新导入 Markdown 后，若原章节的 GNX 已改变，编辑器会在同一个 `@auto-md` 根节点下尝试按标题路径恢复选中章节。只有每一层标题在新旧树中都唯一时才使用这个办法，标题不会参与 GNX 合并。
+
+源文件缺失、被排除、指向区外、同一克隆指向多个目标、嵌套外部指令或无法可靠重读的内容会暂停该组。仅写出的 `@nosent` 暂不支持。已经成组的文件继续作为一组记录历史，取消引用不会自动拆组。普通附件按单文件同步，冲突时远端内容保留原名，本地副本名带 `(local UUID)`，下轮同步会传输副本。
 
 ## 版本历史、删除与恢复
 
-每次成功提交记录版本、设备、时间和涉及的文件。用户可比较历史版本，将选定版本恢复为一次新提交，保留恢复前的内容。建议默认保留 30 天的历史和删除记录，保留期限可以调整。
+1. 在 **Sync** 面板点击路径旁的 **History**。已删除的文件也有历史记录。选择旧版本，查看时间、设备、文件大小和涉及的组成员。
+2. 文本差异中 `-` 表示当前服务端内容，`+` 表示所选版本。差异预览过长时截断，二进制或超过 512 KiB 的文件显示大小和内容哈希。恢复使用完整文件。
+3. 先保存并同步本机修改。检查涉及的文件和删除项，点击 **Restore as New Version → Confirm Restore**。旧版本之后才加入组的文件保留当前内容。当前版本已变化、组成员不全或本地仍有修改时，需重新核对。
+4. 恢复会产生新版本，其他设备照常接收。要撤销恢复，可再次选择恢复之前的版本。当前持续保留历史和删除记录，没有定时清理，需关注服务端和本地快照的磁盘占用。
 
 - 删除文件时记录 File ID 和删除版本。离线设备重连时，未改动的旧副本跟随删除。若该设备也修改过文件，则按删除与修改冲突处理。
 - 设备离线时间超过可用历史范围时，先重新核对工作区清单。无法确认来源的文件保留副本，由用户选择是否恢复，避免自动上传已经删除的旧文件。

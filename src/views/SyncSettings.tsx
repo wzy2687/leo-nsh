@@ -17,10 +17,10 @@ export function SyncButton(props: { id: string; label: string; primary?: boolean
   );
 }
 
-function Option(props: { title: string; checked: boolean; change: (on: boolean) => void }) {
+function Option(props: { id?: string; title: string; checked: boolean; change: (on: boolean) => void }) {
   return (
     <View class="flex-row items-center gap-2">
-      <Switch checked={props.checked} onChange={({ checked }) => props.change(checked)} accessibilityLabel={props.title}
+      <Switch testID={props.id} checked={props.checked} onChange={({ checked }) => props.change(checked)} accessibilityLabel={props.title}
         class="h-6 justify-center" trackClass="h-5 w-9 justify-center rounded-full bg-input px-0.5 checked:bg-primary"
         thumbClass="size-4 rounded-full bg-background shadow-sm checked:translate-x-4" />
       <Text class={label}>{props.title}</Text>
@@ -34,6 +34,9 @@ export function SyncSettings() {
   const root = signal(config()?.root ?? "");
   const server = signal(config()?.server ?? "");
   const name = signal(config()?.name ?? "");
+  const extras = signal(config()?.scope?.extras ?? false);
+  const exclude = signal(config()?.scope?.exclude ?? "");
+  const scope = () => ({ extras: extras(), exclude: exclude().trim() });
   const token = signal("");
   const pending = signal(false);
   const note = signal("");
@@ -42,7 +45,7 @@ export function SyncSettings() {
   const enabled = () => !!config()?.enabled;
   const credentials = () => !!server().trim() && /^[a-f0-9]{64}$/i.test(token().trim());
   const invalidate = () => { plan.set(null); note.set(""); failure.set(""); };
-  const key = () => JSON.stringify([root(), server(), token()]);
+  const key = () => JSON.stringify([root(), server(), token(), scope()]);
   async function run(task: () => Promise<void>) {
     if (pending()) return;
     pending.set(true);
@@ -51,7 +54,7 @@ export function SyncSettings() {
   }
   async function setup(action: "test" | "preview" | "enable") {
     const previous = key();
-    const form = { root: root().trim(), server: server().trim(), token: token().trim() };
+    const form = { root: root().trim(), server: server().trim(), token: token().trim(), scope: scope() };
     const identity = plan()?.identity;
     if (action === "enable" && !identity) return;
     if (action !== "enable") invalidate();
@@ -60,7 +63,7 @@ export function SyncSettings() {
     if (result.error) throw new Error(result.error);
     if (action === "enable" && result.id && identity) {
       await sync.configure({ id: result.id, identity, name: name().trim(), root: form.root, server: form.server,
-        upload: true, refresh: true, enabled: true });
+        upload: true, refresh: true, enabled: true, scope: form.scope });
       token.set("");
       invalidate();
       store.lowerTab.set("sync");
@@ -84,13 +87,14 @@ export function SyncSettings() {
         <Text role="header" class="flex-1 text-base font-semibold text-foreground">Workspace sync</Text>
         <Text testID="sync-state" class="text-xs font-medium text-muted-foreground">{enabled() ? "Enabled" : "Off"}</Text>
       </View>
-      <Text class={hint}>Only standalone .leo files in the chosen folder participate. These settings stay on this device.</Text>
+      <Text class={hint}>By default only standalone .leo files participate. Scope settings stay on this device.</Text>
       <If when={!!config()}>
         <View class="gap-2 rounded-md border border-border bg-card p-3">
           <Text class={label}>{config()?.name || "This device"} · {config()?.identity.device_id.slice(0, 8)}</Text>
           <Text class={hint}>{config()?.root}</Text>
           <Text class={hint}>{config()?.server}</Text>
           <Text class={hint}>Workspace {config()?.identity.workspace_id}</Text>
+          <Text class={hint}>{config()?.scope?.extras ? "Outlines, source files and attachments" : "Standalone .leo files"}{config()?.scope?.exclude ? " · Excluding " + config()?.scope?.exclude : ""}</Text>
           <If when={enabled()}>
             <View class="flex-row items-center gap-2">
               <Input testID="sync-rename" value={name()} placeholder="Local device name" accessibilityLabel="Local device name"
@@ -113,7 +117,7 @@ export function SyncSettings() {
       </If>
       <If when={!enabled()}>
         <View class="gap-2 rounded-md border border-border bg-card p-3">
-          <Text class={label}>{config() ? "Connect a different workspace" : "Local folder"}</Text>
+          <Text class={label}>{config() ? "Reconnect with a new scope or workspace" : "Local folder"}</Text>
           <View class="flex-row items-center gap-2">
             <Input testID="sync-root" accessibilityLabel="Local folder" value={root()} placeholder="Choose an existing folder"
               onChange={({ value }) => { invalidate(); root.set(value); }} class={field} />
@@ -121,6 +125,15 @@ export function SyncSettings() {
               const dir = await NativeDialogs.chooseSyncFolder();
               if (dir) { invalidate(); root.set(dir); }
             })} />
+          </View>
+          <Option id="sync-extras" title="Include external files and attachments" checked={extras()} change={v => { invalidate(); extras.set(v); }} />
+          <If when={extras()}>
+            <Text class={hint}>Includes .leojs, Markdown, text, source code, images, PDF and other supported files, even when no outline references them. Review the list below.</Text>
+          </If>
+          <Text class={label}>Exclude files or folders · relative paths separated by commas</Text>
+          <View class="flex-row">
+            <Input testID="sync-exclude" value={exclude()} placeholder="exports/, private/notes.md" accessibilityLabel="Excluded paths"
+              onChange={({ value }) => { invalidate(); exclude.set(value); }} class={field} />
           </View>
           <Text class={label}>Server address</Text>
           <View class="flex-row">
