@@ -2,4 +2,5 @@
 target/
 preview/node_modules/
 ext/*/target/
+leo-nsh-sync/target/
 .DS_Store

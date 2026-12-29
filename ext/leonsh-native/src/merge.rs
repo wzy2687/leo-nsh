@@ -69,6 +69,12 @@ pub enum MergeError {
 pub struct LeoMerge;
 
 impl LeoMerge {
+    /// Check a standalone snapshot before a first upload or a one-sided
+    /// download, without normalizing its XML or following external paths.
+    pub fn validate(source: &str, version: Version) -> Result<(), MergeError> {
+        input::read(source, version).map(|_| ())
+    }
+
     /// Produce a checked, standalone `.leo` document. Local expansion flags
     /// are presentation only. Remote precedes local for concurrent appends.
     pub fn merge(base: MergeBase<'_>, local: &str, remote: &str) -> Result<String, MergeError> {

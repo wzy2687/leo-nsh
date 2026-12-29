@@ -1,0 +1,468 @@
+//! Explicit, single-pass synchronization for closed standalone outlines.
+//! Blocking API: GUI integration must schedule this off the UI thread and
+//! coordinate open documents before calling it.
+mod files;
+mod remote;
+#[cfg(test)]
+mod tests;
+
+use crate::merge::{LeoMerge, MergeBase, Version};
+use leo_sync_protocol::{Commit, Identity, Manifest, Revision, hash, path_key};
+use remote::Remote;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::{Path, PathBuf},
+};
+use uuid::Uuid;
+
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+type Digest = Option<String>;
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct Binding {
+    root: PathBuf,
+    server: String,
+    identity: Identity,
+    enabled: bool,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Record {
+    base: Option<Revision>,
+    local: Digest,
+    pending: Option<Transfer>,
+    scan_problem: Option<String>,
+    problem: Option<String>,
+}
+
+// Write-ahead states. A lost HTTP response reuses exactly the same payload
+// and request ID. A crash during installation retries the checked disk step.
+#[derive(Serialize, Deserialize)]
+enum Transfer {
+    Sending { before: Digest, commit: Commit },
+    Installing { before: Digest, revision: Revision },
+}
+
+#[derive(Serialize, Debug)]
+pub struct Status {
+    pub enabled: bool,
+    pub pending: Vec<String>,
+    pub problems: BTreeMap<String, String>,
+}
+
+pub struct Client {
+    binding: Binding,
+    db: Connection,
+    _lock: fs::File,
+    cursor: i64,
+}
+
+fn validate(bytes: &[u8], version: Version) -> Result<()> {
+    LeoMerge::validate(std::str::from_utf8(bytes)?, version).map_err(|e| format!("{e:?}").into())
+}
+
+fn cache(db: &Connection, data: &[u8]) -> Result<String> {
+    let digest = hash(data);
+    db.execute("INSERT OR IGNORE INTO snapshots(digest,content) VALUES (?1,?2)", params![digest, data])?;
+    Ok(digest)
+}
+
+fn snapshot(db: &Connection, digest: &str) -> Result<Vec<u8>> {
+    let bytes: Vec<u8> = db.query_row("SELECT content FROM snapshots WHERE digest=?1", [digest], |r| r.get(0))?;
+    if hash(&bytes) != digest {
+        return Err("local snapshot is corrupt".into());
+    }
+    Ok(bytes)
+}
+
+fn save(db: &Connection, path: &str, record: &Record) -> Result<()> {
+    db.execute(
+        "INSERT INTO files(path,state) VALUES (?1,?2)
+        ON CONFLICT(path) DO UPDATE SET state=excluded.state WHERE state<>excluded.state",
+        params![path, serde_json::to_string(record)?],
+    )?;
+    Ok(())
+}
+fn load(db: &Connection, path: &str) -> Result<Record> {
+    let row: Option<String> = db.query_row("SELECT state FROM files WHERE path=?1", [path], |r| r.get(0)).optional()?;
+    Ok(match row {
+        Some(json) => serde_json::from_str(&json)?,
+        None => Record::default(),
+    })
+}
+fn paths(db: &Connection) -> Result<BTreeSet<String>> {
+    let mut q = db.prepare("SELECT path FROM files")?;
+    Ok(q.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+}
+
+fn lock(state: &Path) -> Result<fs::File> {
+    let file = fs::OpenOptions::new().write(true).create(true).truncate(false).open(state.join("client.lock"))?;
+    file.try_lock().map_err(|_| "another client owns this state directory")?;
+    Ok(file)
+}
+
+impl Client {
+    /// First-contact dry run. Only metadata is fetched. No local path or
+    /// local content is sent to the service.
+    pub fn preview(root: &Path, server: &str, workspace: Uuid, token: &str) -> Result<BTreeMap<String, String>> {
+        let root = root.canonicalize()?;
+        let mut names = files::list(&root)?;
+        let remote = Remote::new(server, token)?;
+        let identity = remote.identity()?;
+        if identity.workspace_id != workspace {
+            return Err("wrong workspace".into());
+        }
+        let heads = index(remote.manifest(&identity)?)?;
+        names.extend(heads.keys().cloned());
+        check_names(&names)?;
+        let mut result = BTreeMap::new();
+        for path in names {
+            let data = match files::read(&root, &path) {
+                Err(e) if files::oversized(&*e) => {
+                    result.insert(path, e.to_string());
+                    continue;
+                }
+                other => other?,
+            };
+            let action = match (data, heads.get(&path)) {
+                (None, Some(r)) if r.digest.is_some() => "download".into(),
+                (None, _) => "absent".into(),
+                (Some(bytes), head) => match validate(&bytes, Version::Local) {
+                    Err(e) => e.to_string(),
+                    Ok(()) => match head {
+                        None => "upload".into(),
+                        Some(h) if h.digest == Some(hash(&bytes)) => "identical".into(),
+                        _ => "no common version; preserve both copies".into(),
+                    },
+                },
+            };
+            result.insert(path, action);
+        }
+        Ok(result)
+    }
+    /// No implicit discovery. A different URL, root or workspace needs its own
+    /// binding. Credentials are supplied per call and are not persisted here.
+    pub fn enable(state: &Path, root: &Path, server: &str, workspace: Uuid, token: &str) -> Result<Self> {
+        let root = root.canonicalize()?;
+        if !root.is_dir() || !state.is_dir() || state.canonicalize()?.starts_with(&root) {
+            return Err("choose an existing state directory outside the workspace".into());
+        }
+        let guard = lock(state)?;
+        let path = state.join("client.db");
+        if path.try_exists()? {
+            return Err("already configured; use a separate state directory".into());
+        }
+        let identity = Remote::new(server, token)?.identity()?;
+        if identity.workspace_id != workspace {
+            return Err("token belongs to a different workspace".into());
+        }
+        let binding = Binding { root, server: server.into(), identity, enabled: true };
+        let db = Connection::open(path)?;
+        db.execute_batch(
+            "BEGIN;
+            CREATE TABLE binding (id INTEGER PRIMARY KEY CHECK(id=1), config TEXT NOT NULL);
+            CREATE TABLE snapshots (digest TEXT PRIMARY KEY, content BLOB NOT NULL);
+            CREATE TABLE files (path TEXT PRIMARY KEY, state TEXT NOT NULL);
+            CREATE INDEX by_identity ON files(json_extract(state,'$.base.file_id'));",
+        )?;
+        db.execute("INSERT INTO binding VALUES(1,?1)", [serde_json::to_string(&binding)?])?;
+        db.execute_batch("COMMIT;")?;
+        Ok(Self { binding, db, _lock: guard, cursor: 0 })
+    }
+
+    pub fn open(state: &Path) -> Result<Self> {
+        let path = state.join("client.db");
+        if !path.is_file() {
+            return Err("sync is not configured".into());
+        }
+        let guard = lock(state)?;
+        let db = Connection::open(path)?;
+        let json: String = db.query_row("SELECT config FROM binding WHERE id=1", [], |r| r.get(0))?;
+        let binding: Binding = serde_json::from_str(&json)?;
+        if state.canonicalize()?.starts_with(&binding.root) {
+            return Err("state inside workspace".into());
+        }
+        Ok(Self { binding, db, _lock: guard, cursor: 0 })
+    }
+
+    pub fn set_enabled(&mut self, enabled: bool) -> Result<()> {
+        self.binding.enabled = enabled;
+        self.db.execute("UPDATE binding SET config=?1 WHERE id=1", [serde_json::to_string(&self.binding)?])?;
+        Ok(())
+    }
+
+    pub fn status(&self) -> Result<Status> {
+        let mut status = Status { enabled: self.binding.enabled, pending: vec![], problems: BTreeMap::new() };
+        for path in paths(&self.db)? {
+            let record = load(&self.db, &path)?;
+            if record.pending.is_some() || record.local.as_ref() != record.base.as_ref().and_then(|b| b.digest.as_ref())
+            {
+                status.pending.push(path.clone());
+            }
+            if let Some(error) = record.scan_problem.or(record.problem) {
+                status.problems.insert(path, error);
+            }
+        }
+        Ok(status)
+    }
+
+    /// No HTTP here. Commit the entire directory scan or none of it.
+    pub fn scan(&mut self) -> Result<()> {
+        if !self.binding.enabled {
+            return Err("sync disabled".into());
+        }
+        let root = &self.binding.root;
+        let disk = files::list(root)?;
+        let tx = self.db.transaction()?;
+        let known = paths(&tx)?;
+        for path in disk.union(&known) {
+            let mut record = load(&tx, path)?;
+            let bytes = match files::read(root, path) {
+                // Keep the last known snapshot. Treating a skipped file as
+                // absent would turn a size limit into a remote deletion.
+                Err(e) if files::oversized(&*e) => {
+                    record.scan_problem = Some(e.to_string());
+                    save(&tx, path, &record)?;
+                    continue;
+                }
+                other => other?,
+            };
+            if disk.contains(path) != bytes.is_some() {
+                return Err("workspace changed during scan".into());
+            }
+            let digest = bytes.as_deref().map(hash);
+            if record.scan_problem.take().is_some() || record.local != digest {
+                if let (Some(d), Some(data)) = (&digest, bytes) {
+                    tx.execute("INSERT OR IGNORE INTO snapshots(digest,content) VALUES (?1,?2)", params![d, data])?;
+                }
+                record.local = digest;
+                record.problem = None;
+                save(&tx, path, &record)?;
+            }
+        }
+        if files::list(root)? != disk {
+            return Err("workspace changed during scan".into());
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// One explicit sync pass. A conflict never prevents unrelated files
+    /// from advancing. Failed transfers remain journaled for the next pass.
+    pub fn sync(&mut self, token: &str) -> Result<Status> {
+        self.scan()?;
+        let remote = Remote::new(&self.binding.server, token)?;
+        let manifest = remote.manifest(&self.binding.identity)?;
+        self.cursor = manifest.files.iter().map(|r| r.revision).max().unwrap_or(0);
+        let mut heads = index(manifest)?;
+        let mut names = paths(&self.db)?;
+        names.extend(heads.keys().cloned());
+        check_names(&names)?;
+        for name in names {
+            let mut record = load(&self.db, &name)?;
+            if record.scan_problem.is_some() {
+                continue;
+            }
+            let result = self.reconcile(&name, &mut record, &remote, &mut heads);
+            record.problem = result.err().map(|e| e.to_string());
+            save(&self.db, &name, &record)?;
+        }
+        self.status()
+    }
+
+    /// Foreground development mode, opt-in only. Release the state lock
+    /// between passes so status and disable are available while waiting.
+    pub fn watch(state: &Path, token: &str, mut report: impl FnMut(Result<Status>)) -> Result<()> {
+        use std::time::Duration;
+        let mut bound = None;
+        loop {
+            let mut client = Self::open(state)?;
+            if !client.binding.enabled {
+                return Ok(());
+            }
+            if bound.get_or_insert_with(|| client.binding.clone()) != &client.binding {
+                return Err("binding changed".into());
+            }
+            let result = client.sync(token);
+            let success = result.is_ok();
+            report(result);
+            let cursor = client.cursor;
+            let server = client.binding.server.clone();
+            drop(client);
+            if success && Remote::new(&server, token)?.wait(cursor).is_ok() {
+                continue;
+            }
+            std::thread::sleep(Duration::from_secs(5));
+        }
+    }
+
+    fn reconcile(
+        &self,
+        path: &str,
+        record: &mut Record,
+        remote: &Remote,
+        heads: &mut BTreeMap<String, Revision>,
+    ) -> Result<()> {
+        let mut stale_retries = 0;
+        loop {
+            if let Some(Transfer::Sending { before, commit }) = &record.pending {
+                match remote.commit(commit, &self.binding.identity)? {
+                    Some(revision) => {
+                        if heads.get(path).is_none_or(|head| head.revision < revision.revision) {
+                            heads.insert(path.into(), revision.clone());
+                        }
+                        record.pending = Some(Transfer::Installing { before: before.clone(), revision });
+                    }
+                    None => {
+                        record.pending = None;
+                        save(&self.db, path, record)?;
+                        stale_retries += 1;
+                        if stale_retries >= 8 {
+                            return Err("concurrent changes; retry on next pass".into());
+                        }
+                        *heads = index(remote.manifest(&self.binding.identity)?)?;
+                        let mut names = paths(&self.db)?;
+                        names.extend(heads.keys().cloned());
+                        check_names(&names)?;
+                    }
+                }
+                save(&self.db, path, record)?;
+                continue;
+            }
+            if let Some(Transfer::Installing { before, revision }) = &record.pending {
+                let actual = files::digest(&self.binding.root, path)?;
+                if actual != revision.digest {
+                    if actual != *before {
+                        // A new local edit arrived. Keep it. An acknowledged
+                        // pure upload can safely be its next merge base.
+                        if revision.digest == *before {
+                            record.base = Some(revision.clone());
+                        }
+                        record.pending = None;
+                        // Keep the scanned snapshot until the next scan
+                        // persists the newer bytes and their hash together.
+                        save(&self.db, path, record)?;
+                        return Err("edited during sync; rescan before continuing".into());
+                    }
+                    let data = revision.digest.as_deref().map(|d| snapshot(&self.db, d)).transpose()?;
+                    files::install(&self.binding.root, path, before, data.as_deref())?;
+                }
+                if files::digest(&self.binding.root, path)? != revision.digest {
+                    return Err("edited while applying revision".into());
+                }
+                record.local = revision.digest.clone();
+                record.base = Some(revision.clone());
+                record.pending = None;
+                save(&self.db, path, record)?;
+                continue;
+            }
+
+            let head = heads.get(path);
+            let base = record.base.as_ref();
+            if let Some(old) = base {
+                if head.is_none_or(|h| h.file_id != old.file_id || h.revision < old.revision) {
+                    return Err("remote file moved, missing or replaced; review identity".into());
+                }
+            }
+            if let Some(h) = head
+                && self.tracked_elsewhere(h, path)?
+            {
+                return Err("remote rename requires review".into());
+            }
+            let here = record.local.as_ref();
+            let there = head.and_then(|h| h.digest.as_ref());
+            let ancestor = base.and_then(|b| b.digest.as_ref());
+            if let Some(d) = here.filter(|_| here != ancestor) {
+                validate(&snapshot(&self.db, d)?, Version::Local)?;
+            }
+            if here == there {
+                record.base = head.cloned();
+                return Ok(());
+            }
+            if head.is_some() && base.is_none() && here.is_some() {
+                return Err("no common version; preserve both copies".into());
+            }
+            if here == ancestor {
+                let h = head.ok_or("missing remote head")?;
+                if there.is_some() {
+                    let bytes = remote.download(h)?;
+                    validate(&bytes, Version::Remote)?;
+                    cache(&self.db, &bytes)?;
+                }
+                record.pending = Some(Transfer::Installing { before: record.local.clone(), revision: h.clone() });
+            } else {
+                let data = if there == ancestor {
+                    if head.is_some() && there.is_none() {
+                        return Err("deleted path requires explicit restore".into());
+                    }
+                    here.map(|d| snapshot(&self.db, d)).transpose()?
+                } else {
+                    let (Some(b), Some(l), Some(_)) = (ancestor, here, there) else {
+                        return Err("delete versus edit; preserve both versions".into());
+                    };
+                    let base_bytes = snapshot(&self.db, b)?;
+                    let local_bytes = snapshot(&self.db, l)?;
+                    let remote_bytes = remote.download(head.unwrap())?;
+                    let xml = LeoMerge::merge(
+                        MergeBase::Xml(std::str::from_utf8(&base_bytes)?),
+                        std::str::from_utf8(&local_bytes)?,
+                        std::str::from_utf8(&remote_bytes)?,
+                    )
+                    .map_err(|e| serde_json::to_string(&e).unwrap())?;
+                    files::check_size(xml.len() as u64)?;
+                    cache(&self.db, xml.as_bytes())?;
+                    Some(xml.into_bytes())
+                };
+                if files::digest(&self.binding.root, path)? != record.local {
+                    return Err("edited before upload; rescan before continuing".into());
+                }
+                let id = head.map_or_else(Uuid::new_v4, |h| h.file_id);
+                let commit = Commit::new(id, path.into(), head.map_or(0, |h| h.revision), data.as_deref());
+                record.pending = Some(Transfer::Sending { before: record.local.clone(), commit });
+            }
+            save(&self.db, path, record)?;
+        }
+    }
+
+    fn tracked_elsewhere(&self, head: &Revision, path: &str) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM files WHERE path<>?1
+            AND json_extract(state,'$.base.file_id')=?2)",
+            params![path, head.file_id.to_string()],
+            |r| r.get(0),
+        )?)
+    }
+}
+
+fn index(m: Manifest) -> Result<BTreeMap<String, Revision>> {
+    let mut map = BTreeMap::new();
+    for entry in m.files {
+        path_key(&entry.path)?;
+        if !files::eligible(&entry.path) {
+            continue;
+        }
+        if entry.revision <= 0 || map.insert(entry.path.clone(), entry).is_some() {
+            return Err("invalid manifest".into());
+        }
+    }
+    Ok(map)
+}
+
+fn check_names(names: &BTreeSet<String>) -> Result<()> {
+    let mut keys = BTreeSet::new();
+    for path in names {
+        let key = path_key(path)?;
+        if !keys.insert(key) {
+            return Err("non-portable case or Unicode collision".into());
+        }
+    }
+    for key in &keys {
+        if key.match_indices('/').any(|(i, _)| keys.contains(&key[..i])) {
+            return Err("file/directory collision".into());
+        }
+    }
+    Ok(())
+}

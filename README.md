@@ -6,6 +6,8 @@ Thank you to the **[NSH (Native Shell)](https://github.com/longbridge/nsh)** tea
 
 [命令与保存事件速查（中文）](docs/commands.md)
 
+[工作区同步与合并（中文）](docs/sync.md) · [独立 Rust 同步服务](leo-nsh-sync/README.md)
+
 ## AI assistants
 
 Read the [Leo file guide for AI assistants](docs/ai-leo.md) or run `leonsh guide` offline. Both give the same instructions for creating outlines, identifying clones and editing the active document safely.

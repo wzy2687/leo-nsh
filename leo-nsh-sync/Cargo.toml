@@ -1,0 +1,17 @@
+[package]
+name = "leo-nsh-sync"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+members = ["protocol"]
+
+[dependencies]
+axum = "0.8"
+futures-util = "0.3"
+leo-sync-protocol = { path = "protocol" }
+rusqlite = { version = "0.37", features = ["bundled", "uuid"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
+uuid = { version = "1", features = ["v4"] }

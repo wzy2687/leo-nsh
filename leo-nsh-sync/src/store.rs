@@ -1,0 +1,222 @@
+//! A successful commit publishes an immutable revision, content and its new
+//! head together. No client-supplied path is ever used as a server filename.
+use leo_sync_protocol::{Commit, Identity, Manifest, Revision, hash, path_key};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use std::{path::Path, time::Duration};
+use uuid::Uuid;
+
+#[derive(Debug)]
+pub enum Error {
+    Invalid(&'static str),
+    Unauthorized,
+    NotFound,
+    Conflict(&'static str, i64),
+    Database(rusqlite::Error),
+    Unavailable,
+}
+impl From<rusqlite::Error> for Error {
+    fn from(e: rusqlite::Error) -> Self {
+        Self::Database(e)
+    }
+}
+pub type Result<T> = std::result::Result<T, Error>;
+pub struct Store(Connection);
+
+#[cfg(test)]
+mod tests;
+
+const COLUMNS: &str = "v.rev,v.file,v.path,v.digest,v.size,v.device,v.request,v.created";
+fn revision(row: &rusqlite::Row) -> rusqlite::Result<Revision> {
+    Ok(Revision {
+        revision: row.get(0)?,
+        file_id: row.get(1)?,
+        path: row.get(2)?,
+        digest: row.get(3)?,
+        size: row.get(4)?,
+        device_id: row.get(5)?,
+        request_id: row.get(6)?,
+        created_at: row.get(7)?,
+    })
+}
+
+impl Store {
+    pub fn open(dir: &Path, init: bool) -> Result<Self> {
+        let path = dir.join("sync.db");
+        if !init && !path.is_file() {
+            return Err(Error::Invalid("initialize the data directory first"));
+        }
+        let db = Connection::open(path)?;
+        db.busy_timeout(Duration::from_secs(5))?;
+        db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
+        if init {
+            db.execute_batch(include_str!("schema.sql"))?;
+        }
+        Ok(Self(db))
+    }
+
+    pub fn create_workspace(&self, name: &str) -> Result<Uuid> {
+        let id = Uuid::new_v4();
+        self.0.execute("INSERT INTO workspaces(id,name) VALUES (?1,?2)", params![id, name])?;
+        Ok(id)
+    }
+
+    pub fn register(&self, workspace: Uuid, name: &str) -> Result<(Uuid, String)> {
+        let id = Uuid::new_v4();
+        let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        self.0.execute(
+            "INSERT INTO devices(id, workspace, name, token_hash) VALUES (?1,?2,?3,?4)",
+            params![id, workspace, name, hash(token.as_bytes())],
+        )?;
+        Ok((id, token))
+    }
+
+    pub fn revoke(&self, device: Uuid) -> Result<()> {
+        let n = self.0.execute("UPDATE devices SET token_hash=NULL WHERE id=?1", [device])?;
+        if n == 0 {
+            return Err(Error::NotFound);
+        }
+        Ok(())
+    }
+
+    pub fn inventory(&self) -> Result<Vec<serde_json::Value>> {
+        let mut stmt = self.0.prepare(
+            "SELECT w.id,w.name,d.id,d.name,d.token_hash IS NOT NULL
+            FROM workspaces w LEFT JOIN devices d ON w.id=d.workspace ORDER BY w.name,d.name",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(serde_json::json!({
+                "workspace_id":r.get::<_,Uuid>(0)?, "workspace":r.get::<_,String>(1)?,
+                "device_id":r.get::<_,Option<Uuid>>(2)?, "device":r.get::<_,Option<String>>(3)?,
+                "active":r.get::<_,bool>(4)?
+            }))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn authenticate(&self, digest: &str) -> Result<Identity> {
+        self.0
+            .query_row("SELECT workspace,id FROM devices WHERE token_hash=?1", [digest], |r| {
+                Ok(Identity { workspace_id: r.get(0)?, device_id: r.get(1)? })
+            })
+            .optional()?
+            .ok_or(Error::Unauthorized)
+    }
+
+    pub fn manifest(&self, identity: Identity) -> Result<Manifest> {
+        let mut stmt = self.0.prepare(&format!(
+            "SELECT {COLUMNS} FROM heads h
+            JOIN versions v ON v.rev=h.rev WHERE h.workspace=?1 ORDER BY h.path_key"
+        ))?;
+        let files = stmt.query_map([identity.workspace_id], revision)?.collect::<rusqlite::Result<_>>()?;
+        Ok(Manifest { identity, files })
+    }
+
+    pub fn latest(&self, identity: Identity) -> Result<i64> {
+        Ok(self.0.query_row(
+            "SELECT coalesce(max(rev),0) FROM versions WHERE workspace=?1",
+            [identity.workspace_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn history(&self, identity: Identity, file: Uuid) -> Result<Vec<Revision>> {
+        let mut stmt = self.0.prepare(&format!(
+            "SELECT {COLUMNS} FROM versions v
+            WHERE workspace=?1 AND file=?2 ORDER BY rev DESC"
+        ))?;
+        let rows = stmt.query_map(params![identity.workspace_id, file], revision)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn download(&self, identity: Identity, rev: i64) -> Result<Vec<u8>> {
+        self.0
+            .query_row(
+                "SELECT o.content FROM versions v JOIN objects o ON o.digest=v.digest
+             WHERE v.workspace=?1 AND v.rev=?2",
+                params![identity.workspace_id, rev],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or(Error::NotFound)
+    }
+
+    pub fn commit(&mut self, identity: Identity, c: Commit) -> Result<Revision> {
+        let content = c.verify().map_err(Error::Invalid)?;
+        let key = path_key(&c.path).map_err(Error::Invalid)?;
+        let ws = identity.workspace_id;
+        let tx = self.0.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Check receipts before the version comparison: the original reply
+        // may have been lost and other devices may have committed since.
+        let receipt = tx
+            .query_row(
+                &format!(
+                    "SELECT {COLUMNS},v.expected FROM versions v
+            WHERE workspace=?1 AND device=?2 AND request=?3"
+                ),
+                params![ws, identity.device_id, c.request_id],
+                |r| Ok((revision(r)?, r.get::<_, i64>(8)?)),
+            )
+            .optional()?;
+        if let Some((prev, expected)) = receipt {
+            if prev.file_id != c.file_id || prev.path != c.path || prev.digest != c.digest || expected != c.expected {
+                return Err(Error::Conflict("request_id_reused", prev.revision));
+            }
+            return Ok(prev);
+        }
+        let current = tx
+            .query_row(
+                &format!(
+                    "SELECT {COLUMNS} FROM heads h JOIN versions v ON h.rev=v.rev
+            WHERE h.workspace=?1 AND h.file=?2"
+                ),
+                params![ws, c.file_id],
+                revision,
+            )
+            .optional()?;
+        let actual = current.as_ref().map_or(0, |v| v.revision);
+        if actual != c.expected {
+            return Err(Error::Conflict("stale_revision", actual));
+        }
+        if let Some(head) = current.as_ref() {
+            if c.delete && (head.digest.is_none() || head.path != c.path) {
+                return Err(Error::Conflict("invalid_delete", actual));
+            }
+        }
+
+        // Reserve tombstone names too. Only a participant with the exact
+        // deletion revision and original file ID can restore a deleted path.
+        let occupied = tx
+            .query_row(
+                "SELECT rev FROM heads WHERE workspace=?1 AND file<>?2 AND
+            (path_key=?3 OR instr(path_key,?3||'/')=1 OR instr(?3,path_key||'/')=1) LIMIT 1",
+                params![ws, c.file_id, key],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?;
+        if let Some(rev) = occupied {
+            return Err(Error::Conflict("path_taken", rev));
+        }
+
+        let size = content.as_ref().map_or(0, Vec::len);
+        if let Some(data) = content {
+            tx.execute(
+                "INSERT INTO objects(digest,content) VALUES (?1,?2) ON CONFLICT DO NOTHING",
+                params![c.digest, data],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO versions(workspace,file,path,digest,size,device,request,expected)
+            VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![ws, c.file_id, c.path, c.digest, size, identity.device_id, c.request_id, c.expected],
+        )?;
+        let rev = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO heads(workspace,file,path_key,rev) VALUES(?1,?2,?3,?4)
+            ON CONFLICT(workspace,file) DO UPDATE SET path_key=excluded.path_key,rev=excluded.rev",
+            params![ws, c.file_id, key, rev],
+        )?;
+        let result = tx.query_row(&format!("SELECT {COLUMNS} FROM versions v WHERE rev=?1"), [rev], revision)?;
+        tx.commit()?;
+        Ok(result)
+    }
+}

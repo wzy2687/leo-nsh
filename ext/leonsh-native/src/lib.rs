@@ -12,6 +12,8 @@ pub mod merge;
 pub mod model;
 pub mod script;
 pub mod sentinels;
+#[cfg(feature = "sync")]
+pub mod sync;
 pub mod ua;
 pub mod undo;
 pub mod workspace;

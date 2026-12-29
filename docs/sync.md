@@ -1,8 +1,8 @@
 # LeoNSH 工作区多机同步与三方合并
 
-> **当前进度**。第一期已提供独立的 `.leo` 三方合并引擎、离线测试工具和自动化测试。工作区同步服务、设置页、正式命令和冲突视图仍是设计提案，面向同一用户的 3～5 台设备。
+> **当前进度**。第一期的 LeoMerge 和第二期的 [独立同步服务](../leo-nsh-sync/README.md)、开发版同步客户端已实现。桌面设置页、打开文档的刷新与冲突视图属于第三期。下文标为拟议的功能尚未接入。
 
-**同步默认关闭。每台机器都必须由用户在 Settings → Sync 中指定本地目录和服务地址，并明确启用同步。** 未配置的机器只在本地读写文件。`ln-pim-workspace` 是示例目录名，LeoNSH 不会自动创建或识别同名目录来启用同步。
+**同步默认关闭。每台机器都必须由用户指定本地目录和服务地址，并明确启用同步。** 当前通过开发命令 `enable` 配置，第三期将接入 Settings → Sync。未配置的机器只在本地读写文件。`ln-pim-workspace` 是示例目录名，LeoNSH 不会自动创建或识别同名目录来启用同步。
 
 启用后，每台机器在选定的目录里保留一份完整的工作区。在办公室和家里分别离线编辑同一份大纲，联网后，LeoNSH 自动合并能够确定的修改。遇到冲突，保留双方版本，只暂停受影响的文件或文件组。
 
@@ -20,7 +20,7 @@ cargo +1.98.0 run --manifest-path ext/leonsh-native/Cargo.toml --example leo-mer
 
 - 共同版本通常为 `MergeBase::Xml`。仅当确认同一文档最初没有任何节点时，才可用 `--empty-base` 替代 `base.leo`，对应 `MergeBase::Empty`。丢失共同版本时传 `MergeBase::Missing`，引擎拒绝合并。不要用空文件或默认节点代替共同版本。
 - 成功时示例创建新文件，退出码为 0。节点或结构冲突时向标准错误输出 JSON，退出码为 1。输入错误、外部依赖、校验或文件操作失败时退出码为 2。示例不覆盖已有文件，不向 XML 写入冲突标记。
-- 首期支持独立的 UTF-8 Leo XML 大纲。正文按整个字段比较。双方同时重排、克隆位置不明确、存在需要联动的外部文件、输入结构或元数据无法可靠读取时，保留原始版本供人工处理。`.leojs`、按行合并、工作区写回和 Git 驱动尚未接入。
+- 首期支持独立的 UTF-8 Leo XML 大纲。正文按整个字段比较。双方同时重排、克隆位置不明确、存在需要联动的外部文件、输入结构或元数据无法可靠读取时，保留原始版本供人工处理。`.leojs`、按行合并和 Git 驱动尚未接入。
 
 ### 如何验证
 
@@ -36,6 +36,64 @@ cargo +1.98.0 test --manifest-path ext/leonsh-native/Cargo.toml --all-targets
 ```powershell
 cargo +1.98.0 build --manifest-path ext/leonsh-native/Cargo.toml --example leo-merge
 python tests/leo_merge_compat.py ext/leonsh-native/target/debug/examples/leo-merge.exe
+```
+
+## 第二期已实现的工作区同步
+
+**先用独立的测试目录，关闭参与测试的文档。** [开发客户端](../ext/leonsh-native/examples/leo-sync.rs) 直接读写磁盘，尚不能感知编辑器内未保存的输入。服务端可以存储任意文件内容，当前 [客户端](../ext/leonsh-native/src/sync.rs) 只同步独立的 `.leo` 文件，排除 `mySettings.leo`、临时文件和 `.git`。需要外部文件的大纲会报告问题，不触发脚本或回写外部文件。单文件上限 16 MiB。
+
+### 配置与试用
+
+1. 在一台机器上按 [服务端说明](../leo-nsh-sync/README.md) 构建服务，创建一个工作区并为每台设备分别注册令牌。远程连接使用 HTTPS，回环地址上的 HTTP 仅用于同机测试。
+2. 在每台设备上准备好本地根目录和**位于工作区外**的独立状态目录。状态目录保存 `client.db`，包含设备绑定、共同版本、待处理操作和内容快照，不随工作区传输。目录路径可以因机器而异。
+3. 在仓库根目录构建客户端，设置本进程的 `LEO_SYNC_TOKEN`，先预览要同步的文件。下例适用于 PowerShell，路径和工作区 ID 按本机情况替换。
+
+```powershell
+cargo +1.98.0 build --locked --manifest-path ext/leonsh-native/Cargo.toml --features sync --example leo-sync
+$client = '.\ext\leonsh-native\target\debug\examples\leo-sync.exe'
+$root = Join-Path $HOME 'ln-pim-workspace'
+$state = Join-Path $HOME 'leo-sync-client-state'
+New-Item -ItemType Directory -Force -Path $root, $state | Out-Null
+$server = 'http://127.0.0.1:7816'
+$workspace = Read-Host 'Workspace ID'
+$env:LEO_SYNC_TOKEN = [System.Net.NetworkCredential]::new('', (Read-Host 'Device token' -AsSecureString)).Password
+& $client preview $root $server $workspace
+```
+
+`preview` 只获取远端清单并在本机比较，显示 `upload`、`download`、`identical` 或需要处理的问题。检查清单后，用下面的命令显式绑定并同步。`enable` 单独执行只校验身份和保存配置，不传输大纲。
+
+```powershell
+& $client enable $state $root $server $workspace
+& $client sync $state
+& $client status $state
+& $client watch $state
+```
+
+| 开发命令 | 行为 |
+| --- | --- |
+| `scan STATE` | 离线扫描并持久化本地修改或删除，不连接服务 |
+| `status STATE` | 查看上次扫描的待处理路径和问题，无需设备令牌 |
+| `sync STATE` | 扫描并执行一轮同步，先保存本地队列，再读取远端清单 |
+| `watch STATE` | 前台运行，监听 SSE 通知并定期补扫，断网后重试。Ctrl+C 结束本次运行 |
+| `disable STATE`、`resume STATE` | 停用或恢复原绑定。停用保留两侧数据，恢复后需要重新运行 `sync` 或 `watch` |
+
+同一状态目录一次只允许一个进程处理同步。更换工作区、目录、设备或服务地址时使用新的状态目录，并重新预览和启用。令牌通过环境变量传入，退出测试后可用 `Remove-Item Env:LEO_SYNC_TOKEN` 清除当前进程的值。
+
+### 冲突和恢复边界
+
+每个文件独立推进。内容冲突、缺少共同版本、删除与修改并发时，`problems` 会列出受影响路径，原文件和远端历史都保留。可以先另存双方副本，确认内容后再统一。`sync` 返回 0 表示本轮没有待处理问题，1 表示存在文件问题，2 表示配置、连接或扫描失败。目录不可读、符号链接或跨平台路径冲突会暂停扫描，避免误传删除。
+
+客户端先持久化请求，再提交并核对回执，最后复查磁盘、写回并推进共同版本。服务端支持按文件 ID 改名。开发客户端还没有改名确认界面，直接在磁盘改名可能会表现为删除和新建，远端同 ID 改名会暂停并提示人工核对。删除记录和历史快照目前持续保留，尚未按期限清理。
+
+### 第二期自动化测试
+
+先构建上述客户端，再从仓库根目录执行下列命令。`tests/sync_e2e.py` 只在临时目录和随机回环端口运行，使用真实服务进程和不同本地根目录，覆盖断网、三台设备同时提交、三方合并、回执丢失、超限文件、冲突隔离、删除、通知和撤销令牌。
+
+```powershell
+cargo +1.98.0 test --locked --manifest-path leo-nsh-sync/Cargo.toml --workspace
+cargo +1.98.0 test --locked --manifest-path ext/leonsh-native/Cargo.toml --features sync --lib -- sync::
+cargo +1.98.0 build --locked --manifest-path leo-nsh-sync/Cargo.toml
+python tests/sync_e2e.py leo-nsh-sync/target/debug/leo-nsh-sync.exe ext/leonsh-native/target/debug/examples/leo-sync.exe
 ```
 
 ## 工作区与设备
@@ -67,7 +125,7 @@ python tests/leo_merge_compat.py ext/leonsh-native/target/debug/examples/leo-mer
 | Home-PC | `D:\pim\ln-pim-workspace` | `D:\pim\ln-pim-workspace\学习\rust.leo` |
 | MacBook | `~/Documents/ln-pim-workspace` | `~/Documents/ln-pim-workspace/学习/rust.leo` |
 
-### 工作区设置与首次启用
+### 拟议的桌面工作区设置与首次启用
 
 **Settings → Sync** 的两个必填项初始均为空。设置仅对本机生效，其他设备的配置和大纲内的 `@settings` 都不能替本机启用同步。
 
@@ -109,11 +167,11 @@ python tests/leo_merge_compat.py ext/leonsh-native/target/debug/examples/leo-mer
 | Revision | 由服务端分配，标识文件或文件组的已提交版本 |
 | 内容哈希 | 校验传输内容、识别重复文件和本机同步写入产生的事件 |
 
-服务端建议采用 Rust、Axum、SQLite 和按内容哈希存储的文件。SQLite 记录工作区清单、版本、文件关系、删除记录和提交来源。客户端通过 HTTPS 传输数据，每台设备使用可单独撤销的令牌。通过 SSE 或 WebSocket 通知客户端拉取变更，重连时按版本补齐遗漏。
+第二期服务端采用 Rust、Axum 和 SQLite。SQLite 记录工作区清单、版本、文件关系、删除记录和提交来源，并按内容哈希存储文件字节。跨机器连接通过 HTTPS 反向代理，每台设备使用可单独撤销的令牌。SSE 通知客户端拉取变更，重连时通过清单补齐遗漏。
 
-客户端在工作区外保存设备凭据、上次成功同步的快照和持久化待同步队列。个人设置 `~/leo-nsh/mySettings.leo`、编辑器标签、分栏、光标和缓存默认留在本机。工作区内的临时文件、锁文件和同步备份不上传。
+客户端在工作区外保存设备绑定、上次成功同步的快照和持久化待同步队列。开发客户端从环境变量读取令牌，不将其写入数据库。个人设置 `~/leo-nsh/mySettings.leo`、编辑器标签、分栏、光标和缓存默认留在本机。工作区内的临时文件、锁文件和同步备份不上传。
 
-## 从本地保存到多机同步
+## 拟议的编辑器保存与多机同步流程
 
 沿用现有的 [5 秒自动保存和关闭时保存](../src/store.ts)。手动编辑和 AI 修改走同一条路径。只有已启用工作区内的文件在本地保存成功后才进入以下流程。界面区分「已保存到本机」与「已同步」，退出应用时无需等待网络恢复。
 
@@ -249,7 +307,7 @@ def merge_field(base, local, remote):
 
 检查顶层及每个父节点的子节点顺序、引用次数和可达性。每个引用都必须能找到对应节点。发现循环引用、悬空引用、意外丢失的节点或空结果时，停止自动写回并保留原始版本。例如，A 把 P 移到 Q 下，B 把 Q 移到 P 下，两次移动单独看都合法，合并后却会形成环。选中位置、展开状态等界面偏好不参与正文冲突判断。
 
-## 同步状态、冲突处理与写回
+## 拟议的桌面同步状态、冲突处理与写回
 
 启用后，**Settings → Sync** 显示当前本地目录和服务地址，提供「停用同步」按钮。用户可以设置设备名称、自动上传、自动刷新、附件同步和历史保留期限，也可以手动同步。在左下角的 **Sync** 标签页显示设备连接状态、上次成功时间和待处理文件。
 
