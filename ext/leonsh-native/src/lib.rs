@@ -8,6 +8,7 @@ pub mod find;
 pub mod importer;
 pub mod langs;
 pub mod leojs;
+pub mod merge;
 pub mod model;
 pub mod script;
 pub mod sentinels;

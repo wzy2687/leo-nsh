@@ -1,12 +1,42 @@
 # LeoNSH 工作区多机同步与三方合并
 
-> **设计提案，尚未实现。** 面向同一用户的 3～5 台设备。下文的同步服务、设置、命令和冲突视图都是拟议功能。
+> **当前进度**。第一期已提供独立的 `.leo` 三方合并引擎、离线测试工具和自动化测试。工作区同步服务、设置页、正式命令和冲突视图仍是设计提案，面向同一用户的 3～5 台设备。
 
 **同步默认关闭。每台机器都必须由用户在 Settings → Sync 中指定本地目录和服务地址，并明确启用同步。** 未配置的机器只在本地读写文件。`ln-pim-workspace` 是示例目录名，LeoNSH 不会自动创建或识别同名目录来启用同步。
 
 启用后，每台机器在选定的目录里保留一份完整的工作区。在办公室和家里分别离线编辑同一份大纲，联网后，LeoNSH 自动合并能够确定的修改。遇到冲突，保留双方版本，只暂停受影响的文件或文件组。
 
 **保留现有 `.leo` 格式。** 同步信息单独存储，已有 GNX 保持不变，原版 Leo Editor 仍可打开大纲。同步以保存成功的版本为单位，不逐键广播输入。
+
+## 第一期已实现的离线合并
+
+[LeoMerge](../ext/leonsh-native/src/merge.rs) 是独立的 Rust 模块。`LeoMerge::merge(base, local, remote)` 接收同一文档的 XML 快照。调用方负责确认文件身份并保留三个输入。引擎不访问工作区、不联网、不执行脚本。成功时返回已重新解析、核对节点与有序引用的 XML。失败时返回结构化错误，冲突按 GNX 和字段或父节点定位。
+
+在仓库根目录可用 [开发示例](../ext/leonsh-native/examples/leo-merge.rs) 比较三份本地文件。最后一个参数必须是尚不存在的输出路径。以下示例使用已安装的 Rust 1.98.0 工具链。
+
+```sh
+cargo +1.98.0 run --manifest-path ext/leonsh-native/Cargo.toml --example leo-merge -- base.leo local.leo remote.leo merged.leo
+```
+
+- 共同版本通常为 `MergeBase::Xml`。仅当确认同一文档最初没有任何节点时，才可用 `--empty-base` 替代 `base.leo`，对应 `MergeBase::Empty`。丢失共同版本时传 `MergeBase::Missing`，引擎拒绝合并。不要用空文件或默认节点代替共同版本。
+- 成功时示例创建新文件，退出码为 0。节点或结构冲突时向标准错误输出 JSON，退出码为 1。输入错误、外部依赖、校验或文件操作失败时退出码为 2。示例不覆盖已有文件，不向 XML 写入冲突标记。
+- 首期支持独立的 UTF-8 Leo XML 大纲。正文按整个字段比较。双方同时重排、克隆位置不明确、存在需要联动的外部文件、输入结构或元数据无法可靠读取时，保留原始版本供人工处理。`.leojs`、按行合并、工作区写回和 Git 驱动尚未接入。
+
+### 如何验证
+
+运行 [Rust 合并测试](../ext/leonsh-native/src/merge/tests.rs) 和整个原生模块的回归测试。
+
+```sh
+cargo +1.98.0 test --manifest-path ext/leonsh-native/Cargo.toml --lib -- merge::
+cargo +1.98.0 test --manifest-path ext/leonsh-native/Cargo.toml --all-targets
+```
+
+[跨编辑器测试](../tests/leo_merge_compat.py) 需要能够导入原版 Leo 的 Python 环境。下面以 PowerShell 为例。测试在临时目录内运行示例，用原版 Leo 的 `FastRead` 和 `checkOutline()` 检查独立顶层节点与 `md-ex.leo` 的克隆，再核对冲突报告和输入保护。
+
+```powershell
+cargo +1.98.0 build --manifest-path ext/leonsh-native/Cargo.toml --example leo-merge
+python tests/leo_merge_compat.py ext/leonsh-native/target/debug/examples/leo-merge.exe
+```
 
 ## 工作区与设备
 

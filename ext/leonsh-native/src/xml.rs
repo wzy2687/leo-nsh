@@ -375,6 +375,8 @@ fn below_thin(outline: &Outline, root: &crate::model::VNode) -> Option<String> {
     (was.as_ref() != Some(&all)).then(|| crate::ua::pickle_hex(&all))
 }
 
+pub(crate) const MAX_VNODE_DEPTH: usize = 501;
+
 fn write_vnode<'a>(
     out: &mut String,
     outline: &'a Outline,
@@ -385,7 +387,7 @@ fn write_vnode<'a>(
     path: &mut PosPath,
 ) {
     let Some(node) = outline.nodes.get(gnx) else { return };
-    if path.len() > 501 {
+    if path.len() > MAX_VNODE_DEPTH {
         return;
     }
     out.push_str("<v t=\"");
