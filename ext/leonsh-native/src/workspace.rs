@@ -149,6 +149,8 @@ pub struct OpenDoc {
     pub read_as_json: bool,
     is_personal: bool,
     trusted_hooks: Option<String>,
+    /// The save hooks last reported as skipped because their command is not defined here.
+    missing_hooks: Vec<String>,
 }
 
 pub(crate) fn text_hash(text: &str) -> u64 {
@@ -185,6 +187,7 @@ impl OpenDoc {
             read_as_json: false,
             is_personal: false,
             trusted_hooks: None,
+            missing_hooks: Vec::new(),
         }
     }
 
@@ -3911,6 +3914,42 @@ mod tests {
         assert_eq!(ws.active_id, Some(other));
         assert_eq!(std::fs::read(&leo).unwrap(), saved);
         assert_eq!(std::fs::read_to_string(external).unwrap(), "outside change");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn save_hooks_naming_unknown_commands_are_skipped_and_reported_once() {
+        let dir = scratch("missing_command");
+        let path = dir.join("book.leo").to_string_lossy().into_owned();
+        let mut ws = Workspace::new();
+        let id = ws.new_outline();
+        let o = &mut ws.active_doc_mut().unwrap().outline;
+        o.set_headline(&[0], "book".into()).unwrap();
+        o.set_body(&[0], "@on-save1 @command elsewhere(1)\n@on-save2 @command elsewhere(2)\nText".into()).unwrap();
+        // Nothing would run: there is no consent to ask for, and the write is not stopped.
+        assert!(ws.pending_save_hooks(id, &path).is_empty());
+        ws.save_active(Some(&path)).unwrap();
+        let skipped = |ws: &Workspace| ws.logs.iter().filter(|l| l.text.starts_with("Skipped save hook, unknown command")).count();
+        assert_eq!(skipped(&ws), 2);
+        assert!(ws.logs.iter().any(|l| l.text == "Skipped save hook, unknown command: elsewhere(1) (save1, in \"book\")"));
+        ws.set_body_at("0", "@on-save1 @command elsewhere(1)\n@on-save2 @command elsewhere(2)\nMore".into());
+        ws.auto_save_doc(id).unwrap();
+        assert_eq!(skipped(&ws), 2);
+        assert!(std::fs::read_to_string(&path).unwrap().contains("More"));
+        // A hook that does run still needs consent, with the unknown one beside it.
+        ws.set_body_at("0", "@on-save1 @command elsewhere(1)\n@on-save1 g.es('ran')\n".into());
+        assert!(ws.auto_save_doc(id).is_err());
+        let token = ws.pending_save_hooks(id, &path);
+        assert!(ws.decide_save_hooks(id, &path, token, true));
+        ws.auto_save_doc(id).unwrap();
+        assert!(ws.logs.iter().any(|l| l.text == "ran"));
+        // Once the command exists it is a script like any other, and is asked about.
+        let o = &mut ws.active_doc_mut().unwrap().outline;
+        let command = o.insert_child(&[0], "@command elsewhere").unwrap();
+        o.set_body(&command, "g.es('found')".into()).unwrap();
+        assert!(!ws.pending_save_hooks(id, &path).is_empty());
+        assert!(ws.auto_save_doc(id).is_err());
+        assert!(!ws.logs.iter().any(|l| l.text == "found"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

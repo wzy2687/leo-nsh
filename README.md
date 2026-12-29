@@ -199,6 +199,8 @@ For a longer script, write `@on-save1 dosth` and put the script in a node titled
 
 These actions use the same local permission prompt. Changing the expanded command script also requires approval. At each phase the document's settings hooks run before its body actions, which follow outline and line order. Each cloned node runs its actions once. Both `p` and `c.p` refer to the declaring node during its action. LeoNSH restores your selection afterwards.
 
+A line that names its command with `@command`, such as `@on-save1 @command report(1)`, is skipped when this computer has no command of that name. LeoNSH notes it once in **Log** and saves as usual, so an outline shared between computers still saves where a personal command is absent. Such a line needs no approval until the command exists. Without `@command`, an unknown name still runs as a script.
+
 `@ignore` branches and fenced code examples are skipped. Markdown export omits action lines. Keep important actions outside externally regenerated trees, since reimporting changed Markdown can replace nodes and their local directives.
 
 #### Commands with arguments

@@ -17,7 +17,8 @@ export interface SnapshotHook {
   action:
     | ({ kind: "script" } & Script)
     | { kind: "command"; name: string; script: Script; params?: { args?: unknown[]; output?: string | null } }
-    | { kind: "invalid"; reason: string };
+    | { kind: "invalid"; reason: string }
+    | { kind: "missing"; call: string };
   owner: string | null;
 }
 
@@ -59,6 +60,8 @@ function entry(hook: SnapshotHook, note: HookNote | undefined, n: number): strin
   const head = `${n}. ${hook.tag === "save1" ? "Before saving" : "After saving"}, in ${where(note)}`;
   const action = hook.action;
   if (action.kind === "invalid") return [head, CODE + "cannot run: " + clip(action.reason)];
+  // Defined on another computer, perhaps: the save goes on without it.
+  if (action.kind === "missing") return [head, CODE + "skipped, unknown command: " + clip(action.call)];
   if (action.kind === "script") {
     return [`${head} (${LANGUAGES[action.language] ?? action.language})`, ...excerpt(action.code)];
   }
@@ -75,7 +78,8 @@ function entry(hook: SnapshotHook, note: HookNote | undefined, n: number): strin
 
 /** The list of scripts for the prompt: a count, then every hook with the start of its code. */
 export function describeSaveHooks(hooks: SnapshotHook[], notes: HookNote[]): string {
-  const count = hooks.length === 1 ? "1 script of this outline will run:" : `${hooks.length} scripts of this outline will run:`;
+  const running = hooks.filter((hook) => hook.action.kind !== "missing").length;
+  const count = running === 1 ? "1 script of this outline will run:" : `${running} scripts of this outline will run:`;
   const lines = [count];
   hooks.slice(0, MAX_HOOKS).forEach((hook, i) => lines.push(...entry(hook, notes[i], i + 1)));
   const rest = hooks.length - MAX_HOOKS;

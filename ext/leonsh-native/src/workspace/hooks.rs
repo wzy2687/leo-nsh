@@ -10,6 +10,9 @@ enum Action {
     Script { language: String, code: String },
     Command(commands::Invocation),
     Invalid { reason: String },
+    // `@command name(...)` with no such command here: another computer's personal settings
+    // may define it. Nothing runs, so there is nothing to trust and the save goes on.
+    Missing { call: String },
 }
 
 #[derive(Clone, Serialize)]
@@ -132,8 +135,8 @@ pub(super) fn collect_local(
                 },
             }
         } else if explicit.is_some() {
-            Action::Invalid {
-                reason: format!("Unknown command: {text}"),
+            Action::Missing {
+                call: text.to_owned(),
             }
         } else {
             Action::Script {
@@ -156,6 +159,10 @@ fn snapshot(target: &str, hooks: &[SaveHook]) -> String {
     serde_json::to_string(&(target, hooks)).expect("only strings in a save hook")
 }
 
+fn runs(hook: &SaveHook) -> bool {
+    !matches!(hook.action, Action::Missing { .. })
+}
+
 impl Workspace {
     fn editing_personal_settings(&self, doc: &OpenDoc, target: &str) -> bool {
         self.personal.matches(target)
@@ -171,7 +178,8 @@ impl Workspace {
             return String::new();
         };
         let hooks = collect_local(&doc.outline, target, &self.personal.commands);
-        if hooks.is_empty() || self.editing_personal_settings(doc, target) {
+        // Hooks that only name unknown commands run nothing: no question to ask.
+        if !hooks.iter().any(runs) || self.editing_personal_settings(doc, target) {
             return String::new();
         }
         let token = snapshot(target, &hooks);
@@ -233,10 +241,27 @@ impl Workspace {
         {
             return self.write_doc(id, target, expected);
         }
-        if !local.is_empty() && doc.trusted_hooks.as_ref() != Some(&snapshot(&target, &local)) {
+        let untrusted = local.iter().any(runs) && doc.trusted_hooks.as_ref() != Some(&snapshot(&target, &local));
+        // Said once for each change, not at every automatic save.
+        let missing: Vec<String> = local
+            .iter()
+            .filter_map(|hook| match &hook.action {
+                Action::Missing { call } => Some(format!("{} ({}, in \"{}\")", call, hook.tag, hook.place)),
+                _ => None,
+            })
+            .collect();
+        let news = (doc.missing_hooks != missing).then(|| missing.clone());
+        if let Some(doc) = self.docs.iter_mut().find(|doc| doc.id == id) {
+            doc.missing_hooks = missing;
+        }
+        for call in news.iter().flatten() {
+            self.log_info(format!("Skipped save hook, unknown command: {call}"));
+        }
+        if untrusted {
             local.clear();
             self.log_info("Skipped untrusted local save hooks.");
         }
+        local.retain(runs);
         let global = self.personal.hooks.clone();
         let previous = self.active_id.replace(id);
         let before = serde_json::json!({"tag":"save1", "fileName":target, "ok":null, "error":null});
@@ -276,6 +301,7 @@ impl Workspace {
         let result = match &hook.action {
             Action::Command(call) => self.invoke_command(call),
             Action::Invalid { reason } => Err(reason.clone()),
+            Action::Missing { .. } => Ok(()),
             Action::Script { language, code } => match language.as_str() {
                 "javascript" | "typescript" | "js" | "ts" | "python" => {
                     self.run_script_code(code, language)
