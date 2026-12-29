@@ -26,6 +26,26 @@ fn event(reader: &mut BufReader<TcpStream>) -> Value {
     panic!("Stream ended early")
 }
 
+#[cfg(feature = "sync")]
+#[test]
+fn sync_refresh_updates_both_pinned_views_when_the_root_moves() {
+    let path = std::env::temp_dir().join(format!("leo-preview-{}.leo", uuid::Uuid::new_v4()));
+    let before = r#"<leo_file><vnodes><v t="book"><vh>Book</vh></v></vnodes><tnodes><t tx="book">old</t></tnodes></leo_file>"#;
+    let after = before.replace("<vnodes>", r#"<vnodes><v t="other"><vh>Other</vh></v>"#).replace(">old<", ">new text<");
+    for mindmap in [false, true] {
+        std::fs::write(&path, before).unwrap();
+        let mut engine = LeoEngine::new();
+        assert!(engine.open_file(path.to_string_lossy().into_owned()).is_empty());
+        let url = if mindmap { engine.start_mind_map_preview() } else { engine.start_browser_preview() };
+        let mut stream = request_page(&url, "events", None);
+        assert_eq!(event(&mut stream)["changed"][0]["markdown"], "old\n");
+        engine.ws.apply_sync(&path, Some(after.as_bytes()), false, || Ok(std::fs::write(&path, &after)?)).unwrap();
+        assert!(engine.sync_browser_preview());
+        assert_eq!(event(&mut stream)["changed"][0]["markdown"], "new text\n");
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
 fn post_click(url: &str, id: usize, origin: Option<&str>) -> String {
     let (addr, token) = url.strip_prefix("http://").unwrap().split_once('/').unwrap();
     let mut stream = TcpStream::connect(addr).unwrap();

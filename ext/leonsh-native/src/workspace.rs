@@ -6,6 +6,8 @@ pub(crate) mod ai;
 mod commands;
 mod hooks;
 mod personal;
+#[cfg(feature = "sync")]
+mod sync;
 
 use crate::atfile;
 use crate::find::{self, NavEntryDto, SearchHit, SearchOptions};

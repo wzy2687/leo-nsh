@@ -12,6 +12,7 @@ import { ScriptButtons } from "./ScriptButtons";
 import { SettingsWindow } from "./SettingsWindow";
 import { ShortcutsWindow } from "./ShortcutsWindow";
 import { Toolbar } from "./Toolbar";
+import { SyncReviewWindow } from "./SyncView";
 
 /** Outline and tools on the left, editor and optional live preview on the right. */
 export function Workbench() {
@@ -49,6 +50,7 @@ export function Workbench() {
       <ShortcutsWindow />
       <ConnectAIWindow />
       <SettingsWindow />
+    <SyncReviewWindow />
     </View>
   );
 }

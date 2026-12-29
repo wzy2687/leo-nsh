@@ -4,6 +4,7 @@ import { LeoEngine, NativeDialogs } from "leonsh-native";
 import { BodyTabs, type BodySession } from "./bodyTabs";
 import { describeSaveHooks, type HookNote, type SnapshotHook } from "./saveHooks";
 import { settings } from "./settings";
+import { WorkspaceSync } from "./workspaceSync";
 import type {
   ExternalChangesDto,
   LeoCommandDto,
@@ -79,7 +80,8 @@ export class LeoStore {
   readonly engine: LeoEngine;
   readonly state: Signal<WorkspaceStateDto>;
   readonly leoCommands: Signal<LeoCommandDto[]>;
-  readonly lowerTab = signal<"log" | "nav" | "find">("log");
+  readonly lowerTab = signal<"log" | "nav" | "find" | "sync">("log");
+  readonly workspaceSync = new WorkspaceSync(this);
   readonly previewOpen = signal(false);
   readonly browserPreviewOpen = signal(false);
   readonly aiConnected = signal(false);
@@ -212,6 +214,8 @@ export class LeoStore {
         { name: "connect-ai", does: "Allow AI access to this outline until you switch tabs" },
         { name: "disconnect-ai", does: "Disconnect AI and turn off automatic access" },
         { name: "show-settings", does: "Open the settings: appearance, theme, editor, outline, shortcuts" },
+        { name: "sync-status", does: "Show the workspace sync panel" },
+        { name: "sync-now", does: "Sync the configured workspace now" },
         { name: "toggle-dark-mode", does: "Switch between the light and the dark appearance" },
         { name: "open-url", does: "Open the @url or first HTTP(S) link in the selected node" },
         { name: "toggle-active-pane", does: "Toggle keyboard focus between Outline and Body" },
@@ -221,7 +225,26 @@ export class LeoStore {
     this.logLines = computed(() => this.state().logs);
 
     this.bodyTabs.sync(initial);
-    void this.restoreSession().then(() => this.restoreAI());
+    void this.restoreSession().then(() => {
+      void this.restoreAI();
+      void this.workspaceSync.restore();
+    });
+  }
+
+  syncBusy(applying = true) {
+    return !!this.leaving || !!this.promptCount || this.checkingExternal ||
+      !!this.editingId() || (applying && Date.now() - this.lastBodyEdit < 900);
+  }
+
+  refreshAfterSync(changed: number[]) {
+    const active = this.state().activeFileId;
+    if (active !== null && changed.includes(active)) {
+      this.clearNav();
+      this.reveal.set(null);
+      this.outlineRevealRequests.update((n) => n + 1);
+    }
+    this.refresh();
+    this.persistSession();
   }
 
   readonly personalSettingsPath = signal("");
@@ -546,6 +569,11 @@ export class LeoStore {
     this.takeRename();
     const clean = trimmed.replace(/^[-!]/, "");
     if (clean === "show-ai-setup") return this.aiSetupOpen.set(true);
+    if (clean === "sync-now" || clean === "sync-status") {
+      this.lowerTab.set("sync");
+      if (clean === "sync-now") void this.workspaceSync.run(true);
+      return;
+    }
     if (clean === "connect-ai") return this.startAISession();
     if (clean === "disconnect-ai") return this.disconnectAI();
     if (clean.toLowerCase() === "save") {
@@ -683,7 +711,10 @@ export class LeoStore {
       this.lowerTab.set("log");
     }
     this.refresh();
-    if (!error) this.persistSession();
+    if (!error) {
+      this.persistSession();
+      this.workspaceSync.saved();
+    }
     return error;
   }
 
@@ -825,6 +856,7 @@ export class LeoStore {
     const err = this.engine.saveFileById(docId, path);
     this.refresh();
     this.persistSession();
+    if (!err) this.workspaceSync.saved();
     return err === "";
   }
 
@@ -834,6 +866,7 @@ export class LeoStore {
     if (this.promptCount || this.checkingExternal) return Promise.resolve(false);
     this.leaving = this.saveBeforeLeaving().then(async (ok) => {
       if (ok) {
+        this.workspaceSync.close();
         this.stopAutoSaves();
         this.stopAISession();
         this.stopBrowserPreview();

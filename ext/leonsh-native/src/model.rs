@@ -1301,6 +1301,27 @@ impl Outline {
         }
     }
 
+    /// Reuse local view state across a content-only sync. A trail includes
+    /// clone ordinals, so inserting a sibling doesn't jump to the first clone.
+    #[cfg(feature = "sync")]
+    pub(crate) fn restore_sync_view(&mut self, old: &Self) {
+        let locate = |pos: &[usize]| {
+            old.trail_of(pos).and_then(|t| self.follow_trail(&t))
+                .or_else(|| self.find_position_of_gnx(old.gnx_at(pos)?))
+        };
+        let selected = locate(&old.selected);
+        let hoists = old.hoist_stack.iter().map_while(|p| locate(p)).collect::<Vec<_>>();
+        self.expanded_gnxs.retain(|g| !old.nodes.contains_key(g));
+        self.expanded_gnxs.extend(old.expanded_gnxs.iter().filter(|g| self.nodes.contains_key(*g)).cloned());
+        self.expansion_overrides = old.expansion_overrides.clone();
+        self.expansion_overrides.retain(|g, _| self.nodes.contains_key(g));
+        if let Some(pos) = selected {
+            self.hoist_stack = hoists.into_iter().take_while(|h| pos.starts_with(h)).collect();
+            self.reveal_position(&pos);
+            self.selected = pos;
+        }
+    }
+
     /// The settings in effect: the outline's own (`@settings` trees), then the user's.
     pub fn parse_settings(&self) -> OutlineSettings {
         let mut settings = self.own_settings();

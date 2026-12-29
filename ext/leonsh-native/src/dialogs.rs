@@ -6,6 +6,26 @@
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::process::Command;
 
+pub async fn choose_sync_folder() -> Option<String> {
+    #[cfg(windows)]
+    {
+        let dir = rfd::AsyncFileDialog::new().set_title("Choose local workspace").pick_folder().await?;
+        dir.path().to_str().map(str::to_owned)
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        #[cfg(target_os = "macos")]
+        let out = Command::new("/usr/bin/osascript").args(["-e", "POSIX path of (choose folder)"]).output();
+        #[cfg(target_os = "linux")]
+        let out = Command::new("zenity").args(["--file-selection", "--directory"])
+            .output().or_else(|_| Command::new("kdialog").arg("--getexistingdirectory").output());
+        let out = out.ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim_end().to_owned())
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    None
+}
+
 #[cfg(windows)]
 fn outline_dialog(title: &str) -> rfd::AsyncFileDialog {
     rfd::AsyncFileDialog::new()

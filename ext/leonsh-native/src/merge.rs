@@ -75,6 +75,41 @@ impl LeoMerge {
         input::read(source, version).map(|_| ())
     }
 
+    /// Apply explicit text choices to both sides, then run the normal
+    /// structural merge. All untouched fields still follow three-way rules.
+    #[cfg(feature = "sync")]
+    pub(crate) fn resolve_fields(
+        base: &str,
+        local: &str,
+        remote: &str,
+        choices: &[(String, String, String)],
+    ) -> Result<String, MergeError> {
+        let base = input::read(base, Version::Base)?;
+        let mut local = input::read(local, Version::Local)?;
+        let mut remote = input::read(remote, Version::Remote)?;
+        let Err(MergeError::Conflicts { conflicts }) = combine(&base, &local, &remote) else {
+            return Err(MergeError::RoundTrip);
+        };
+        if choices.len() != conflicts.len() {
+            return Err(MergeError::RoundTrip);
+        }
+        for ((id, name, text), conflict) in choices.iter().zip(conflicts) {
+            let Conflict::Field { gnx, field } = conflict else { return Err(MergeError::RoundTrip) };
+            if &gnx != id {
+                return Err(MergeError::RoundTrip);
+            }
+            for side in [&mut local, &mut remote] {
+                let node = side.nodes.get_mut(id).ok_or(MergeError::RoundTrip)?;
+                match (&field, name.as_str()) {
+                    (Field::Body, "Body") => node.body.clone_from(text),
+                    (Field::Headline, "Headline") if !text.contains(['\r', '\n']) => node.headline.clone_from(text),
+                    _ => return Err(MergeError::RoundTrip),
+                }
+            }
+        }
+        Self::checked(combine(&base, &local, &remote)?)
+    }
+
     /// Produce a checked, standalone `.leo` document. Local expansion flags
     /// are presentation only. Remote precedes local for concurrent appends.
     pub fn merge(base: MergeBase<'_>, local: &str, remote: &str) -> Result<String, MergeError> {
@@ -90,7 +125,10 @@ impl LeoMerge {
         };
         let local = input::read(local, Version::Local)?;
         let remote = input::read(remote, Version::Remote)?;
-        let merged = combine(&base, &local, &remote)?;
+        Self::checked(combine(&base, &local, &remote)?)
+    }
+
+    fn checked(merged: Outline) -> Result<String, MergeError> {
         input::check_dependencies(&merged, Version::Result)?;
 
         let xml = xml::write_leo_xml(&merged)

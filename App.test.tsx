@@ -21,6 +21,30 @@ test("renders classic Leo workbench, tabs, script-button, and status bar", async
   expect(texts).toContain("markdown");
 });
 
+test("workspace sync is opt-in and never follows an outline setting", async () => {
+  const app = await openMac();
+  const key = "leonsh:workspace-sync-v1";
+  await app.type("id:minibuffer-input", "insert-node @settings\n");
+  await app.type("id:minibuffer-input", "insert-child @bool sync-enabled = True\n");
+  await app.type("id:minibuffer-input", "sync-now\n");
+  await app.waitFor("text:Sync is off");
+  await app.press("id:sync-settings");
+  await app.waitFor("id:sync-root");
+  expect(app.value("id:sync-server")).toBe("");
+  expect(app.value("id:sync-root")).toBe("");
+  await app.type("id:sync-root", "ln-pim-workspace");
+  await app.type("id:sync-server", "http://127.0.0.1:1");
+  await app.type("id:sync-token", "a".repeat(64));
+  await app.press("id:sync-test");
+  await app.waitUntil(() => app.texts().some(s => s.includes("Error")));
+  await app.window("settings").pressClose();
+  expect(app.storage()[key]).toBeUndefined();
+  expect(app.texts()).toContain("Sync is off");
+  await app.press("id:tab-log");
+  await app.press("id:tab-sync");
+  expect(app.count("id:sync-now")).toBe(0);
+});
+
 test("supports multi-file tabs and switching between outlines", async () => {
   const app = await openDesktop();
   await app.press("id:btn-new");

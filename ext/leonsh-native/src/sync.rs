@@ -1,8 +1,11 @@
-//! Explicit, single-pass synchronization for closed standalone outlines.
-//! Blocking API: GUI integration must schedule this off the UI thread and
-//! coordinate open documents before calling it.
+//! File synchronization for standalone outlines. The CLI runs blocking
+//! passes on closed files. The desktop adapter stages changes on a worker
+//! and hands the final installation back to the editor.
+mod credentials;
+pub(crate) mod desktop;
 mod files;
 mod remote;
+mod review;
 #[cfg(test)]
 mod tests;
 
@@ -34,6 +37,7 @@ struct Record {
     base: Option<Revision>,
     local: Digest,
     pending: Option<Transfer>,
+    keep_copy: Option<String>,
     scan_problem: Option<String>,
     problem: Option<String>,
 }
@@ -253,7 +257,14 @@ impl Client {
     /// One explicit sync pass. A conflict never prevents unrelated files
     /// from advancing. Failed transfers remain journaled for the next pass.
     pub fn sync(&mut self, token: &str) -> Result<Status> {
+        self.synchronize(token, None)
+    }
+
+    fn synchronize(&mut self, token: &str, mut editor: Option<&mut desktop::Plan>) -> Result<Status> {
         self.scan()?;
+        if let Some(plan) = &editor {
+            plan.cancel.check()?;
+        }
         let remote = Remote::new(&self.binding.server, token)?;
         let manifest = remote.manifest(&self.binding.identity)?;
         self.cursor = manifest.files.iter().map(|r| r.revision).max().unwrap_or(0);
@@ -262,11 +273,27 @@ impl Client {
         names.extend(heads.keys().cloned());
         check_names(&names)?;
         for name in names {
+            if let Some(plan) = &editor {
+                plan.cancel.check()?;
+            }
             let mut record = load(&self.db, &name)?;
             if record.scan_problem.is_some() {
                 continue;
             }
-            let result = self.reconcile(&name, &mut record, &remote, &mut heads);
+            if let Some(plan) = editor.as_deref_mut()
+                && plan.skip(&name, &record, heads.get(&name))
+            {
+                continue;
+            }
+            let result = self.reconcile(&name, &mut record, &remote, &mut heads, editor.as_deref_mut());
+            if let Some(plan) = editor.as_deref_mut() {
+                if result.is_ok() && matches!(record.pending, Some(Transfer::Installing { .. })) {
+                    plan.ready.push(name.clone());
+                }
+                if let Some(head) = heads.get(&name) {
+                    plan.versions.insert(name.clone(), head.revision);
+                }
+            }
             record.problem = result.err().map(|e| e.to_string());
             save(&self.db, &name, &record)?;
         }
@@ -305,9 +332,13 @@ impl Client {
         record: &mut Record,
         remote: &Remote,
         heads: &mut BTreeMap<String, Revision>,
+        mut editor: Option<&mut desktop::Plan>,
     ) -> Result<()> {
         let mut stale_retries = 0;
         loop {
+            if let Some(plan) = &editor {
+                plan.cancel.check()?;
+            }
             if let Some(Transfer::Sending { before, commit }) = &record.pending {
                 match remote.commit(commit, &self.binding.identity)? {
                     Some(revision) => {
@@ -324,6 +355,11 @@ impl Client {
                             return Err("concurrent changes; retry on next pass".into());
                         }
                         *heads = index(remote.manifest(&self.binding.identity)?)?;
+                        if let Some(plan) = editor.as_deref_mut()
+                            && plan.skip(path, record, heads.get(path))
+                        {
+                            return Ok(());
+                        }
                         let mut names = paths(&self.db)?;
                         names.extend(heads.keys().cloned());
                         check_names(&names)?;
@@ -342,12 +378,19 @@ impl Client {
                             record.base = Some(revision.clone());
                         }
                         record.pending = None;
+                        record.keep_copy = None;
                         // Keep the scanned snapshot until the next scan
                         // persists the newer bytes and their hash together.
                         save(&self.db, path, record)?;
                         return Err("edited during sync; rescan before continuing".into());
                     }
+                    // Only the editor thread can confirm that this document
+                    // is still clean and no headline/IME draft is active.
+                    if editor.is_some() {
+                        return Ok(());
+                    }
                     let data = revision.digest.as_deref().map(|d| snapshot(&self.db, d)).transpose()?;
+                    self.install_copy(&record.keep_copy, before)?;
                     files::install(&self.binding.root, path, before, data.as_deref())?;
                 }
                 if files::digest(&self.binding.root, path)? != revision.digest {
@@ -355,6 +398,7 @@ impl Client {
                 }
                 record.local = revision.digest.clone();
                 record.base = Some(revision.clone());
+                record.keep_copy = None;
                 record.pending = None;
                 save(&self.db, path, record)?;
                 continue;
@@ -425,6 +469,16 @@ impl Client {
             }
             save(&self.db, path, record)?;
         }
+    }
+
+    fn install_copy(&self, copy: &Option<String>, before: &Digest) -> Result<()> {
+        if let Some(copy) = copy {
+            let digest = before.as_deref().ok_or("missing local copy")?;
+            if &files::digest(&self.binding.root, copy)? != before {
+                files::install(&self.binding.root, copy, &None, Some(&snapshot(&self.db, digest)?))?;
+            }
+        }
+        Ok(())
     }
 
     fn tracked_elsewhere(&self, head: &Revision, path: &str) -> Result<bool> {

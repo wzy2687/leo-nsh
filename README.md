@@ -8,6 +8,12 @@ Thank you to the **[NSH (Native Shell)](https://github.com/longbridge/nsh)** tea
 
 [工作区同步与合并（中文）](docs/sync.md) · [独立 Rust 同步服务](leo-nsh-sync/README.md)
 
+## Workspace sync
+
+Register each device with the [standalone Rust service](leo-nsh-sync/README.md). In **Settings → Sync**, choose a local folder, enter the server address and device token, then choose **Preview** and **Save & Enable**. Sync starts only after you opt in on that device. Use the **Sync** tab beside **Find** to check versions, sync manually, or compare conflicting edits.
+
+The desktop client currently syncs standalone UTF-8 XML `.leo` files up to 16 MiB. Remote updates wait while you edit. A clean outline refreshes without running save hooks. Keep external file trees, attachments and `.leojs` files backed up separately.
+
 ## AI assistants
 
 Read the [Leo file guide for AI assistants](docs/ai-leo.md) or run `leonsh guide` offline. Both give the same instructions for creating outlines, identifying clones and editing the active document safely.

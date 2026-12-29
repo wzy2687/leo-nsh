@@ -37,6 +37,11 @@ pub struct NativeDialogs;
 
 #[module]
 impl NativeDialogs {
+    /// Choose the local workspace. Cancellation never enables sync.
+    pub async fn choose_sync_folder() -> String {
+        dialogs::choose_sync_folder().await.unwrap_or_default()
+    }
+
     /// Opens a native OS file picker for `.leo` outlines; returns path or empty string if cancelled.
     pub async fn choose_open_file() -> String {
         dialogs::choose_open_leo_file().await.unwrap_or_default()
@@ -52,6 +57,10 @@ impl NativeDialogs {
 #[class]
 pub struct LeoEngine {
     ws: Workspace,
+    #[cfg(feature = "sync")]
+    sync_batch: Option<sync::desktop::Batch>,
+    #[cfg(feature = "sync")]
+    sync_cancel: sync::desktop::Cancellation,
     ai: Option<ai_bridge::Bridge>,
     preview: Option<browser_preview::BrowserPreview>,
 }
@@ -80,7 +89,47 @@ impl LeoEngine {
 impl LeoEngine {
     /// Creates a new workspace preloaded with `demo.leo`.
     pub fn new() -> Self {
-        Self { ws: Workspace::new(), ai: None, preview: None }
+        Self {
+            ws: Workspace::new(),
+            ai: None,
+            preview: None,
+            #[cfg(feature = "sync")]
+            sync_batch: None,
+            #[cfg(feature = "sync")]
+            sync_cancel: Default::default(),
+        }
+    }
+
+    /// Network and snapshot preparation run off the editor thread.
+    #[cfg(feature = "sync")]
+    pub async fn workspace_sync(this: Instance<Self>, request: String, busy: bool) -> String {
+        let (blocked, cancel) = this.with(|engine| (engine.ws.sync_blocked(busy), engine.sync_cancel.clone()));
+        match sync::desktop::run(request, blocked, cancel).await {
+            Ok((reply, batch)) => {
+                if batch.is_some() {
+                    this.with_mut(|engine| engine.sync_batch = batch);
+                }
+                reply.to_string()
+            }
+            Err(e) => serde_json::json!({"error":e.to_string()}).to_string(),
+        }
+    }
+
+    /// Stop subsequent transfers from this configuration, even mid-pass.
+    #[cfg(feature = "sync")]
+    pub fn cancel_workspace_sync(&mut self) {
+        self.sync_cancel.stop();
+        self.sync_batch = None;
+    }
+
+    /// Final guard and in-memory refresh happen in one UI turn.
+    #[cfg(feature = "sync")]
+    pub fn finish_workspace_sync(&mut self, accept: bool, busy: bool) -> String {
+        let Some(batch) = self.sync_batch.take().filter(|_| accept) else { return "{}".into() };
+        match batch.finish(&mut self.ws, busy) {
+            Ok(reply) => reply.to_string(),
+            Err(e) => serde_json::json!({"error":e.to_string()}).to_string(),
+        }
     }
 
     /// Absolute path for the setup prompt, independent of the active document.

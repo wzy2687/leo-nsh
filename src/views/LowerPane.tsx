@@ -5,10 +5,11 @@ import { store } from "../store";
 import { FindView, focusFindInput } from "./FindView";
 import { LogView } from "./LogView";
 import { focusNavInput, NavView } from "./NavView";
+import { SyncView } from "./SyncView";
 
 function PaneTab(props: {
   testID: string;
-  value: "log" | "nav" | "find";
+  value: "log" | "nav" | "find" | "sync";
   label: string;
   shortcut?: ShortcutName;
 }) {
@@ -44,18 +45,21 @@ export function LowerPane() {
   return (
     <View class="flex-1">
       <Tabs
-        accessibilityLabel="Log, Nav and Find"
+        accessibilityLabel="Log, Nav, Find and Sync"
         class="h-7 flex-row border-b border-border bg-muted/40"
         indicatorClass="bottom-0 h-0.5 bg-primary"
       >
         <PaneTab testID="tab-log" value="log" label="Log" shortcut="focusLog" />
         <PaneTab testID="tab-nav" value="nav" label="Nav" shortcut="focusNav" />
         <PaneTab testID="tab-find" value="find" label="Find" shortcut="focusFind" />
+        <PaneTab testID="tab-sync" value="sync" label="Sync" />
       </Tabs>
       {store.lowerTab() === "log" ? (
         <LogView />
       ) : store.lowerTab() === "nav" ? (
         <NavView />
+      ) : store.lowerTab() === "sync" ? (
+        <SyncView />
       ) : (
         <FindView />
       )}

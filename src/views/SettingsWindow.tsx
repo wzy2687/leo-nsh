@@ -30,11 +30,13 @@ import {
 import { displayName, store } from "../store";
 import { ACCENT_PRESETS, EDITABLE_TOKENS, isHexColor, type ThemeDef } from "../themes";
 import { Icon } from "../ui/Icon";
+import { SyncSettings } from "./SyncSettings";
 
-type Page = SettingGroup | "shortcuts" | "json";
+type Page = SettingGroup | "shortcuts" | "json" | "sync";
 
 const PAGES: { id: Page; title: string }[] = [
   ...SETTING_GROUPS.map((g) => ({ id: g.id as Page, title: g.title })),
+  { id: "sync", title: "Sync" },
   { id: "shortcuts", title: "Shortcuts" },
   { id: "json", title: "As JSON" },
 ];
@@ -887,7 +889,7 @@ export function SettingsWindow() {
           <If when={settings.saveProblem() !== ""}>
             <Text testID="settings-save-error" class="px-1 text-xs text-destructive">{settings.saveProblem()}</Text>
           </If>
-          {query().trim() !== "" ? <SearchResults /> : page() === "shortcuts" ? <ShortcutsPage /> : page() === "json" ? <JsonPage /> : page() === "appearance" ? <AppearancePage /> : <GroupPage group={page() as SettingGroup} />}
+          {query().trim() !== "" ? <SearchResults /> : page() === "sync" ? <SyncSettings /> : page() === "shortcuts" ? <ShortcutsPage /> : page() === "json" ? <JsonPage /> : page() === "appearance" ? <AppearancePage /> : <GroupPage group={page() as SettingGroup} />}
         </Scroll>
       </View>
     </Window>

@@ -11,6 +11,7 @@ export function App() {
   installAppMenu();
   cleanup(() => store.stopAISession());
   cleanup(() => store.stopAutoSaves());
+  cleanup(() => store.workspaceSync.close());
   const title = computed(() => {
     const path = store.fileName();
     const name = path ? displayName(path) : "LeoNSH";

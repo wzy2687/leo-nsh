@@ -157,7 +157,7 @@ fn check_xml(source: &str) -> Result<(), String> {
                 _ => {}
             },
             Event::Text(text) if !matches!(stack.last(), Some(Headline | Body)) => {
-                if !text.as_ref().iter().all(u8::is_ascii_whitespace) {
+                if !text.iter().all(u8::is_ascii_whitespace) {
                     return Err("Unexpected text outside node".into());
                 }
             }

@@ -34,6 +34,30 @@ fn conflicts(b: &Outline, l: &Outline, r: &Outline) -> Vec<Conflict> {
     }
 }
 
+#[cfg(feature = "sync")]
+#[test]
+fn manual_body_choice_keeps_the_other_edits_and_rejects_incomplete_choices() {
+    let base = tree("root", &[("root", "a b a")]);
+    let mut local = base.clone();
+    let mut remote = base.clone();
+    local.nodes.get_mut("a").unwrap().body = "office".into();
+    remote.nodes.get_mut("a").unwrap().body = "home".into();
+    local.nodes.get_mut("b").unwrap().headline = "local heading".into();
+    remote.nodes.get_mut("b").unwrap().body = "remote body".into();
+    let b = write_leo_xml(&base).unwrap();
+    let l = write_leo_xml(&local).unwrap();
+    let r = write_leo_xml(&remote).unwrap();
+    assert!(LeoMerge::resolve_fields(&b, &l, &r, &[]).is_err());
+    let choice = |id: &str| (id.into(), "Body".into(), "edited together".into());
+    assert!(LeoMerge::resolve_fields(&b, &l, &r, &[choice("b")]).is_err());
+    let xml = LeoMerge::resolve_fields(&b, &l, &r, &[choice("a")]).unwrap();
+    let doc = parse_leo_xml(&xml).unwrap();
+    assert_eq!(doc.nodes["root"].children, ["a", "b", "a"]);
+    assert_eq!(doc.nodes["a"].body, "edited together");
+    assert_eq!(doc.nodes["b"].headline, "local heading");
+    assert_eq!(doc.nodes["b"].body, "remote body");
+}
+
 #[test]
 fn explicit_empty_base_preserves_both_roots_even_with_identical_titles() {
     let mut x = Outline::new_empty();
