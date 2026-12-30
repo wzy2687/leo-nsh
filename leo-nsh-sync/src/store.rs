@@ -1,6 +1,6 @@
 //! A successful commit publishes an immutable revision, content and its new
 //! head together. No client-supplied path is ever used as a server filename.
-use leo_sync_protocol::{Commit, Identity, Manifest, Revision, hash, path_key};
+use leo_sync_protocol::{Commit, Identity, Limits, Manifest, Revision, hash, path_key};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::{path::Path, time::Duration};
 use uuid::Uuid;
@@ -20,7 +20,10 @@ impl From<rusqlite::Error> for Error {
     }
 }
 pub type Result<T> = std::result::Result<T, Error>;
-pub struct Store(Connection);
+pub struct Store {
+    db: Connection,
+    pub limits: Limits,
+}
 
 #[cfg(test)]
 mod tests;
@@ -53,19 +56,19 @@ impl Store {
         if init || !db.table_exists(None, "batches")? {
             db.execute_batch(include_str!("schema.sql"))?;
         }
-        Ok(Self(db))
+        Ok(Self { db, limits: Limits::default() })
     }
 
     pub fn create_workspace(&self, name: &str) -> Result<Uuid> {
         let id = Uuid::new_v4();
-        self.0.execute("INSERT INTO workspaces(id,name) VALUES (?1,?2)", params![id, name])?;
+        self.db.execute("INSERT INTO workspaces(id,name) VALUES (?1,?2)", params![id, name])?;
         Ok(id)
     }
 
     pub fn register(&self, workspace: Uuid, name: &str) -> Result<(Uuid, String)> {
         let id = Uuid::new_v4();
         let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-        self.0.execute(
+        self.db.execute(
             "INSERT INTO devices(id, workspace, name, token_hash) VALUES (?1,?2,?3,?4)",
             params![id, workspace, name, hash(token.as_bytes())],
         )?;
@@ -73,7 +76,7 @@ impl Store {
     }
 
     pub fn revoke(&self, device: Uuid) -> Result<()> {
-        let n = self.0.execute("UPDATE devices SET token_hash=NULL WHERE id=?1", [device])?;
+        let n = self.db.execute("UPDATE devices SET token_hash=NULL WHERE id=?1", [device])?;
         if n == 0 {
             return Err(Error::NotFound);
         }
@@ -81,7 +84,7 @@ impl Store {
     }
 
     pub fn inventory(&self) -> Result<Vec<serde_json::Value>> {
-        let mut stmt = self.0.prepare(
+        let mut stmt = self.db.prepare(
             "SELECT w.id,w.name,d.id,d.name,d.token_hash IS NOT NULL
             FROM workspaces w LEFT JOIN devices d ON w.id=d.workspace ORDER BY w.name,d.name",
         )?;
@@ -96,7 +99,7 @@ impl Store {
     }
 
     pub fn authenticate(&self, digest: &str) -> Result<Identity> {
-        self.0
+        self.db
             .query_row("SELECT workspace,id FROM devices WHERE token_hash=?1", [digest], |r| {
                 Ok(Identity { workspace_id: r.get(0)?, device_id: r.get(1)? })
             })
@@ -105,16 +108,16 @@ impl Store {
     }
 
     pub fn manifest(&self, identity: Identity) -> Result<Manifest> {
-        let mut stmt = self.0.prepare(&format!(
+        let mut stmt = self.db.prepare(&format!(
             "SELECT {COLUMNS} FROM heads h
             JOIN versions v ON v.rev=h.rev WHERE h.workspace=?1 ORDER BY h.path_key"
         ))?;
         let files = stmt.query_map([identity.workspace_id], revision)?.collect::<rusqlite::Result<_>>()?;
-        Ok(Manifest { identity, files })
+        Ok(Manifest { identity, files, limits: self.limits })
     }
 
     pub fn latest(&self, identity: Identity) -> Result<i64> {
-        Ok(self.0.query_row(
+        Ok(self.db.query_row(
             "SELECT coalesce(max(rev),0) FROM versions WHERE workspace=?1",
             [identity.workspace_id],
             |r| r.get(0),
@@ -122,7 +125,7 @@ impl Store {
     }
 
     pub fn history(&self, identity: Identity, file: Uuid) -> Result<Vec<Revision>> {
-        let mut stmt = self.0.prepare(&format!(
+        let mut stmt = self.db.prepare(&format!(
             "SELECT {COLUMNS} FROM versions v
             WHERE workspace=?1 AND file=?2 ORDER BY rev DESC"
         ))?;
@@ -131,7 +134,7 @@ impl Store {
     }
 
     pub fn download(&self, identity: Identity, rev: i64) -> Result<Vec<u8>> {
-        self.0
+        self.db
             .query_row(
                 "SELECT o.content FROM versions v JOIN objects o ON o.digest=v.digest
              WHERE v.workspace=?1 AND v.rev=?2",
@@ -143,8 +146,8 @@ impl Store {
     }
 
     pub fn commit(&mut self, identity: Identity, c: Commit) -> Result<Revision> {
-        let tx = self.0.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (rev, fresh) = Self::append(&tx, &identity, c, None)?;
+        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (rev, fresh) = Self::append(&tx, &identity, self.limits, c, None)?;
         if !fresh && rev.batch.is_some() {
             return Err(Error::Conflict("group_required", rev.revision));
         }
@@ -153,7 +156,7 @@ impl Store {
     }
 
     pub fn group(&self, identity: Identity, rev: i64) -> Result<Vec<Revision>> {
-        let mut stmt = self.0.prepare(&format!(
+        let mut stmt = self.db.prepare(&format!(
             "SELECT {COLUMNS} FROM versions v WHERE v.workspace=?1 AND
             (v.rev=?2 OR v.rev IN (SELECT rev FROM batches WHERE batch=(SELECT batch FROM batches WHERE rev=?2)))
             ORDER BY v.rev"
@@ -167,23 +170,23 @@ impl Store {
     }
 
     pub fn batch(&mut self, identity: Identity, items: Vec<Commit>) -> Result<Vec<Revision>> {
-        use leo_sync_protocol::{MAX_GROUP, MAX_MEMBERS};
+        use leo_sync_protocol::MAX_MEMBERS;
         use std::collections::HashSet;
         let ids: HashSet<_> = items.iter().map(|c| c.file_id).collect();
         if items.is_empty() || items.len() > MAX_MEMBERS || items.len() != ids.len() {
             return Err(Error::Invalid("invalid group membership"));
         }
-        let tx = self.0.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut results = Vec::with_capacity(items.len());
         let mut fresh = None;
         let mut size = 0;
         for c in items {
-            let (mut r, new) = Self::append(&tx, &identity, c, Some(&ids))?;
+            let (mut r, new) = Self::append(&tx, &identity, self.limits, c, Some(&ids))?;
             if *fresh.get_or_insert(new) != new {
                 return Err(Error::Conflict("mixed_replay", r.revision));
             }
             size += r.size;
-            if size > MAX_GROUP as u64 {
+            if size > self.limits.group_bytes() as u64 {
                 return Err(Error::Invalid("group too large"));
             }
             let first = results.first().map_or(r.revision, |v: &Revision| v.revision);
@@ -209,10 +212,11 @@ impl Store {
     fn append(
         tx: &Connection,
         identity: &Identity,
+        limits: Limits,
         c: Commit,
         members: Option<&std::collections::HashSet<Uuid>>,
     ) -> Result<(Revision, bool)> {
-        let content = c.verify().map_err(Error::Invalid)?;
+        let content = c.verify(limits).map_err(Error::Invalid)?;
         let key = path_key(&c.path).map_err(Error::Invalid)?;
         let ws = identity.workspace_id;
         // Check receipts before the version comparison: the original reply

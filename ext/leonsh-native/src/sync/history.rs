@@ -9,7 +9,7 @@ impl Client {
             return Err("file outside sync scope".into());
         }
         let remote = Remote::new(&self.binding.server, token)?;
-        let heads = index(remote.manifest(&self.binding.identity)?, &self.binding.scope)?;
+        let heads = self.current_heads(&remote)?;
         heads.get(path).ok_or("no history for this file")?;
         Ok((remote, heads))
     }
@@ -74,7 +74,9 @@ impl Client {
         }
         let mut rows = BTreeMap::new();
         let mut proposal = content::Payload::new();
-        for old in members(&remote, &heads, path, revision)? {
+        let selected = members(&remote, &heads, path, revision)?;
+        content::check_sizes(self.limits, selected.iter().map(|v| v.size))?;
+        for old in selected {
             let p = old.path.clone();
             let row = load(&self.db, &p)?;
             let h = &heads[&p];

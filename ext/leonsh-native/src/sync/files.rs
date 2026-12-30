@@ -1,7 +1,7 @@
 //! Disk access is confined to the selected root. A scan failure is never
 //! interpreted as the deletion of a subtree.
 use super::{Result, Scope};
-use leo_sync_protocol::{MAX_BYTES, hash, path_key};
+use leo_sync_protocol::{Limits, hash, path_key};
 use std::{
     collections::BTreeSet,
     fs,
@@ -167,35 +167,36 @@ fn target(root: &Path, name: &str, create_dirs: bool) -> Result<PathBuf> {
     Ok(path)
 }
 
-const SIZE_ERROR: &str = "outline exceeds the 16 MiB sync limit";
-
 pub(super) fn oversized(err: &(dyn std::error::Error + 'static)) -> bool {
     err.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == ErrorKind::FileTooLarge)
 }
 
-pub(super) fn check_size(len: u64) -> Result<()> {
-    if len > MAX_BYTES as u64 {
-        return Err(std::io::Error::new(ErrorKind::FileTooLarge, SIZE_ERROR).into());
+pub(super) fn check_size(len: u64, limits: Limits) -> Result<()> {
+    if len > limits.file_bytes() as u64 {
+        let message = format!("file exceeds the {} MiB sync limit", limits.max_file_mib);
+        return Err(std::io::Error::new(ErrorKind::FileTooLarge, message).into());
     }
     Ok(())
 }
 
-pub(super) fn read(root: &Path, name: &str) -> Result<Option<Vec<u8>>> {
+pub(super) fn read(root: &Path, name: &str, limits: Limits) -> Result<Option<Vec<u8>>> {
     let path = target(root, name, false)?;
     let file = match fs::File::open(&path) {
         Ok(file) => file,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    check_size(file.metadata()?.len())?;
-    let mut bytes = Vec::new();
-    file.take((MAX_BYTES + 1) as u64).read_to_end(&mut bytes)?;
-    check_size(bytes.len() as u64)?;
+    let len = file.metadata()?.len();
+    check_size(len, limits)?;
+    let mut bytes = Vec::with_capacity(len as usize);
+    file.take(limits.file_bytes() as u64 + 1).read_to_end(&mut bytes)?;
+    check_size(bytes.len() as u64, limits)?;
     Ok(Some(bytes))
 }
 
 pub(super) fn digest(root: &Path, name: &str) -> Result<Option<String>> {
-    Ok(read(root, name)?.as_deref().map(hash))
+    // Recheck disk identity during installation, including rollback of older snapshots.
+    Ok(read(root, name, Limits::MAX)?.as_deref().map(hash))
 }
 
 pub(super) fn install(root: &Path, name: &str, expected: &Option<String>, bytes: Option<&[u8]>) -> Result<()> {

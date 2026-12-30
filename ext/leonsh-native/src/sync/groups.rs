@@ -5,6 +5,27 @@ use crate::workspace::Workspace;
 type Heads = BTreeMap<String, Revision>;
 type Records = BTreeMap<String, Record>;
 
+// Preview and synchronization must count each connected member once,
+// even when multiple outlines reference the same source file.
+pub(super) type Links = BTreeMap<String, Vec<String>>;
+
+pub(super) fn link(edges: &mut Links, a: &str, b: &str) {
+    edges.entry(a.to_owned()).or_default().push(b.to_owned());
+    edges.entry(b.to_owned()).or_default().push(a.to_owned());
+}
+
+pub(super) fn component(edges: &mut Links, unseen: &mut BTreeSet<String>, start: String) -> Vec<String> {
+    let mut todo = vec![start];
+    let mut members = Vec::new();
+    while let Some(p) = todo.pop() {
+        if let Some(adj) = edges.remove(&p) {
+            todo.extend(adj.into_iter().filter(|q| unseen.remove(q)));
+        }
+        members.push(p);
+    }
+    members
+}
+
 impl Client {
     fn store_records(&self, rows: &Records) -> Result<()> {
         let tx = self.db.unchecked_transaction()?;
@@ -22,21 +43,17 @@ impl Client {
         heads: &Heads,
         mut editor: Option<&mut desktop::Plan>,
     ) -> Result<()> {
-        let mut edges = BTreeMap::<String, Vec<String>>::new();
+        let mut edges = Links::new();
         let mut batches = BTreeMap::new();
         let mut journal = BTreeMap::new();
         let mut invalid = BTreeMap::new();
-        let mut link = |a: &String, b: &String| {
-            edges.entry(a.clone()).or_default().push(b.clone());
-            edges.entry(b.clone()).or_default().push(a.clone());
-        };
         for path in names.iter() {
             let row = load(&self.db, path)?;
             if let Some(tag) = row.batch {
-                link(path, journal.entry(tag).or_insert(path.clone()));
+                link(&mut edges, path, journal.entry(tag).or_insert(path.clone()));
             }
             for b in row.base.iter().chain(heads.get(path)).filter_map(|v| v.batch) {
-                link(path, batches.entry(b).or_insert(path.clone()));
+                link(&mut edges, path, batches.entry(b).or_insert(path.clone()));
             }
             if self.binding.scope.extras
                 && files::outline(path)
@@ -47,7 +64,7 @@ impl Client {
                     Ok(deps) => {
                         for target in deps {
                             if names.contains(&target) {
-                                link(path, &target);
+                                link(&mut edges, path, &target);
                             } else {
                                 invalid.insert(path.clone(), format!("missing or excluded: {target}"));
                             }
@@ -67,17 +84,9 @@ impl Client {
             {
                 continue;
             }
-            let mut todo = vec![start];
             let mut rows = Records::new();
-            while let Some(p) = todo.pop() {
+            for p in component(&mut edges, &mut unseen, start) {
                 names.remove(&p);
-                if let Some(adj) = edges.remove(&p) {
-                    for q in adj {
-                        if unseen.remove(&q) {
-                            todo.push(q);
-                        }
-                    }
-                }
                 rows.insert(p.clone(), load(&self.db, &p)?);
             }
             if let Some(plan) = editor.as_deref_mut() {
@@ -130,7 +139,7 @@ impl Client {
         if rows.iter().all(|(p, r)| {
             r.base.as_ref() == heads.get(p) && r.local.as_ref() == r.base.as_ref().and_then(|b| b.digest.as_ref())
         }) {
-            return Ok(());
+            return content::check_sizes(self.limits, rows.keys().map(|p| heads.get(p).map_or(0, |h| h.size)));
         }
         let mut checked = BTreeSet::new();
         for p in rows.keys() {
@@ -143,6 +152,10 @@ impl Client {
                 {
                     return Err("incomplete group; check scope and exclusions".into());
                 }
+                // For an unchanged remote base, validate the local replacement in publish().
+                if group.iter().any(|r| rows[&r.path].base.as_ref() != Some(r)) {
+                    content::check_sizes(self.limits, group.iter().map(|v| v.size))?;
+                }
             }
         }
         let mut proposal = Payload::new();
@@ -152,6 +165,9 @@ impl Client {
         ordered.sort_by_key(|(p, _)| files::outline(p));
         for (p, row) in ordered {
             let head = heads.get(p);
+            if let Some(h) = head.filter(|h| Some(*h) != row.base.as_ref()) {
+                files::check_size(h.size, self.limits)?;
+            }
             if row.base.as_ref().is_some_and(|b| head.is_none_or(|h| h.file_id != b.file_id || h.revision < b.revision))
             {
                 return Err("remote file missing or moved; review identity".into());
@@ -198,8 +214,8 @@ impl Client {
                 return Err(format!("{p}: no common version or delete versus edit; preserve both versions").into());
             };
             total += bytes.as_ref().map_or(0, Vec::len);
-            if total > leo_sync_protocol::MAX_GROUP {
-                return Err("file group exceeds limit".into());
+            if total > self.limits.group_bytes() {
+                return Err(format!("file group exceeds the {} MiB sync limit", self.limits.max_group_mib).into());
             }
             proposal.insert(p.clone(), bytes);
         }
@@ -215,7 +231,7 @@ impl Client {
         force: bool,
         mut editor: Option<&mut desktop::Plan>,
     ) -> Result<()> {
-        content::check(&proposal)?;
+        content::check(&proposal, self.limits)?;
         let send = force
             || proposal.iter().any(|(p, b)| heads.get(p).and_then(|h| h.digest.clone()) != b.as_deref().map(hash));
         let tag = Uuid::new_v4();
@@ -246,15 +262,17 @@ impl Client {
         if let Some(plan) = editor.as_deref_mut() {
             plan.cancel.check()?;
         }
+        drop(proposal);
         self.store_records(&rows)?;
         self.advance(remote, rows, editor)
     }
 
     fn advance(&self, remote: &Remote, mut rows: Records, editor: Option<&mut desktop::Plan>) -> Result<()> {
+        content::check_sizes(self.limits, rows.values().filter_map(|r| r.pending.as_ref().map(Transfer::size)))?;
         let items: Vec<_> = rows
             .values()
             .filter_map(|r| match &r.pending {
-                Some(Transfer::Sending { commit, .. }) => Some(commit.clone()),
+                Some(Transfer::Sending { commit, .. }) => Some(commit),
                 _ => None,
             })
             .collect();
@@ -323,7 +341,7 @@ impl Client {
             self.store_records(&rows)?;
             return Err("edited during sync; rescan before continuing".into());
         }
-        content::check(&payload)?;
+        content::check(&payload, self.limits)?;
         let install = || -> Result<()> {
             for row in rows.values() {
                 if let Some(Transfer::Installing { before, .. }) = &row.pending {

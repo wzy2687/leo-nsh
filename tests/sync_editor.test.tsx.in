@@ -15,6 +15,7 @@ async function connect(i: number, extras = false) {
   if (extras) await app.press("id:sync-extras");
   await app.press("id:sync-preview");
   await app.waitUntil(() => app.texts().some(t => t.includes("First sync")), wait);
+  expect(app.texts().some(t => t.includes("128 MiB per file · 512 MiB per group"))).toBe(true);
   expect(app.storage()[key]).toBeUndefined();
   await app.press("id:sync-enable");
   await app.waitFor("id:sync-toggle", wait);

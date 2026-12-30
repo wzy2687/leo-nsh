@@ -13,7 +13,7 @@ mod review;
 mod tests;
 
 use crate::merge::{LeoMerge, MergeBase, Version};
-use leo_sync_protocol::{Commit, Identity, Manifest, Revision, hash, path_key};
+use leo_sync_protocol::{Commit, Identity, Limits, Manifest, Revision, hash, path_key};
 use remote::Remote;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -63,6 +63,16 @@ struct Binding {
     enabled: bool,
 }
 
+// The last advertised policy also governs offline scans. It can change
+// independently of the immutable device identity stored with credentials.
+#[derive(Serialize, Deserialize)]
+struct SavedConfig {
+    #[serde(flatten)]
+    binding: Binding,
+    #[serde(default = "Limits::legacy")]
+    limits: Limits,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct Record {
     batch: Option<Uuid>,
@@ -82,15 +92,30 @@ enum Transfer {
     Installing { before: Digest, revision: Revision },
 }
 
+impl Transfer {
+    // A server restart can lower the limits while a transfer is journaled.
+    // For locally encoded Base64, count the unpadded symbols without decoding a second copy.
+    fn size(&self) -> u64 {
+        match self {
+            Self::Sending { commit, .. } => {
+                commit.content.as_deref().map_or(0, |s| s.trim_end_matches('=').len() as u64 * 3 / 4)
+            }
+            Self::Installing { revision, .. } => revision.size,
+        }
+    }
+}
+
 #[derive(Serialize, Debug)]
 pub struct Status {
     pub enabled: bool,
+    pub limits: Limits,
     pub pending: Vec<String>,
     pub problems: BTreeMap<String, String>,
 }
 
 pub struct Client {
     binding: Binding,
+    limits: Limits,
     db: Connection,
     _lock: fs::File,
     cursor: i64,
@@ -157,36 +182,68 @@ impl Client {
         let root = root.canonicalize()?;
         let mut names = files::list(&root, scope)?;
         let remote = Remote::new(server, token)?;
-        let identity = remote.identity()?;
+        let identity = remote.info()?.identity;
         if identity.workspace_id != workspace {
             return Err("wrong workspace".into());
         }
-        let heads = index(remote.manifest(&identity)?, scope)?;
+        let manifest = remote.manifest(&identity)?;
+        let limits = manifest.limits;
+        let heads = index(manifest, scope)?;
         let local = names.clone();
         names.extend(heads.keys().cloned());
         check_names(&names)?;
         let mut result = BTreeMap::new();
+        let mut edges = groups::Links::new();
+        let mut sizes = BTreeMap::new();
+        let mut batches = BTreeMap::new();
         for path in names {
-            let data = match files::read(&root, &path) {
+            if let Some(batch) = heads.get(&path).and_then(|h| h.batch) {
+                groups::link(&mut edges, &path, batches.entry(batch).or_insert_with(|| path.clone()));
+            }
+            if let Some(head) = heads.get(&path)
+                && let Err(err) = files::check_size(head.size, limits)
+            {
+                result.insert(path, err.to_string());
+                continue;
+            }
+            let data = match files::read(&root, &path, limits) {
                 Err(e) if files::oversized(&*e) => {
                     result.insert(path, e.to_string());
                     continue;
                 }
                 other => other?,
             };
+            let size = data.as_ref().map_or_else(|| heads.get(&path).map_or(0, |h| h.size), |b| b.len() as u64);
+            sizes.insert(path.clone(), size);
             let action = match (data, heads.get(&path)) {
                 (None, Some(r)) if r.digest.is_some() => "download".into(),
                 (None, _) => "absent".into(),
                 (Some(bytes), head) => match content::preview(scope, &path, &bytes, &local) {
                     Err(e) => e.to_string(),
-                    Ok(()) => match head {
-                        None => "upload".into(),
-                        Some(h) if h.digest == Some(hash(&bytes)) => "identical".into(),
-                        _ => "no common version; preserve both copies".into(),
-                    },
+                    Ok(deps) => {
+                        for dep in deps {
+                            groups::link(&mut edges, &path, &dep);
+                        }
+                        match head {
+                            None => "upload".into(),
+                            Some(h) if h.digest == Some(hash(&bytes)) => "identical".into(),
+                            _ => "no common version; preserve both copies".into(),
+                        }
+                    }
                 },
             };
             result.insert(path, action);
+        }
+        let mut unseen = edges.keys().cloned().collect::<BTreeSet<_>>();
+        while let Some(start) = unseen.pop_first() {
+            let members = groups::component(&mut edges, &mut unseen, start);
+            // A missing size means read() already reported a file over the limit.
+            let bytes = members.iter().map(|p| sizes.get(p).copied().unwrap_or(u64::MAX));
+            if let Err(e) = content::check_sizes(limits, bytes) {
+                for p in members {
+                    result.insert(p, e.to_string());
+                }
+            }
         }
         Ok(result)
     }
@@ -213,7 +270,9 @@ impl Client {
         if path.try_exists()? {
             return Err("already configured; use a separate state directory".into());
         }
-        let identity = Remote::new(server, token)?.identity()?;
+        let info = Remote::new(server, token)?.info()?;
+        let identity = info.identity;
+        let limits = info.limits;
         if identity.workspace_id != workspace {
             return Err("token belongs to a different workspace".into());
         }
@@ -226,9 +285,10 @@ impl Client {
             CREATE TABLE files (path TEXT PRIMARY KEY, state TEXT NOT NULL);
             CREATE INDEX by_identity ON files(json_extract(state,'$.base.file_id'));",
         )?;
-        db.execute("INSERT INTO binding VALUES(1,?1)", [serde_json::to_string(&binding)?])?;
+        let config = SavedConfig { binding: binding.clone(), limits };
+        db.execute("INSERT INTO binding VALUES(1,?1)", [serde_json::to_string(&config)?])?;
         db.execute_batch("COMMIT;")?;
-        Ok(Self { binding, db, _lock: guard, cursor: 0 })
+        Ok(Self { binding, limits, db, _lock: guard, cursor: 0 })
     }
 
     pub fn open(state: &Path) -> Result<Self> {
@@ -239,21 +299,28 @@ impl Client {
         let guard = lock(state)?;
         let db = Connection::open(path)?;
         let json: String = db.query_row("SELECT config FROM binding WHERE id=1", [], |r| r.get(0))?;
-        let binding: Binding = serde_json::from_str(&json)?;
+        let SavedConfig { binding, limits } = serde_json::from_str(&json)?;
+        limits.validate()?;
         if state.canonicalize()?.starts_with(&binding.root) {
             return Err("state inside workspace".into());
         }
-        Ok(Self { binding, db, _lock: guard, cursor: 0 })
+        Ok(Self { binding, limits, db, _lock: guard, cursor: 0 })
     }
 
     pub fn set_enabled(&mut self, enabled: bool) -> Result<()> {
         self.binding.enabled = enabled;
-        self.db.execute("UPDATE binding SET config=?1 WHERE id=1", [serde_json::to_string(&self.binding)?])?;
+        self.save_config()
+    }
+
+    fn save_config(&self) -> Result<()> {
+        let config = SavedConfig { binding: self.binding.clone(), limits: self.limits };
+        self.db.execute("UPDATE binding SET config=?1 WHERE id=1", [serde_json::to_string(&config)?])?;
         Ok(())
     }
 
     pub fn status(&self) -> Result<Status> {
-        let mut status = Status { enabled: self.binding.enabled, pending: vec![], problems: BTreeMap::new() };
+        let mut status =
+            Status { enabled: self.binding.enabled, limits: self.limits, pending: vec![], problems: BTreeMap::new() };
         for path in paths(&self.db)? {
             let record = load(&self.db, &path)?;
             if record.pending.is_some() || record.local.as_ref() != record.base.as_ref().and_then(|b| b.digest.as_ref())
@@ -278,7 +345,7 @@ impl Client {
         let known = paths(&tx)?;
         for path in disk.union(&known) {
             let mut record = load(&tx, path)?;
-            let bytes = match files::read(root, path) {
+            let bytes = match files::read(root, path, self.limits) {
                 // Keep the last known snapshot. Treating a skipped file as
                 // absent would turn a size limit into a remote deletion.
                 Err(e) if files::oversized(&*e) => {
@@ -321,6 +388,11 @@ impl Client {
         }
         let remote = Remote::new(&self.binding.server, token)?;
         let manifest = remote.manifest(&self.binding.identity)?;
+        if manifest.limits != self.limits {
+            self.limits = manifest.limits;
+            self.save_config()?;
+            self.scan()?;
+        }
         self.cursor = manifest.files.iter().map(|r| r.revision).max().unwrap_or(0);
         let mut heads = index(manifest, &self.binding.scope)?;
         let mut names = paths(&self.db)?;
@@ -381,6 +453,15 @@ impl Client {
         }
     }
 
+    // Never apply an old review or replay a stale manifest after a policy change.
+    fn current_heads(&self, remote: &Remote) -> Result<BTreeMap<String, Revision>> {
+        let manifest = remote.manifest(&self.binding.identity)?;
+        if manifest.limits != self.limits {
+            return Err("server limits changed; sync again".into());
+        }
+        index(manifest, &self.binding.scope)
+    }
+
     fn reconcile(
         &self,
         path: &str,
@@ -393,6 +474,9 @@ impl Client {
         loop {
             if let Some(plan) = &editor {
                 plan.cancel.check()?;
+            }
+            if let Some(transfer) = &record.pending {
+                files::check_size(transfer.size(), self.limits)?;
             }
             if let Some(Transfer::Sending { before, commit }) = &record.pending {
                 match remote.commit(commit, &self.binding.identity)? {
@@ -409,7 +493,7 @@ impl Client {
                         if stale_retries >= 8 {
                             return Err("concurrent changes; retry on next pass".into());
                         }
-                        *heads = index(remote.manifest(&self.binding.identity)?, &self.binding.scope)?;
+                        *heads = self.current_heads(remote)?;
                         if let Some(plan) = editor.as_deref_mut()
                             && plan.skip(path, record, heads.get(path))
                         {
@@ -461,6 +545,10 @@ impl Client {
 
             let head = heads.get(path);
             let base = record.base.as_ref();
+            // A smaller local replacement can supersede an unchanged, formerly legal head.
+            if let Some(h) = head.filter(|h| Some(*h) != base) {
+                files::check_size(h.size, self.limits)?;
+            }
             if let Some(old) = base {
                 if head.is_none_or(|h| h.file_id != old.file_id || h.revision < old.revision) {
                     return Err("remote file moved, missing or replaced; review identity".into());
@@ -511,7 +599,7 @@ impl Client {
                         std::str::from_utf8(&remote_bytes)?,
                     )
                     .map_err(|e| serde_json::to_string(&e).unwrap())?;
-                    files::check_size(xml.len() as u64)?;
+                    files::check_size(xml.len() as u64, self.limits)?;
                     cache(&self.db, xml.as_bytes())?;
                     Some(xml.into_bytes())
                 };

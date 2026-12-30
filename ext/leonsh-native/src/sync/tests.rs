@@ -1,5 +1,39 @@
 use super::*;
 
+#[test]
+fn file_and_group_limits_use_exact_decoded_sizes() {
+    let limits = Limits::default();
+    let file = 128 * 1024 * 1024;
+    assert_eq!(limits.file_bytes() as u64, file);
+    assert_eq!(limits.group_bytes() as u64, 4 * file);
+    assert!(content::check_sizes(limits, [file; 4]).is_ok());
+    assert!(content::check_sizes(limits, [file + 1]).is_err());
+    assert!(content::check_sizes(limits, [file, file, file, file, 1]).is_err());
+    assert!(content::check_sizes(limits, [0; 256]).is_ok());
+    assert!(content::check_sizes(limits, [0; 257]).is_err());
+    for n in 0..=6 {
+        let commit = Commit::new(Uuid::new_v4(), "x".into(), 0, Some(&vec![0; n]));
+        let pending = Transfer::Sending { before: None, commit };
+        assert_eq!(pending.size(), n as u64);
+    }
+}
+
+#[test]
+fn old_bindings_and_servers_keep_their_original_limits() {
+    let identity = Identity { workspace_id: Uuid::new_v4(), device_id: Uuid::new_v4() };
+    let info: leo_sync_protocol::ServerInfo = serde_json::from_value(serde_json::json!(identity)).unwrap();
+    let manifest: Manifest = serde_json::from_value(serde_json::json!({"identity":identity,"files":[]})).unwrap();
+    let config: SavedConfig = serde_json::from_value(serde_json::json!({
+        "identity":identity,"root":"root","enabled":true,"server":"http://127.0.0.1"
+    }))
+    .unwrap();
+    let expected = Limits { max_file_mib: 16, max_group_mib: 64 };
+    assert_eq!(info.limits, expected);
+    assert_eq!(manifest.limits, expected);
+    assert_eq!(config.limits, expected);
+    assert_eq!(config.binding.identity, identity);
+}
+
 struct Folder(PathBuf);
 impl Folder {
     fn new() -> Self {
@@ -235,6 +269,7 @@ fn installation_resumes_from_either_side_of_atomic_replace() {
     let device_id = Uuid::new_v4();
     let server = "http://127.0.0.1:1";
     let client = Client {
+        limits: Limits::default(),
         binding: Binding {
             scope: Scope::default(),
             root: root.0.clone(),

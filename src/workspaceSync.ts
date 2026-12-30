@@ -15,7 +15,8 @@ type History = {
   versions: { revision: number; device_id: string; created_at: number; size: number; digest: string | null }[];
   members: { path: string; revision: number; current: number; deleted: boolean; diff: string }[];
 };
-type Status = { pending: string[]; problems: Record<string, string> };
+export type SyncLimits = { max_file_mib: number; max_group_mib: number };
+type Status = { pending: string[]; problems: Record<string, string>; limits?: SyncLimits };
 export type ReviewField = {
   gnx: string; label: string; position?: string; field: string;
   base: string | null; local: string | null; remote: string | null;
@@ -25,6 +26,7 @@ export type Review = {
   device: string; local_device: string; deleted: boolean; whole: boolean; reason: unknown; fields: ReviewField[];
 };
 type Reply = {
+  limits?: SyncLimits;
   history?: History;
   error?: string; ready?: boolean; status?: Status; versions?: Record<string, number>;
   waiting?: Record<string, string>; changed?: number[]; cursor?: number;

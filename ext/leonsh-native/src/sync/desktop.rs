@@ -175,12 +175,16 @@ fn request(raw: &str, blocked: HashSet<PathBuf>, cancel: Cancellation) -> Result
     cancel.check()?;
     let mut batch = None;
     let value = match serde_json::from_str(raw)? {
-        Request::Test { server, token } => json!({"identity":Remote::new(&server, &token)?.identity()?}),
+        Request::Test { server, token } => {
+            let info = Remote::new(&server, &token)?.info()?;
+            json!({"identity":info.identity, "limits":info.limits})
+        }
         Request::Preview { server, token, root: input, scope } => {
             let root = root(&input)?;
-            let identity = Remote::new(&server, &token)?.identity()?;
+            let info = Remote::new(&server, &token)?.info()?;
+            let identity = info.identity;
             let files = Client::preview_with(&root, &server, identity.workspace_id, &token, &scope)?;
-            json!({"identity":identity, "files":files})
+            json!({"identity":identity, "limits":info.limits, "files":files})
         }
         Request::Enable { server, token, root: input, identity, scope } => {
             let root = root(&input)?;

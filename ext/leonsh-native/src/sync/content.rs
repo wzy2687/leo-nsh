@@ -131,20 +131,24 @@ pub(super) fn dependencies(path: &str, data: &[u8]) -> Result<Vec<String>> {
     Ok(links(path, &o)?.into_iter().map(|(_, name)| name).collect())
 }
 
-pub(super) fn preview(scope: &Scope, path: &str, data: &[u8], disk: &BTreeSet<String>) -> Result<()> {
+pub(super) fn preview(scope: &Scope, path: &str, data: &[u8], disk: &BTreeSet<String>) -> Result<Vec<String>> {
     if !scope.extras {
-        return validate(data, Version::Local);
+        validate(data, Version::Local)?;
+        return Ok(vec![]);
     }
     if files::outline(path) {
-        for dep in dependencies(path, data)? {
-            if !scope.allows(&dep) || !disk.contains(&dep) {
+        let deps = dependencies(path, data)?;
+        for dep in &deps {
+            if !scope.allows(dep) || !disk.contains(dep) {
                 return Err(format!("missing or excluded: {dep}").into());
             }
         }
-    } else if !files::binary(path) {
+        return Ok(deps);
+    }
+    if !files::binary(path) {
         std::str::from_utf8(data)?;
     }
-    Ok(())
+    Ok(vec![])
 }
 
 pub(crate) fn hydrate(path: &str, data: &[u8], group: &Payload) -> Result<Document> {
@@ -176,14 +180,25 @@ pub(crate) fn hydrate(path: &str, data: &[u8], group: &Payload) -> Result<Docume
     Ok((o, later, json))
 }
 
-pub(super) fn check(group: &Payload) -> Result<()> {
-    use leo_sync_protocol::{MAX_GROUP, MAX_MEMBERS};
-    if group.len() > MAX_MEMBERS || group.values().flatten().map(Vec::len).sum::<usize>() > MAX_GROUP {
-        return Err("file group exceeds limit".into());
+pub(super) fn check_sizes(limits: Limits, sizes: impl IntoIterator<Item = u64>) -> Result<()> {
+    let mut total = 0u64;
+    for (i, size) in sizes.into_iter().enumerate() {
+        if i >= leo_sync_protocol::MAX_MEMBERS {
+            return Err("file group exceeds 256 members".into());
+        }
+        files::check_size(size, limits)?;
+        total += size;
+        if total > limits.group_bytes() as u64 {
+            return Err(format!("file group exceeds the {} MiB sync limit", limits.max_group_mib).into());
+        }
     }
+    Ok(())
+}
+
+pub(super) fn check(group: &Payload, limits: Limits) -> Result<()> {
+    check_sizes(limits, group.values().map(|b| b.as_ref().map_or(0, |data| data.len() as u64)))?;
     for (path, bytes) in group {
         if let Some(data) = bytes {
-            files::check_size(data.len() as u64)?;
             if files::outline(path) {
                 hydrate(path, data, group)?;
             } else if !files::binary(path) {

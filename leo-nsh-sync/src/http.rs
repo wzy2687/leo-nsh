@@ -1,8 +1,9 @@
 use crate::store::{Error, Result, Store};
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Path, State},
+    extract::{DefaultBodyLimit, Path, Request, State},
     http::{HeaderMap, StatusCode, header},
+    middleware::{Next, from_fn_with_state},
     response::{
         IntoResponse, Response, Sse,
         sse::{Event, KeepAlive},
@@ -10,7 +11,7 @@ use axum::{
     routing::{get, post},
 };
 use futures_util::stream;
-use leo_sync_protocol::{Commit, Identity, MAX_REQUEST, hash};
+use leo_sync_protocol::{Commit, Identity, ServerInfo, hash};
 use serde_json::json;
 use std::{
     convert::Infallible,
@@ -70,21 +71,26 @@ impl App {
     }
 }
 
+// Reject an invalid device before buffering a potentially large JSON body.
+async fn authorize_upload(State(app): State<App>, request: Request, next: Next) -> Result<Response> {
+    app.call(credential(request.headers())?, |_, _| Ok(())).await?;
+    // The write itself authenticates again in case the token was revoked in transit.
+    Ok(next.run(request).await)
+}
+
 pub fn router(db: Store) -> Router {
+    let limits = db.limits;
     let state = App { store: Arc::new(Mutex::new(db)), wake: watch::channel(()).0 };
     Router::new()
+        .route("/v1/commit", post(commit).layer(DefaultBodyLimit::max(limits.request_bytes(false))))
+        .route("/v1/batch", post(batch).layer(DefaultBodyLimit::max(limits.request_bytes(true))))
+        .route_layer(from_fn_with_state(state.clone(), authorize_upload))
         .route("/v1/identity", get(identity))
         .route("/v1/manifest", get(manifest))
         .route("/v1/history/{file}", get(history))
         .route("/v1/revisions/{revision}", get(download))
-        .route("/v1/commit", post(commit))
         .route("/v1/groups/{revision}", get(group))
         .route("/v1/events", get(events))
-        .layer(DefaultBodyLimit::max(MAX_REQUEST))
-        .route(
-            "/v1/batch",
-            post(batch).layer(DefaultBodyLimit::max(leo_sync_protocol::MAX_GROUP * 4 / 3 + 1024 * 1024)),
-        )
         .layer(axum::middleware::map_response(|mut r: Response| async move {
             r.headers_mut().insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
             r
@@ -93,7 +99,7 @@ pub fn router(db: Store) -> Router {
 }
 
 async fn identity(State(app): State<App>, headers: HeaderMap) -> Result<impl IntoResponse> {
-    app.call(credential(&headers)?, |_, id| Ok(Json(id))).await
+    app.call(credential(&headers)?, |s, id| Ok(Json(ServerInfo { identity: id, limits: s.limits }))).await
 }
 async fn manifest(State(app): State<App>, headers: HeaderMap) -> Result<impl IntoResponse> {
     app.call(credential(&headers)?, |s, id| s.manifest(id).map(Json)).await

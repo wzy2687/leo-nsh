@@ -268,13 +268,13 @@ def check(server, client, temp):
         # Size limits must never look like a deletion or stall other files.
         saved = race[0].read_bytes()
         with race[0].open("wb") as oversized:
-            oversized.truncate(16 * 1024 * 1024 + 1)
+            oversized.truncate(128 * 1024 * 1024 + 1)
         (roots[0] / "small.leo").write_bytes(document("small"))
-        assert "16 MiB" in call(0, code=1)["problems"]["race.leo"]
+        assert "128 MiB" in call(0, code=1)["problems"]["race.leo"]
         call(1)
         assert (roots[1] / "small.leo").read_bytes() == document("small")
         assert race[1].read_bytes() == saved
-        assert race[0].stat().st_size == 16 * 1024 * 1024 + 1
+        assert race[0].stat().st_size == 128 * 1024 * 1024 + 1
         race[0].write_bytes(saved)
         assert not call(0, "scan")["problems"]
         call(0)

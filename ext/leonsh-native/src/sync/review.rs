@@ -64,9 +64,7 @@ impl Client {
             return Err("local file changed; sync and review again".into());
         }
         let remote = Remote::new(&self.binding.server, token)?;
-        let head = index(remote.manifest(&self.binding.identity)?, &self.binding.scope)?
-            .remove(path)
-            .ok_or("no remote file")?;
+        let head = self.current_heads(&remote)?.remove(path).ok_or("no remote file")?;
         if self.tracked_elsewhere(&head, path)?
             || record.base.as_ref().is_some_and(|b| b.file_id != head.file_id || b.revision > head.revision)
         {
@@ -149,7 +147,7 @@ impl Client {
         };
         if inputs.head.batch.is_some() || !path.to_ascii_lowercase().ends_with(".leo") {
             let remote = Remote::new(&self.binding.server, token)?;
-            let heads = index(remote.manifest(&self.binding.identity)?, &self.binding.scope)?;
+            let heads = self.current_heads(&remote)?;
             if heads.get(path) != Some(&inputs.head) {
                 return Err("remote changed; compare again".into());
             }
@@ -166,7 +164,7 @@ impl Client {
             return Ok(duplicate);
         }
         let digest = if let Some(bytes) = data.as_deref().map(str::as_bytes) {
-            files::check_size(bytes.len() as u64)?;
+            files::check_size(bytes.len() as u64, self.limits)?;
             validate(bytes, Version::Result)?;
             Some(cache(&self.db, bytes)?)
         } else {

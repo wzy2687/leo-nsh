@@ -1,8 +1,8 @@
 use super::*;
 
 fn setup() -> (Store, Identity) {
-    let db = Store(Connection::open_in_memory().unwrap());
-    db.0.execute_batch(include_str!("../schema.sql")).unwrap();
+    let db = Store { db: Connection::open_in_memory().unwrap(), limits: Limits::default() };
+    db.db.execute_batch(include_str!("../schema.sql")).unwrap();
     let ws = db.create_workspace("pim").unwrap();
     let (_, token) = db.register(ws, "desktop").unwrap();
     let device = db.authenticate(&hash(token.as_bytes())).unwrap();
@@ -88,7 +88,7 @@ fn rename_tombstone_and_explicit_restore_preserve_identity() {
     }
     db.commit(id.clone(), Commit::new(file, "dir/b".into(), tomb.revision, Some(b""))).unwrap();
     assert_eq!(db.history(id, file).unwrap().len(), 4);
-    assert_eq!(db.0.query_row("SELECT count(*) FROM objects", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+    assert_eq!(db.db.query_row("SELECT count(*) FROM objects", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
 }
 
 #[test]
@@ -111,12 +111,14 @@ fn workspace_scoped_history_and_revocation() {
 #[test]
 fn storage_failure_cannot_publish_a_partial_version() {
     let (mut db, id) = setup();
-    db.0.execute_batch("CREATE TRIGGER failure BEFORE INSERT ON heads BEGIN SELECT RAISE(ABORT,'test'); END;").unwrap();
+    db.db
+        .execute_batch("CREATE TRIGGER failure BEFORE INSERT ON heads BEGIN SELECT RAISE(ABORT,'test'); END;")
+        .unwrap();
     let request = Commit::new(Uuid::new_v4(), "a".into(), 0, Some(b"content"));
     assert!(db.commit(id.clone(), request.clone()).is_err());
     assert_eq!(db.latest(id.clone()).unwrap(), 0);
     assert!(db.manifest(id.clone()).unwrap().files.is_empty());
-    assert_eq!(db.0.query_row("SELECT count(*) FROM objects", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
-    db.0.execute_batch("DROP TRIGGER failure").unwrap();
+    assert_eq!(db.db.query_row("SELECT count(*) FROM objects", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    db.db.execute_batch("DROP TRIGGER failure").unwrap();
     db.commit(id, request).unwrap();
 }

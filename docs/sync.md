@@ -40,7 +40,9 @@ python tests/leo_merge_compat.py ext/leonsh-native/target/debug/examples/leo-mer
 
 ## 第二期已实现的工作区同步
 
-**先用独立的测试目录，关闭参与测试的文档。** [开发客户端](../ext/leonsh-native/examples/leo-sync.rs) 直接读写磁盘，无法感知编辑器内未保存的输入。服务端可以存储任意文件内容。[客户端](../ext/leonsh-native/src/sync.rs) 的默认范围排除个人设置、临时文件、`.git` 和依赖外部文件的大纲。单文件上限 16 MiB。
+**先用独立的测试目录，关闭参与测试的文档。** [开发客户端](../ext/leonsh-native/examples/leo-sync.rs) 直接读写磁盘，无法感知编辑器内未保存的输入。服务端可以存储任意文件内容。[客户端](../ext/leonsh-native/src/sync.rs) 的默认范围排除个人设置、临时文件、`.git` 和依赖外部文件的大纲。默认每个文件最大 128 MiB，关联文件组总计最大 512 MiB。单文件限制分别适用于磁盘上的 `.leo`、外部文件和附件，按编码传输前的字节数计算。独立文件各自计量，工作区总大小不受这两个值限制。
+
+服务端在启动时读取[数据目录中的 `limits.json`](../leo-nsh-sync/README.md#同步大小限制)，同一服务的工作区共用配置。客户端在测试连接、预览和启用后的同步设置中显示限额。修改后重启服务，客户端下次成功获取清单时会更新本地缓存，离线扫描沿用上次的值。超限会提示并暂停相关文件或文件组，不会据此删除文件，其他独立文件仍可同步。新版客户端连接未提供限额的旧服务时沿用原来的 16 MiB 和 64 MiB。要同步更大的文件，请一并升级服务端和客户端。
 
 ### 配置与试用
 
@@ -91,7 +93,7 @@ $env:LEO_SYNC_TOKEN = [System.Net.NetworkCredential]::new('', (Read-Host 'Device
 
 ### 工作区自动化测试
 
-先构建上述客户端，再从仓库根目录执行下列命令。`tests/sync_e2e.py` 只在临时目录和随机回环端口运行，使用真实服务进程和不同本地根目录，覆盖断网、三台设备同时提交、三方合并、回执丢失、超限文件、冲突隔离、删除、通知和撤销令牌。
+先构建上述客户端，再从仓库根目录执行下列命令。`tests/sync_e2e.py` 只在临时目录和随机回环端口运行，使用真实服务进程和不同本地根目录，覆盖断网、三台设备同时提交、三方合并、回执丢失、超限文件、冲突隔离、删除、通知和撤销令牌。`tests/sync_limits.py` 使用较小的限额测试边界、整组拒绝、服务重启及已绑定客户端的限额更新。
 
 ```powershell
 cargo +1.98.0 test --locked --manifest-path leo-nsh-sync/Cargo.toml --workspace
@@ -99,6 +101,7 @@ cargo +1.98.0 test --locked --manifest-path ext/leonsh-native/Cargo.toml --featu
 cargo +1.98.0 build --locked --manifest-path leo-nsh-sync/Cargo.toml
 python tests/sync_e2e.py leo-nsh-sync/target/debug/leo-nsh-sync.exe ext/leonsh-native/target/debug/examples/leo-sync.exe
 python tests/sync_files.py leo-nsh-sync/target/debug/leo-nsh-sync.exe ext/leonsh-native/target/debug/examples/leo-sync.exe
+python tests/sync_limits.py leo-nsh-sync/target/debug/leo-nsh-sync.exe ext/leonsh-native/target/debug/examples/leo-sync.exe
 python tests/sync_editor.py leo-nsh-sync/target/debug/leo-nsh-sync.exe
 ```
 
@@ -351,7 +354,7 @@ python tests/sync_editor.py leo-nsh-sync/target/debug/leo-nsh-sync.exe
 
 扩展范围覆盖目录内所有受支持的文件，包括未被大纲引用的文件。在 **Exclude files or folders** 中用逗号分隔工作区相对路径，例如 `private/,exports/book.md`。文件夹规则覆盖子目录，不支持通配符。排除只影响本机，不会删除其他设备或服务端的内容。首次同步前核对预览清单。
 
-除大纲外，[支持的扩展名](../ext/leonsh-native/src/sync/files.rs) 包括 Markdown、纯文本、常见源代码、图片、PDF、Office 文档、ZIP 和部分影音文件。文本需为 UTF-8。每组最多 256 个文件、合计 64 MiB。隐藏路径、个人设置和不支持的扩展名不参与同步。
+除大纲外，[支持的扩展名](../ext/leonsh-native/src/sync/files.rs) 包括 Markdown、纯文本、常见源代码、图片、PDF、Office 文档、ZIP 和部分影音文件。文本需为 UTF-8。每组最多 256 个文件，默认合计不超过 512 MiB。隐藏路径、个人设置和不支持的扩展名不参与同步。
 
 部分大纲的正文只存在于外部文件。当前 [保存逻辑](../ext/leonsh-native/src/workspace.rs) 在外部文件已同步到磁盘时，可以让 [XML 写入器](../ext/leonsh-native/src/xml.rs) 省略 `@file`、`@thin` 和部分 `@edit` 节点的正文及子树。例如，仓库样例 [LeoPyRef.leo](../tests/fixtures/LeoPyRef.leo) 中的 `@file ../doc/leoAttic.txt` 没有对应的 `<t>` 正文元素。只传输 `.leo` 无法还原这份文件的内容。
 

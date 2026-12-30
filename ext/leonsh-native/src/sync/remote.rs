@@ -1,7 +1,14 @@
 use super::Result;
-use leo_sync_protocol::{Commit, Identity, MAX_BYTES, Manifest, Revision, hash};
+use leo_sync_protocol::{Commit, Identity, Limits, Manifest, Revision, ServerInfo, hash};
 use std::time::Duration;
 use url::{Host, Url};
+
+// Metadata is independent of a workspace's file size policy.
+const MAX_METADATA: u64 = 16 * 1024 * 1024;
+
+fn transfer_timeout(bytes: u64) -> Duration {
+    Duration::from_secs(30 + bytes / (512 * 1024))
+}
 
 pub(super) struct Remote {
     agent: ureq::Agent,
@@ -41,15 +48,27 @@ impl Remote {
     }
 
     fn get(&self, route: &str) -> Result<Vec<u8>> {
-        let mut response =
-            self.agent.get(format!("{}/v1/{route}", self.url)).header("Authorization", &self.auth).call()?;
+        self.get_bytes(route, MAX_METADATA)
+    }
+
+    fn get_bytes(&self, route: &str, limit: u64) -> Result<Vec<u8>> {
+        let mut response = self
+            .agent
+            .get(format!("{}/v1/{route}", self.url))
+            .header("Authorization", &self.auth)
+            .config()
+            .timeout_global(Some(transfer_timeout(limit)))
+            .build()
+            .call()?;
         if response.status() != 200 {
             return Err(format!("GET {route} failed: HTTP {}", response.status()).into());
         }
-        Ok(response.body_mut().with_config().limit(MAX_BYTES as u64).read_to_vec()?)
+        Ok(response.body_mut().with_config().limit(limit).read_to_vec()?)
     }
-    pub fn identity(&self) -> Result<Identity> {
-        Ok(serde_json::from_slice(&self.get("identity")?)?)
+    pub fn info(&self) -> Result<ServerInfo> {
+        let info: ServerInfo = serde_json::from_slice(&self.get("identity")?)?;
+        info.limits.validate()?;
+        Ok(info)
     }
 
     // Wait for a revision hint or the next heartbeat. Either way, refresh
@@ -86,10 +105,12 @@ impl Remote {
         if m.identity != *identity {
             return Err("workspace or device does not match this binding".into());
         }
+        m.limits.validate()?;
         Ok(m)
     }
     pub fn download(&self, head: &Revision) -> Result<Vec<u8>> {
-        let data = self.get(&format!("revisions/{}", head.revision))?;
+        super::files::check_size(head.size, Limits::MAX)?;
+        let data = self.get_bytes(&format!("revisions/{}", head.revision), head.size + 1)?;
         if data.len() as u64 != head.size || Some(hash(&data)) != head.digest {
             return Err("remote content does not match manifest".into());
         }
@@ -101,13 +122,17 @@ impl Remote {
     pub fn group(&self, rev: i64) -> Result<Vec<Revision>> {
         Ok(serde_json::from_slice(&self.get(&format!("groups/{rev}"))?)?)
     }
-    pub fn batch(&self, items: &[Commit], identity: &Identity) -> Result<Option<Vec<Revision>>> {
+    pub fn batch(&self, items: &[&Commit], identity: &Identity) -> Result<Option<Vec<Revision>>> {
+        let body = serde_json::to_vec(items)?;
         let mut response = self
             .agent
             .post(format!("{}/v1/batch", self.url))
             .header("Authorization", &self.auth)
             .header("Content-Type", "application/json")
-            .send(serde_json::to_vec(items)?)?;
+            .config()
+            .timeout_global(Some(transfer_timeout(body.len() as u64)))
+            .build()
+            .send(body)?;
         let status = response.status();
         let bytes = response.body_mut().with_config().limit(2 * 1024 * 1024).read_to_vec()?;
         if status == 409 {
@@ -134,12 +159,16 @@ impl Remote {
     }
     /// None means another device won the compare-and-swap; refresh before retrying.
     pub fn commit(&self, c: &Commit, identity: &Identity) -> Result<Option<Revision>> {
+        let body = serde_json::to_vec(c)?;
         let mut res = self
             .agent
             .post(format!("{}/v1/commit", self.url))
             .header("Authorization", &self.auth)
             .header("Content-Type", "application/json")
-            .send(serde_json::to_vec(c)?)?;
+            .config()
+            .timeout_global(Some(transfer_timeout(body.len() as u64)))
+            .build()
+            .send(body)?;
         let status = res.status();
         let bytes = res.body_mut().with_config().limit(32768).read_to_vec()?;
         if status == 409 {

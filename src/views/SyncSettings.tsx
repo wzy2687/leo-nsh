@@ -2,6 +2,11 @@ import { signal, Text, View } from "nsh";
 import { Button, Input, Switch } from "nsh/base";
 import { NativeDialogs } from "leonsh-native";
 import { store } from "../store";
+import type { SyncLimits } from "../workspaceSync";
+
+function limitsText(limits?: SyncLimits) {
+  return limits ? `Server limits · ${limits.max_file_mib} MiB per file · ${limits.max_group_mib} MiB per group` : "";
+}
 
 const field = "h-8 flex-1 rounded-md border border-input bg-background px-2 text-sm text-foreground focus-visible:border-ring";
 const label = "text-xs font-medium text-foreground";
@@ -68,7 +73,8 @@ export function SyncSettings() {
       invalidate();
       store.lowerTab.set("sync");
     } else {
-      note.set("Connected · Workspace " + result.identity?.workspace_id);
+      const limits = result.limits ? "\n" + limitsText(result.limits) : "";
+      note.set("Connected · Workspace " + result.identity?.workspace_id + limits);
       if (action === "preview") plan.set(result);
     }
   }
@@ -94,6 +100,9 @@ export function SyncSettings() {
           <Text class={hint}>{config()?.root}</Text>
           <Text class={hint}>{config()?.server}</Text>
           <Text class={hint}>Workspace {config()?.identity.workspace_id}</Text>
+          <If when={!!sync.status().limits}>
+            <Text class={hint}>{limitsText(sync.status().limits)}</Text>
+          </If>
           <Text class={hint}>{config()?.scope?.extras ? "Outlines, source files and attachments" : "Standalone .leo files"}{config()?.scope?.exclude ? " · Excluding " + config()?.scope?.exclude : ""}</Text>
           <If when={enabled()}>
             <View class="flex-row items-center gap-2">
