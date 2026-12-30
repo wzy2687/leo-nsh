@@ -8,13 +8,14 @@ publish = false
 
 [features]
 default = ["sync"]
-sync = ["dep:leo-sync-protocol", "dep:rusqlite", "dep:ureq", "dep:url"]
+sync = ["dep:leo-sync-blocks", "dep:leo-sync-protocol", "dep:rusqlite", "dep:ureq", "dep:url"]
 
 [[example]]
 name = "leo-sync"
 required-features = ["sync"]
 
 [dependencies]
+leo-sync-blocks = { path = "../../leo-nsh-sync/blocks", optional = true }
 leo-sync-protocol = { path = "../../leo-nsh-sync/protocol", optional = true }
 rusqlite = { version = "0.37", features = ["bundled"], optional = true }
 ureq = { version = "3.5", default-features = false, features = ["rustls"], optional = true }

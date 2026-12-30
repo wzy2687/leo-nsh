@@ -3,6 +3,7 @@ use super::*;
 fn setup() -> (Store, Identity) {
     let db = Store { db: Connection::open_in_memory().unwrap(), limits: Limits::default() };
     db.db.execute_batch(include_str!("../schema.sql")).unwrap();
+    leo_sync_blocks::init(&db.db).unwrap();
     let ws = db.create_workspace("pim").unwrap();
     let (_, token) = db.register(ws, "desktop").unwrap();
     let device = db.authenticate(&hash(token.as_bytes())).unwrap();
@@ -121,4 +122,66 @@ fn storage_failure_cannot_publish_a_partial_version() {
     assert_eq!(db.db.query_row("SELECT count(*) FROM objects", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
     db.db.execute_batch("DROP TRIGGER failure").unwrap();
     db.commit(id, request).unwrap();
+}
+
+fn staged(db: &Store, id: &Identity, name: &str, bytes: &[u8]) -> Commit {
+    let mut c = Commit::new(Uuid::new_v4(), name.into(), 0, Some(bytes));
+    c.content = None;
+    c.chunks = Some(chunks::layout(bytes));
+    if !bytes.is_empty() {
+        let packet = chunks::encode(&[(hash(bytes), bytes.to_vec())]).unwrap();
+        db.stage(id.clone(), &packet).unwrap();
+    }
+    c
+}
+
+#[test]
+fn verified_blocks_stay_scoped_and_do_not_publish_before_commit() {
+    let (mut db, id) = setup();
+    let ws = db.create_workspace("other").unwrap();
+    let (device_id, _) = db.register(ws, "other").unwrap();
+    let other = Identity { workspace_id: ws, device_id };
+    let a = staged(&db, &id, "a", b"abc");
+    let ids = vec![hash(b"abc")];
+    assert!(db.missing(id.clone(), &ids, &[]).unwrap().is_empty());
+    assert_eq!(db.missing(other.clone(), &ids, &[]).unwrap(), ids);
+    assert!(db.fetch(id.clone(), &ids).is_err());
+    assert!(db.commit(other.clone(), a.clone()).is_err());
+    let mut b = staged(&db, &id, "b", b"second");
+    b.digest = Some(hash(b"fake"));
+    assert!(db.batch(id.clone(), vec![a.clone(), b]).is_err());
+    assert!(db.manifest(id.clone()).unwrap().files.is_empty());
+    assert!(db.fetch(id.clone(), &ids).is_err());
+    let receipt = db.commit(id.clone(), a.clone()).unwrap();
+    assert_eq!(db.commit(id.clone(), a).unwrap(), receipt);
+    assert!(db.fetch(other.clone(), &ids).is_err());
+    assert!(db.layout(other, receipt.revision).is_err());
+    let packet = db.fetch(id.clone(), &ids).unwrap();
+    assert_eq!(chunks::decode(&packet).unwrap()[0].1, b"abc");
+    assert_eq!(db.download(id.clone(), receipt.revision).unwrap(), b"abc");
+    let empty = staged(&db, &id, "empty", b"");
+    let empty = db.commit(id.clone(), empty).unwrap();
+    assert_eq!(empty.digest, Some(hash(&[])));
+    assert!(db.layout(id, empty.revision).unwrap().is_empty());
+}
+
+#[test]
+fn legacy_layout_migration_and_bad_chunk_references() {
+    let (mut db, id) = setup();
+    let old = db.commit(id.clone(), Commit::new(Uuid::new_v4(), "a".into(), 0, Some(b"old"))).unwrap();
+    db.db.execute_batch("DELETE FROM sync_chunks; DELETE FROM sync_layouts;").unwrap();
+    assert_eq!(db.layout(id.clone(), old.revision).unwrap(), chunks::layout(b"old"));
+    assert_eq!(db.latest(id.clone()).unwrap(), old.revision);
+    let mut c = staged(&db, &id, "b", b"hello");
+    let mut bad = c.clone();
+    bad.content = Some(String::new());
+    assert!(db.commit(id.clone(), bad).is_err());
+    c.chunks.as_mut().unwrap()[0].size += 1;
+    assert!(db.commit(id.clone(), c).is_err());
+    let repeated = vec![b'x'; chunks::MAX];
+    let mut large = staged(&db, &id, "large", &repeated);
+    db.limits = Limits { max_file_mib: 1, max_group_mib: 1 };
+    large.chunks = Some(vec![chunks::layout(&repeated)[0].clone(); 5]);
+    large.digest = Some(hash(&repeated.repeat(5)));
+    assert!(matches!(db.commit(id, large), Err(Error::Invalid("file too large"))));
 }

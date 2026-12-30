@@ -1,10 +1,21 @@
-use super::Result;
+use super::{Result, desktop::Cancellation, snapshot};
+use leo_sync_blocks::Cache;
+use leo_sync_protocol::chunks;
 use leo_sync_protocol::{Commit, Identity, Limits, Manifest, Revision, ServerInfo, hash};
+use rusqlite::Connection;
 use std::time::Duration;
+use std::{borrow::Cow, cell::Cell, collections::BTreeSet};
 use url::{Host, Url};
 
 // Metadata is independent of a workspace's file size policy.
 const MAX_METADATA: u64 = 16 * 1024 * 1024;
+
+// Chunk manifests are small, but final verification and SQLite writes scale
+// with the full reconstructed bytes. Keep the same timeout budget on retries.
+fn commit_timeout<'a>(items: impl Iterator<Item = &'a Commit>, wire: usize) -> Duration {
+    let bytes: u64 = items.filter_map(|c| c.chunks.as_ref()).flatten().map(|b| b.size as u64).sum();
+    transfer_timeout(bytes.max(wire as u64))
+}
 
 fn transfer_timeout(bytes: u64) -> Duration {
     Duration::from_secs(30 + bytes / (512 * 1024))
@@ -14,6 +25,8 @@ pub(super) struct Remote {
     agent: ureq::Agent,
     url: String,
     auth: String,
+    chunked: Cell<bool>,
+    pub(super) cancel: Cancellation,
 }
 
 impl Remote {
@@ -44,6 +57,8 @@ impl Remote {
             agent: ureq::Agent::new_with_config(config),
             url: url.as_str().trim_end_matches('/').into(),
             auth: format!("Bearer {token}"),
+            chunked: Cell::new(false),
+            cancel: Cancellation::default(),
         })
     }
 
@@ -106,10 +121,85 @@ impl Remote {
             return Err("workspace or device does not match this binding".into());
         }
         m.limits.validate()?;
+        self.chunked.set(m.chunk_protocol == chunks::VERSION);
         Ok(m)
     }
-    pub fn download(&self, head: &Revision) -> Result<Vec<u8>> {
+
+    fn chunk_request(&self, action: &str, body: Vec<u8>) -> Result<Vec<u8>> {
+        self.cancel.check()?;
+        let binary = action == "upload";
+        let mut response = self
+            .agent
+            .post(format!("{}/v1/chunks/{action}", self.url))
+            .header("Authorization", &self.auth)
+            .header("Content-Type", if binary { "application/octet-stream" } else { "application/json" })
+            .send(body)?;
+        if response.status() != if binary { 204 } else { 200 } {
+            return Err(format!("chunk {action} failed: HTTP {}", response.status()).into());
+        }
+        Ok(response.body_mut().with_config().limit(chunks::MAX_PACKET as u64).read_to_vec()?)
+    }
+
+    // Ask on each retry. A lost acknowledgement or process restart does not
+    // require a local cursor, and chunks from a different file can be reused.
+    fn upload(&self, db: &Connection, items: &[&Commit]) -> Result<()> {
+        if !self.chunked.get() {
+            return Ok(());
+        }
+        let cache = Cache::client(db);
+        let ids = items
+            .iter()
+            .filter_map(|c| c.chunks.as_ref())
+            .flatten()
+            .map(|b| b.digest.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        let mut bases = items.iter().map(|c| c.expected).filter(|&v| v > 0).collect();
+        for query in ids.chunks(chunks::QUERY) {
+            let request = chunks::Query { ids: query.to_vec(), bases: std::mem::take(&mut bases) };
+            let need: Vec<String> =
+                serde_json::from_slice(&self.chunk_request("missing", serde_json::to_vec(&request)?)?)?;
+            // A server may request only IDs advertised by this exact upload.
+            if need.windows(2).any(|w| w[0] >= w[1]) || need.iter().any(|id| query.binary_search(id).is_err()) {
+                return Err("invalid missing chunk response".into());
+            }
+            for pack in need.chunks(chunks::PACK) {
+                self.chunk_request("upload", cache.packet(pack)?)?;
+            }
+        }
+        self.cancel.check()
+    }
+
+    // Older services have no chunk endpoints and reject unknown JSON fields.
+    fn wire<'a>(&self, db: &Connection, c: &'a Commit) -> Result<Cow<'a, Commit>> {
+        if self.chunked.get() || c.chunks.is_none() {
+            return Ok(Cow::Borrowed(c));
+        }
+        let data = snapshot(db, c.digest.as_deref().ok_or("missing snapshot")?)?;
+        let mut old = Commit::new(c.file_id, c.path.clone(), c.expected, Some(&data));
+        old.request_id = c.request_id;
+        Ok(Cow::Owned(old))
+    }
+
+    pub fn download(&self, db: &Connection, head: &Revision) -> Result<Vec<u8>> {
         super::files::check_size(head.size, Limits::MAX)?;
+        if self.chunked.get() {
+            let digest = head.digest.as_deref().ok_or("missing remote digest")?;
+            let layout: Vec<chunks::Block> =
+                serde_json::from_slice(&self.get(&format!("revisions/{}/chunks", head.revision))?)?;
+            if chunks::size(&layout, head.size as usize)? != head.size as usize {
+                return Err("layout does not match revision size".into());
+            }
+            let cache = Cache::client(db);
+            let ids = layout.iter().map(|b| b.digest.clone()).collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>();
+            for pack in cache.missing(&ids)?.chunks(chunks::PACK) {
+                let packet = self.chunk_request("fetch", serde_json::to_vec(pack)?)?;
+                cache.stage(&packet, Some(pack))?;
+            }
+            self.cancel.check()?;
+            return Ok(cache.assemble(&layout, digest, head.size as usize)?);
+        }
         let data = self.get_bytes(&format!("revisions/{}", head.revision), head.size + 1)?;
         if data.len() as u64 != head.size || Some(hash(&data)) != head.digest {
             return Err("remote content does not match manifest".into());
@@ -122,15 +212,18 @@ impl Remote {
     pub fn group(&self, rev: i64) -> Result<Vec<Revision>> {
         Ok(serde_json::from_slice(&self.get(&format!("groups/{rev}"))?)?)
     }
-    pub fn batch(&self, items: &[&Commit], identity: &Identity) -> Result<Option<Vec<Revision>>> {
-        let body = serde_json::to_vec(items)?;
+    pub fn batch(&self, db: &Connection, items: &[&Commit], identity: &Identity) -> Result<Option<Vec<Revision>>> {
+        self.upload(db, items)?;
+        let wire = items.iter().map(|c| self.wire(db, c)).collect::<Result<Vec<_>>>()?;
+        let body = serde_json::to_vec(&wire)?;
+        drop(wire);
         let mut response = self
             .agent
             .post(format!("{}/v1/batch", self.url))
             .header("Authorization", &self.auth)
             .header("Content-Type", "application/json")
             .config()
-            .timeout_global(Some(transfer_timeout(body.len() as u64)))
+            .timeout_global(Some(commit_timeout(items.iter().copied(), body.len())))
             .build()
             .send(body)?;
         let status = response.status();
@@ -158,15 +251,16 @@ impl Remote {
         Ok(Some(receipts))
     }
     /// None means another device won the compare-and-swap; refresh before retrying.
-    pub fn commit(&self, c: &Commit, identity: &Identity) -> Result<Option<Revision>> {
-        let body = serde_json::to_vec(c)?;
+    pub fn commit(&self, db: &Connection, c: &Commit, identity: &Identity) -> Result<Option<Revision>> {
+        self.upload(db, &[c])?;
+        let body = serde_json::to_vec(&self.wire(db, c)?)?;
         let mut res = self
             .agent
             .post(format!("{}/v1/commit", self.url))
             .header("Authorization", &self.auth)
             .header("Content-Type", "application/json")
             .config()
-            .timeout_global(Some(transfer_timeout(body.len() as u64)))
+            .timeout_global(Some(commit_timeout(std::iter::once(c), body.len())))
             .build()
             .send(body)?;
         let status = res.status();

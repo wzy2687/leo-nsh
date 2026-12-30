@@ -1,0 +1,10 @@
+[package]
+name = "leo-sync-blocks"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+leo-sync-protocol = { path = "../protocol" }
+rusqlite = { version = "0.37", features = ["blob"] }
+serde_json = "1"

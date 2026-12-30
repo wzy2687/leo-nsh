@@ -51,7 +51,7 @@ impl Inputs {
 }
 
 impl Client {
-    fn comparison(&self, token: &str, path: &str) -> Result<(Record, Inputs)> {
+    fn comparison(&self, token: &str, path: &str) -> Result<(Record, Inputs, Remote)> {
         path_key(path)?;
         if !self.binding.scope.allows(path) || files::binary(path) {
             return Err("not a synced text file".into());
@@ -78,7 +78,7 @@ impl Client {
             validate(text.as_bytes(), Version::Local)?;
         }
         let theirs = if head.digest.is_some() {
-            let data = remote.download(&head)?;
+            let data = remote.download(&self.db, &head)?;
             if standalone {
                 validate(&data, Version::Remote)?;
             }
@@ -87,11 +87,11 @@ impl Client {
         } else {
             None
         };
-        Ok((record, Inputs { head, base, local, remote: theirs }))
+        Ok((record, Inputs { head, base, local, remote: theirs }, remote))
     }
 
     pub(super) fn review(&self, token: &str, path: &str) -> Result<Value> {
-        let (record, inputs) = self.comparison(token, path)?;
+        let (record, inputs, _) = self.comparison(token, path)?;
         let (mut fields, reason) = if inputs.head.batch.is_some() || !path.to_ascii_lowercase().ends_with(".leo") {
             (vec![], json!(record.problem))
         } else {
@@ -115,7 +115,7 @@ impl Client {
         choice: Resolution,
         plan: &mut desktop::Plan,
     ) -> Result<Option<String>> {
-        let (mut record, inputs) = self.comparison(token, path)?;
+        let (mut record, inputs, remote) = self.comparison(token, path)?;
         if record.local != choice.local_digest
             || inputs.head.revision != choice.revision
             || record.base.as_ref().map(|b| b.revision) != choice.base_revision
@@ -146,7 +146,6 @@ impl Client {
             _ => return Err("unknown resolution".into()),
         };
         if inputs.head.batch.is_some() || !path.to_ascii_lowercase().ends_with(".leo") {
-            let remote = Remote::new(&self.binding.server, token)?;
             let heads = self.current_heads(&remote)?;
             if heads.get(path) != Some(&inputs.head) {
                 return Err("remote changed; compare again".into());
@@ -182,11 +181,10 @@ impl Client {
             record.keep_copy = duplicate.clone();
             record.pending = Some(Transfer::Installing { before, revision: head });
         } else {
-            let commit = Commit::new(head.file_id, path.into(), head.revision, data.as_deref().map(str::as_bytes));
+            let commit = self.proposal(head.file_id, path.into(), head.revision, data.as_deref().map(str::as_bytes))?;
             record.pending = Some(Transfer::Sending { before: before.clone(), commit: commit.clone() });
             save(&self.db, path, &record)?;
-            let Some(revision) = Remote::new(&self.binding.server, token)?.commit(&commit, &self.binding.identity)?
-            else {
+            let Some(revision) = remote.commit(&self.db, &commit, &self.binding.identity)? else {
                 record.pending = None;
                 save(&self.db, path, &record)?;
                 return Err("remote advanced; keep your draft and compare again".into());

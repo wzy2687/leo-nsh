@@ -1,6 +1,7 @@
 use crate::store::{Error, Result, Store};
 use axum::{
     Json, Router,
+    body::Bytes,
     extract::{DefaultBodyLimit, Path, Request, State},
     http::{HeaderMap, StatusCode, header},
     middleware::{Next, from_fn_with_state},
@@ -11,7 +12,7 @@ use axum::{
     routing::{get, post},
 };
 use futures_util::stream;
-use leo_sync_protocol::{Commit, Identity, ServerInfo, hash};
+use leo_sync_protocol::{Commit, Identity, ServerInfo, chunks, hash};
 use serde_json::json;
 use std::{
     convert::Infallible,
@@ -84,7 +85,11 @@ pub fn router(db: Store) -> Router {
     Router::new()
         .route("/v1/commit", post(commit).layer(DefaultBodyLimit::max(limits.request_bytes(false))))
         .route("/v1/batch", post(batch).layer(DefaultBodyLimit::max(limits.request_bytes(true))))
+        .route("/v1/chunks/missing", post(missing).layer(DefaultBodyLimit::max(chunks::QUERY * 72)))
+        .route("/v1/chunks/upload", post(upload).layer(DefaultBodyLimit::max(chunks::MAX_PACKET)))
+        .route("/v1/chunks/fetch", post(fetch).layer(DefaultBodyLimit::max(chunks::PACK * 72)))
         .route_layer(from_fn_with_state(state.clone(), authorize_upload))
+        .route("/v1/revisions/{revision}/chunks", get(layout))
         .route("/v1/identity", get(identity))
         .route("/v1/manifest", get(manifest))
         .route("/v1/history/{file}", get(history))
@@ -110,6 +115,27 @@ async fn history(State(app): State<App>, headers: HeaderMap, Path(file): Path<Uu
 async fn download(State(app): State<App>, headers: HeaderMap, Path(revision): Path<i64>) -> Result<impl IntoResponse> {
     app.call(credential(&headers)?, move |s, id| s.download(id, revision)).await
 }
+async fn layout(State(app): State<App>, headers: HeaderMap, Path(rev): Path<i64>) -> Result<impl IntoResponse> {
+    app.call(credential(&headers)?, move |s, id| s.layout(id, rev).map(Json)).await
+}
+
+async fn missing(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(query): Json<chunks::Query>,
+) -> Result<impl IntoResponse> {
+    app.call(credential(&headers)?, move |s, id| s.missing(id, &query.ids, &query.bases).map(Json)).await
+}
+
+async fn upload(State(app): State<App>, headers: HeaderMap, data: Bytes) -> Result<impl IntoResponse> {
+    app.call(credential(&headers)?, move |s, id| s.stage(id, &data)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn fetch(State(app): State<App>, headers: HeaderMap, Json(ids): Json<Vec<String>>) -> Result<impl IntoResponse> {
+    app.call(credential(&headers)?, move |s, id| s.fetch(id, &ids)).await
+}
+
 async fn commit(State(app): State<App>, headers: HeaderMap, Json(c): Json<Commit>) -> Result<impl IntoResponse> {
     let rev = app.call(credential(&headers)?, move |s, id| s.commit(id, c)).await?;
     app.wake.send_replace(());

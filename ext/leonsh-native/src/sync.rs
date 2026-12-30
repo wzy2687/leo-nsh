@@ -13,6 +13,7 @@ mod review;
 mod tests;
 
 use crate::merge::{LeoMerge, MergeBase, Version};
+use leo_sync_blocks::Cache;
 use leo_sync_protocol::{Commit, Identity, Limits, Manifest, Revision, hash, path_key};
 use remote::Remote;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -97,9 +98,10 @@ impl Transfer {
     // For locally encoded Base64, count the unpadded symbols without decoding a second copy.
     fn size(&self) -> u64 {
         match self {
-            Self::Sending { commit, .. } => {
-                commit.content.as_deref().map_or(0, |s| s.trim_end_matches('=').len() as u64 * 3 / 4)
-            }
+            Self::Sending { commit, .. } => match &commit.chunks {
+                Some(blocks) => blocks.iter().map(|b| b.size as u64).sum(),
+                None => commit.content.as_deref().map_or(0, |s| s.trim_end_matches('=').len() as u64 * 3 / 4),
+            },
             Self::Installing { revision, .. } => revision.size,
         }
     }
@@ -127,7 +129,10 @@ fn validate(bytes: &[u8], version: Version) -> Result<()> {
 
 fn cache(db: &Connection, data: &[u8]) -> Result<String> {
     let digest = hash(data);
-    db.execute("INSERT OR IGNORE INTO snapshots(digest,content) VALUES (?1,?2)", params![digest, data])?;
+    let tx = db.unchecked_transaction()?;
+    tx.execute("INSERT OR IGNORE INTO snapshots(digest,content) VALUES (?1,?2)", params![digest, data])?;
+    Cache::client(&tx).index(&digest, data)?;
+    tx.commit()?;
     Ok(digest)
 }
 
@@ -166,6 +171,36 @@ fn lock(state: &Path) -> Result<fs::File> {
 }
 
 impl Client {
+    // Journal a small recipe referencing the already durable snapshot. A retry
+    // must never reconstruct an in-flight upload from the live workspace file.
+    fn proposal(&self, file_id: Uuid, path: String, expected: i64, data: Option<&[u8]>) -> Result<Commit> {
+        let Some(bytes) = data else {
+            return Ok(Commit::new(file_id, path, expected, None));
+        };
+        let digest = hash(bytes);
+        let cache = Cache::client(&self.db);
+        let blocks = match cache.layout(&digest)? {
+            Some(layout) => layout,
+            None => {
+                // An existing journal/snapshot may predate chunk support.
+                let tx = self.db.unchecked_transaction()?;
+                let blocks = Cache::client(&tx).index(&digest, bytes)?;
+                tx.commit()?;
+                blocks
+            }
+        };
+        Ok(Commit {
+            file_id,
+            path,
+            expected,
+            request_id: Uuid::new_v4(),
+            delete: false,
+            digest: Some(digest),
+            chunks: Some(blocks),
+            content: None,
+        })
+    }
+
     /// First-contact dry run. Only metadata is fetched. No local path or
     /// local content is sent to the service.
     pub fn preview(root: &Path, server: &str, workspace: Uuid, token: &str) -> Result<BTreeMap<String, String>> {
@@ -285,6 +320,7 @@ impl Client {
             CREATE TABLE files (path TEXT PRIMARY KEY, state TEXT NOT NULL);
             CREATE INDEX by_identity ON files(json_extract(state,'$.base.file_id'));",
         )?;
+        leo_sync_blocks::init(&db)?;
         let config = SavedConfig { binding: binding.clone(), limits };
         db.execute("INSERT INTO binding VALUES(1,?1)", [serde_json::to_string(&config)?])?;
         db.execute_batch("COMMIT;")?;
@@ -298,6 +334,7 @@ impl Client {
         }
         let guard = lock(state)?;
         let db = Connection::open(path)?;
+        leo_sync_blocks::init(&db)?;
         let json: String = db.query_row("SELECT config FROM binding WHERE id=1", [], |r| r.get(0))?;
         let SavedConfig { binding, limits } = serde_json::from_str(&json)?;
         limits.validate()?;
@@ -359,10 +396,14 @@ impl Client {
                 return Err("workspace changed during scan".into());
             }
             let digest = bytes.as_deref().map(hash);
-            if record.scan_problem.take().is_some() || record.local != digest {
-                if let (Some(d), Some(data)) = (&digest, bytes) {
+            if let (Some(d), Some(data)) = (&digest, bytes) {
+                let cache = Cache::client(&tx);
+                if !cache.indexed(d)? {
                     tx.execute("INSERT OR IGNORE INTO snapshots(digest,content) VALUES (?1,?2)", params![d, data])?;
+                    cache.index(d, &data)?;
                 }
+            }
+            if record.scan_problem.take().is_some() || record.local != digest {
                 record.local = digest;
                 record.problem = None;
                 save(&tx, path, &record)?;
@@ -386,7 +427,10 @@ impl Client {
         if let Some(plan) = &editor {
             plan.cancel.check()?;
         }
-        let remote = Remote::new(&self.binding.server, token)?;
+        let mut remote = Remote::new(&self.binding.server, token)?;
+        if let Some(plan) = &editor {
+            remote.cancel = plan.cancel.clone();
+        }
         let manifest = remote.manifest(&self.binding.identity)?;
         if manifest.limits != self.limits {
             self.limits = manifest.limits;
@@ -479,7 +523,7 @@ impl Client {
                 files::check_size(transfer.size(), self.limits)?;
             }
             if let Some(Transfer::Sending { before, commit }) = &record.pending {
-                match remote.commit(commit, &self.binding.identity)? {
+                match remote.commit(&self.db, commit, &self.binding.identity)? {
                     Some(revision) => {
                         if heads.get(path).is_none_or(|head| head.revision < revision.revision) {
                             heads.insert(path.into(), revision.clone());
@@ -575,7 +619,7 @@ impl Client {
             if here == ancestor {
                 let h = head.ok_or("missing remote head")?;
                 if there.is_some() {
-                    let bytes = remote.download(h)?;
+                    let bytes = remote.download(&self.db, h)?;
                     validate(&bytes, Version::Remote)?;
                     cache(&self.db, &bytes)?;
                 }
@@ -592,7 +636,7 @@ impl Client {
                     };
                     let base_bytes = snapshot(&self.db, b)?;
                     let local_bytes = snapshot(&self.db, l)?;
-                    let remote_bytes = remote.download(head.unwrap())?;
+                    let remote_bytes = remote.download(&self.db, head.unwrap())?;
                     let xml = LeoMerge::merge(
                         MergeBase::Xml(std::str::from_utf8(&base_bytes)?),
                         std::str::from_utf8(&local_bytes)?,
@@ -607,7 +651,7 @@ impl Client {
                     return Err("edited before upload; rescan before continuing".into());
                 }
                 let id = head.map_or_else(Uuid::new_v4, |h| h.file_id);
-                let commit = Commit::new(id, path.into(), head.map_or(0, |h| h.revision), data.as_deref());
+                let commit = self.proposal(id, path.into(), head.map_or(0, |h| h.revision), data.as_deref())?;
                 record.pending = Some(Transfer::Sending { before: record.local.clone(), commit });
             }
             save(&self.db, path, record)?;

@@ -5,6 +5,8 @@ use sha2::{Digest, Sha256};
 use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 
+pub mod chunks;
+
 const MIB: usize = 1024 * 1024;
 pub const MAX_MEMBERS: usize = 256;
 
@@ -123,6 +125,8 @@ pub struct Revision {
 pub struct Manifest {
     pub identity: Identity,
     pub files: Vec<Revision>,
+    #[serde(default)]
+    pub chunk_protocol: u8,
     #[serde(default = "Limits::legacy")]
     pub limits: Limits,
 }
@@ -136,6 +140,8 @@ pub struct Commit {
     pub expected: i64,
     pub digest: Option<String>,
     pub content: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunks: Option<Vec<chunks::Block>>,
     // Required even for deletion. Missing JSON fields never mean "delete".
     pub delete: bool,
 }
@@ -149,14 +155,23 @@ impl Commit {
             expected,
             digest: bytes.map(hash),
             content: bytes.map(|b| STANDARD.encode(b)),
+            chunks: None,
             delete: bytes.is_none(),
         }
     }
 
-    pub fn verify(&self, limits: Limits) -> Result<Option<Vec<u8>>, &'static str> {
+    pub fn validate_header(&self) -> Result<(), &'static str> {
         path_key(&self.path)?;
         if self.expected < 0 || self.request_id.is_nil() || self.file_id.is_nil() {
             return Err("invalid identifier or revision");
+        }
+        Ok(())
+    }
+
+    pub fn verify(&self, limits: Limits) -> Result<Option<Vec<u8>>, &'static str> {
+        self.validate_header()?;
+        if self.chunks.is_some() {
+            return Err("unexpected chunks");
         }
         match (&self.content, &self.digest, self.delete) {
             (None, None, true) if self.expected > 0 => Ok(None),

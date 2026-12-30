@@ -1,6 +1,7 @@
 //! A successful commit publishes an immutable revision, content and its new
 //! head together. No client-supplied path is ever used as a server filename.
-use leo_sync_protocol::{Commit, Identity, Limits, Manifest, Revision, hash, path_key};
+use leo_sync_blocks::Cache;
+use leo_sync_protocol::{Commit, Identity, Limits, Manifest, Revision, chunks, hash, path_key};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::{path::Path, time::Duration};
 use uuid::Uuid;
@@ -17,6 +18,14 @@ pub enum Error {
 impl From<rusqlite::Error> for Error {
     fn from(e: rusqlite::Error) -> Self {
         Self::Database(e)
+    }
+}
+impl From<leo_sync_blocks::Error> for Error {
+    fn from(e: leo_sync_blocks::Error) -> Self {
+        match e {
+            leo_sync_blocks::Error::Invalid(s) => Error::Invalid(s),
+            leo_sync_blocks::Error::Sql(e) => Error::Database(e),
+        }
     }
 }
 pub type Result<T> = std::result::Result<T, Error>;
@@ -56,6 +65,7 @@ impl Store {
         if init || !db.table_exists(None, "batches")? {
             db.execute_batch(include_str!("schema.sql"))?;
         }
+        leo_sync_blocks::init(&db)?;
         Ok(Self { db, limits: Limits::default() })
     }
 
@@ -113,7 +123,7 @@ impl Store {
             JOIN versions v ON v.rev=h.rev WHERE h.workspace=?1 ORDER BY h.path_key"
         ))?;
         let files = stmt.query_map([identity.workspace_id], revision)?.collect::<rusqlite::Result<_>>()?;
-        Ok(Manifest { identity, files, limits: self.limits })
+        Ok(Manifest { identity, files, limits: self.limits, chunk_protocol: chunks::VERSION })
     }
 
     pub fn latest(&self, identity: Identity) -> Result<i64> {
@@ -143,6 +153,59 @@ impl Store {
             )
             .optional()?
             .ok_or(Error::NotFound)
+    }
+
+    pub fn layout(&self, id: Identity, rev: i64) -> Result<Vec<chunks::Block>> {
+        let digest: String = self
+            .db
+            .query_row(
+                "SELECT digest FROM versions WHERE workspace=?1 AND rev=?2 AND digest IS NOT NULL",
+                params![id.workspace_id, rev],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or(Error::NotFound)?;
+        if let Some(layout) = Cache::server(&self.db, id.workspace_id).layout(&digest)? {
+            return Ok(layout);
+        }
+        // A pre-upgrade revision is indexed lazily, without rewriting history.
+        let bytes = self.download(id.clone(), rev)?;
+        if hash(&bytes) != digest {
+            return Err(Error::Invalid("stored file hash mismatch"));
+        }
+        let tx = self.db.unchecked_transaction()?;
+        let layout = Cache::server(&tx, id.workspace_id).index(&digest, &bytes)?;
+        tx.commit()?;
+        Ok(layout)
+    }
+
+    pub fn missing(&self, id: Identity, ids: &[String], bases: &[i64]) -> Result<Vec<String>> {
+        if ids.len() > chunks::QUERY || bases.len() > leo_sync_protocol::MAX_MEMBERS {
+            return Err(Error::Invalid("too many chunk IDs or bases"));
+        }
+        // Build the previous version's index on demand after an upgrade, so
+        // even the first post-upgrade edit can reuse its unchanged blocks.
+        let cache = Cache::server(&self.db, id.workspace_id);
+        let mut q = self
+            .db
+            .prepare_cached("SELECT digest FROM versions WHERE workspace=?1 AND rev=?2 AND digest IS NOT NULL")?;
+        for &rev in bases {
+            let digest: Option<String> = q.query_row(params![id.workspace_id, rev], |r| r.get(0)).optional()?;
+            if let Some(digest) = digest
+                && !cache.indexed(&digest)?
+            {
+                self.layout(id.clone(), rev)?;
+            }
+        }
+        Ok(cache.missing(ids)?)
+    }
+
+    pub fn stage(&self, id: Identity, packet: &[u8]) -> Result<()> {
+        Ok(Cache::server(&self.db, id.workspace_id).stage(packet, None)?)
+    }
+
+    pub fn fetch(&self, id: Identity, ids: &[String]) -> Result<Vec<u8>> {
+        Ok(Cache::server(&self.db, id.workspace_id).packet(ids)?)
     }
 
     pub fn commit(&mut self, identity: Identity, c: Commit) -> Result<Revision> {
@@ -216,7 +279,27 @@ impl Store {
         c: Commit,
         members: Option<&std::collections::HashSet<Uuid>>,
     ) -> Result<(Revision, bool)> {
-        let content = c.verify(limits).map_err(Error::Invalid)?;
+        let blocks = Cache::server(tx, identity.workspace_id);
+        let (size, content) = if let Some(layout) = &c.chunks {
+            c.validate_header().map_err(Error::Invalid)?;
+            let digest =
+                c.digest.as_deref().filter(|s| chunks::valid_id(s)).ok_or(Error::Invalid("missing file digest"))?;
+            if c.delete || c.content.is_some() {
+                return Err(Error::Invalid("ambiguous chunk commit"));
+            }
+            let size = chunks::size(layout, limits.file_bytes()).map_err(Error::Invalid)?;
+            // A previously verified, immutable member in this workspace can
+            // be reused without rebuilding it during a group edit or retry.
+            let content = if blocks.layout(digest)?.as_ref() == Some(layout) {
+                None
+            } else {
+                Some(blocks.assemble(layout, digest, limits.file_bytes())?)
+            };
+            (size, content)
+        } else {
+            let content = c.verify(limits).map_err(Error::Invalid)?;
+            (content.as_ref().map_or(0, Vec::len), content)
+        };
         let key = path_key(&c.path).map_err(Error::Invalid)?;
         let ws = identity.workspace_id;
         // Check receipts before the version comparison: the original reply
@@ -281,12 +364,12 @@ impl Store {
             return Err(Error::Conflict("path_taken", rev));
         }
 
-        let size = content.as_ref().map_or(0, Vec::len);
         if let Some(data) = content {
             tx.execute(
                 "INSERT INTO objects(digest,content) VALUES (?1,?2) ON CONFLICT DO NOTHING",
                 params![c.digest, data],
             )?;
+            blocks.index(c.digest.as_deref().ok_or(Error::Invalid("missing digest"))?, &data)?;
         }
         tx.execute(
             "INSERT INTO versions(workspace,file,path,digest,size,device,request,expected)

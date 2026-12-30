@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+zstd = { version = "0.14", default-features = false }
 base64 = "0.22"
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.11"

@@ -266,6 +266,7 @@ fn installation_resumes_from_either_side_of_atomic_replace() {
         CREATE TABLE snapshots(digest TEXT PRIMARY KEY,content BLOB);",
     )
     .unwrap();
+    leo_sync_blocks::init(&db).unwrap();
     let device_id = Uuid::new_v4();
     let server = "http://127.0.0.1:1";
     let client = Client {

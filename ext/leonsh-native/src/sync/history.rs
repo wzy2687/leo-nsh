@@ -37,7 +37,11 @@ impl Client {
                     )
                 } else {
                     let read = |r: &Revision| -> Result<String> {
-                        Ok(if r.digest.is_none() { String::new() } else { String::from_utf8(remote.download(r)?)? })
+                        Ok(if r.digest.is_none() {
+                            String::new()
+                        } else {
+                            String::from_utf8(remote.download(&self.db, r)?)?
+                        })
                     };
                     let (now, then) = (read(current)?, read(&old)?);
                     let d = similar::TextDiff::configure()
@@ -89,7 +93,7 @@ impl Client {
             {
                 return Err(format!("save and sync {p} before restoring").into());
             }
-            let bytes = old.digest.as_ref().map(|_| remote.download(&old)).transpose()?;
+            let bytes = old.digest.as_ref().map(|_| remote.download(&self.db, &old)).transpose()?;
             proposal.insert(p.clone(), bytes);
             rows.insert(p, row);
         }

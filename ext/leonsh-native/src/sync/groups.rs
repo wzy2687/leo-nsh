@@ -181,7 +181,7 @@ impl Client {
             let there = head.and_then(|h| h.digest.as_deref());
             let base = row.base.as_ref().and_then(|b| b.digest.as_deref());
             let local = || here.map(|d| snapshot(&self.db, d)).transpose();
-            let fetch = || there.map(|_| remote.download(head.unwrap())).transpose();
+            let fetch = || there.map(|_| remote.download(&self.db, head.unwrap())).transpose();
             let bytes = if let Some((_, data)) = resolution.filter(|(name, _)| *name == p) {
                 data.map(Vec::from)
             } else if here == there {
@@ -205,7 +205,7 @@ impl Client {
                         p,
                         &snapshot(&self.db, b)?,
                         &snapshot(&self.db, l)?,
-                        &remote.download(head.unwrap())?,
+                        &remote.download(&self.db, head.unwrap())?,
                         &proposal,
                     )
                     .map_err(|e| format!("{p}: {e}"))?,
@@ -248,12 +248,12 @@ impl Client {
             row.problem = None;
             row.batch = Some(tag);
             row.pending = Some(if send {
-                let commit = Commit::new(
+                let commit = self.proposal(
                     head.map_or_else(Uuid::new_v4, |h| h.file_id),
                     p.clone(),
                     head.map_or(0, |h| h.revision),
                     data,
-                );
+                )?;
                 Transfer::Sending { before, commit }
             } else {
                 Transfer::Installing { before, revision: head.ok_or("missing remote member")?.clone() }
@@ -280,7 +280,7 @@ impl Client {
             if items.len() != rows.len() {
                 return Err("incomplete group journal".into());
             }
-            let Some(revisions) = remote.batch(&items, &self.binding.identity)? else {
+            let Some(revisions) = remote.batch(&self.db, &items, &self.binding.identity)? else {
                 for r in rows.values_mut() {
                     r.pending = None;
                     r.batch = None;

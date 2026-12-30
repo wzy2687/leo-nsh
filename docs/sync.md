@@ -89,11 +89,20 @@ $env:LEO_SYNC_TOKEN = [System.Net.NetworkCredential]::new('', (Read-Host 'Device
 
 每个文件独立推进。内容冲突、缺少共同版本、删除与修改并发时，`problems` 会列出受影响路径，原文件和远端历史都保留。可以先另存双方副本，确认内容后再统一。`sync` 返回 0 表示本轮没有待处理问题，1 表示存在文件问题，2 表示配置、连接或扫描失败。目录不可读、符号链接或跨平台路径冲突会暂停扫描，避免误传删除。
 
+### 分块增量同步
+
+升级服务端和客户端后自动启用，无需修改大纲、重新注册设备或重新绑定工作区。建议先备份服务数据目录，停掉旧版服务，用新版 `serve` 打开原目录，再逐台升级客户端。新版客户端连接旧服务时回退到整文件传输。已有文件在需要时从旧快照补建分块索引，保留历史版本和文件 ID。
+
+- 本地先生成文件快照，按内容划分 16 到 256 KiB 的块，末块可以更小。用每块原文的 SHA-256 判断能否复用。开头插入一行后，后面的块通常可以重新对齐。实际节省量取决于文件内容。
+- 上传时先查缺块，下载时先取该版本的块清单。同一工作区的多个文件、版本和设备可以复用相同内容。传输使用独立 Zstd 压缩帧，压缩后没有变小的块直接传原文。关联文件组只上传缺失块，仍按整组检查版本并提交。
+- 每个传输包最多包含 8 块，双方按包校验并持久化。进程退出、断网或回执丢失后，下次同步重新核对缺块。未收完的包会重传。未完成传输的临时块保留 7 天，过期后可重新获取。完整文件通过大小和 SHA-256 校验后才会应用，本地未保存的编辑仍然受保护。
+- [分块协议](../leo-nsh-sync/README.md#分块协议)节省网络流量。客户端和服务端仍保留完整历史快照，分块索引引用这些快照中的字节范围。首轮传输、文件清单、块列表和版本回执仍占用流量。磁盘空间、整文件校验和 LeoMerge 的内存开销仍需按原文件大小评估。
+
 客户端先持久化请求，再提交并核对回执，最后复查磁盘、写回并推进共同版本。服务端支持按文件 ID 改名。开发客户端还没有改名确认界面，直接在磁盘改名可能会表现为删除和新建，远端同 ID 改名会暂停并提示人工核对。删除记录和历史快照目前持续保留，尚未按期限清理。
 
 ### 工作区自动化测试
 
-先构建上述客户端，再从仓库根目录执行下列命令。`tests/sync_e2e.py` 只在临时目录和随机回环端口运行，使用真实服务进程和不同本地根目录，覆盖断网、三台设备同时提交、三方合并、回执丢失、超限文件、冲突隔离、删除、通知和撤销令牌。`tests/sync_limits.py` 使用较小的限额测试边界、整组拒绝、服务重启及已绑定客户端的限额更新。
+先构建上述客户端，再从仓库根目录执行下列命令。`tests/sync_e2e.py` 只在临时目录和随机回环端口运行，使用真实服务进程和不同本地根目录，覆盖断网、三台设备同时提交、三方合并、回执丢失、超限文件、冲突隔离、删除、通知和撤销令牌。`tests/sync_limits.py` 使用较小的限额测试边界、整组拒绝、服务重启及已绑定客户端的限额更新。`tests/sync_chunks.py` 在本机回环地址记录实际分块流量，模拟上传回执丢失、下载截断、服务与客户端重启、旧版升级、内容损坏及旧协议回退。
 
 ```powershell
 cargo +1.98.0 test --locked --manifest-path leo-nsh-sync/Cargo.toml --workspace
@@ -102,6 +111,7 @@ cargo +1.98.0 build --locked --manifest-path leo-nsh-sync/Cargo.toml
 python tests/sync_e2e.py leo-nsh-sync/target/debug/leo-nsh-sync.exe ext/leonsh-native/target/debug/examples/leo-sync.exe
 python tests/sync_files.py leo-nsh-sync/target/debug/leo-nsh-sync.exe ext/leonsh-native/target/debug/examples/leo-sync.exe
 python tests/sync_limits.py leo-nsh-sync/target/debug/leo-nsh-sync.exe ext/leonsh-native/target/debug/examples/leo-sync.exe
+python tests/sync_chunks.py leo-nsh-sync/target/debug/leo-nsh-sync.exe ext/leonsh-native/target/debug/examples/leo-sync.exe
 python tests/sync_editor.py leo-nsh-sync/target/debug/leo-nsh-sync.exe
 ```
 
