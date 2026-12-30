@@ -72,6 +72,10 @@ impl Workspace {
                 let mut clean = OpenDoc::new(doc.id, doc.display_name.clone(), outline);
                 clean.later_uas = later;
                 clean.read_as_json = json;
+                // Approval names the exact scripts and destination. It still covers hooks the
+                // remote revision left as they were, and no longer matches any that it changed.
+                clean.trusted_hooks.clone_from(&doc.trusted_hooks);
+                clean.missing_hooks.clone_from(&doc.missing_hooks);
                 clean.pinned_buttons =
                     doc.pinned_buttons.iter().filter(|(_, g)| clean.outline.nodes.contains_key(g)).cloned().collect();
                 Some(clean)

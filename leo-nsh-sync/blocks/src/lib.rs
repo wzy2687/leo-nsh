@@ -81,19 +81,43 @@ impl<'a> Cache<'a> {
             return Ok(layout);
         }
         let layout = chunks::layout(bytes);
+        self.point(digest, &layout)?;
+        let json = serde_json::to_string(&layout).map_err(|_| Error::Invalid("invalid layout"))?;
+        self.db.execute("INSERT INTO sync_layouts VALUES(?1,?2,?3)", params![self.scope, digest, json])?;
+        Ok(layout)
+    }
+
+    // The first snapshot to contain a block serves it. A staged copy gives way.
+    fn point(&self, digest: &str, layout: &[Block]) -> Result<()> {
         let mut insert = self.db.prepare_cached(
             "INSERT INTO sync_chunks(scope,digest,size,source,offset) VALUES (?1,?2,?3,?4,?5)
              ON CONFLICT(scope,digest) DO UPDATE SET source=excluded.source, offset=excluded.offset,
              size=excluded.size, partial=NULL, touched=NULL WHERE source IS NULL",
         )?;
         let mut offset = 0;
-        for b in &layout {
+        for b in layout {
             insert.execute(params![self.scope, b.digest, b.size, digest, offset])?;
             offset += b.size;
         }
-        let json = serde_json::to_string(&layout).map_err(|_| Error::Invalid("invalid layout"))?;
-        self.db.execute("INSERT INTO sync_layouts VALUES(?1,?2,?3)", params![self.scope, digest, json])?;
-        Ok(layout)
+        Ok(())
+    }
+
+    /// Call in the transaction that deletes a snapshot. Returns the blocks it
+    /// served, for `restore` to find in the snapshots that remain.
+    pub fn forget(&self, digest: &str) -> Result<Vec<String>> {
+        let mut served = self.db.prepare_cached("SELECT digest FROM sync_chunks WHERE scope=?1 AND source=?2")?;
+        let lost = served.query_map(params![self.scope, digest], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        self.db.execute("DELETE FROM sync_chunks WHERE scope=?1 AND source=?2", params![self.scope, digest])?;
+        self.db.execute("DELETE FROM sync_layouts WHERE scope=?1 AND digest=?2", params![self.scope, digest])?;
+        Ok(lost)
+    }
+
+    /// Serve from a remaining snapshot the blocks that `forget` dropped.
+    pub fn restore(&self, digest: &str, lost: &std::collections::BTreeSet<String>) -> Result<()> {
+        match self.layout(digest)? {
+            Some(layout) if layout.iter().any(|b| lost.contains(&b.digest)) => self.point(digest, &layout),
+            _ => Ok(()),
+        }
     }
 
     pub fn missing(&self, ids: &[String]) -> Result<Vec<String>> {
@@ -240,5 +264,31 @@ mod tests {
         *bytes.last_mut().unwrap() ^= 1;
         db.execute("UPDATE snapshots SET content=?1", [bytes]).unwrap();
         assert!(cache.assemble(&layout, &digest, chunks::MAX + 6).is_err());
+    }
+
+    #[test]
+    fn a_remaining_snapshot_serves_the_blocks_of_a_deleted_one() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute("CREATE TABLE snapshots (digest TEXT PRIMARY KEY,content BLOB NOT NULL)", []).unwrap();
+        init(&db).unwrap();
+        let cache = Cache::client(&db);
+        let old = vec![7; chunks::MAX];
+        let mut new = old.clone();
+        new.extend_from_slice(b"appended");
+        let (first, second) = (hash(&old), hash(&new));
+        for (digest, bytes) in [(&first, &old), (&second, &new)] {
+            db.execute("INSERT INTO snapshots VALUES (?1,?2)", params![digest, bytes]).unwrap();
+            cache.index(digest, bytes).unwrap();
+        }
+        let layout = cache.layout(&second).unwrap().unwrap();
+        let shared = layout[0].digest.clone();
+        let lost = cache.forget(&first).unwrap();
+        db.execute("DELETE FROM snapshots WHERE digest=?1", [&first]).unwrap();
+        assert_eq!(lost, [shared.clone()]);
+        assert!(!cache.indexed(&first).unwrap());
+        assert_eq!(cache.missing(&[shared.clone()]).unwrap(), [shared.clone()]);
+        cache.restore(&second, &lost.into_iter().collect()).unwrap();
+        assert!(cache.missing(&[shared]).unwrap().is_empty());
+        assert_eq!(cache.assemble(&layout, &second, new.len()).unwrap(), new);
     }
 }

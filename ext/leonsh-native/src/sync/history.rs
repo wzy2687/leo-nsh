@@ -97,7 +97,7 @@ impl Client {
             proposal.insert(p.clone(), bytes);
             rows.insert(p, row);
         }
-        self.publish(&remote, &heads, rows, proposal, true, editor)
+        self.publish(&remote, &heads, rows, proposal, &BTreeSet::new(), true, editor)
     }
 }
 

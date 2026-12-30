@@ -13,7 +13,7 @@ fn file_and_group_limits_use_exact_decoded_sizes() {
     assert!(content::check_sizes(limits, [0; 257]).is_err());
     for n in 0..=6 {
         let commit = Commit::new(Uuid::new_v4(), "x".into(), 0, Some(&vec![0; n]));
-        let pending = Transfer::Sending { before: None, commit };
+        let pending = Transfer::Sending { before: None, commit, merged: false };
         assert_eq!(pending.size(), n as u64);
     }
 }
@@ -317,7 +317,7 @@ fn installation_resumes_from_either_side_of_atomic_replace() {
         fs::write(root.0.join(path), bytes).unwrap();
         let record = Record {
             local: before.clone(),
-            pending: Some(Transfer::Installing { before: before.clone(), revision: result.clone() }),
+            pending: Some(Transfer::Installing { before: before.clone(), revision: result.clone(), merged: false }),
             ..Default::default()
         };
         save(&client.db, path, &record).unwrap();
@@ -341,7 +341,7 @@ fn installation_resumes_from_either_side_of_atomic_replace() {
                 &Record {
                     local: before.clone(),
                     batch: Some(batch),
-                    pending: Some(Transfer::Installing { before: before.clone(), revision }),
+                    pending: Some(Transfer::Installing { before: before.clone(), revision, merged: false }),
                     ..Default::default()
                 },
             )
@@ -355,4 +355,149 @@ fn installation_resumes_from_either_side_of_atomic_replace() {
             assert!(row.batch.is_none() && row.pending.is_none());
         }
     }
+}
+
+fn journal() -> Connection {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TABLE files(path TEXT PRIMARY KEY,state TEXT);
+        CREATE TABLE snapshots(digest TEXT PRIMARY KEY,content BLOB);",
+    )
+    .unwrap();
+    leo_sync_blocks::init(&db).unwrap();
+    db
+}
+
+fn revision(number: i64, bytes: &[u8]) -> Revision {
+    Revision {
+        batch: None,
+        revision: number,
+        file_id: Uuid::nil(),
+        path: "x.leo".into(),
+        digest: Some(hash(bytes)),
+        size: bytes.len() as u64,
+        device_id: Uuid::nil(),
+        request_id: Uuid::new_v4(),
+        created_at: 1,
+    }
+}
+
+#[test]
+fn an_edit_after_a_merged_upload_starts_from_the_merged_local_snapshot() {
+    let db = journal();
+    let local = cache(&db, b"local edit").unwrap();
+    let old = revision(1, b"common");
+    let merged = revision(3, b"local edit and remote edit");
+    let staged = |before: &str, merged_from_it| Record {
+        base: Some(old.clone()),
+        local: Some(hash(b"typed further")),
+        pending: Some(Transfer::Installing {
+            before: Some(before.into()),
+            revision: merged.clone(),
+            merged: merged_from_it,
+        }),
+        keep_copy: Some("copy.leo".into()),
+        ..Record::default()
+    };
+    let mut record = staged(&local, true);
+    record.interrupt(&db).unwrap();
+    let base = record.base.unwrap();
+    assert_eq!((base.revision, base.digest, base.size), (3, Some(local.clone()), 10));
+    assert!(record.pending.is_none() && record.keep_copy.is_none());
+
+    // A chosen remote copy or a download does not descend from the local file.
+    let mut record = staged(&local, false);
+    record.interrupt(&db).unwrap();
+    assert!(record.base == Some(old.clone()) && record.pending.is_none());
+
+    // A plain upload is its own next base.
+    let mut record = staged(merged.digest.as_deref().unwrap(), false);
+    record.interrupt(&db).unwrap();
+    assert!(record.base == Some(merged.clone()));
+
+    // Journals from before the flag keep the earlier, conservative behaviour.
+    let old_journal = serde_json::json!({"Installing": {"before": local, "revision": merged}});
+    assert!(matches!(serde_json::from_value(old_journal).unwrap(), Transfer::Installing { merged: false, .. }));
+}
+
+#[test]
+fn snapshots_no_record_names_are_dropped_and_shared_blocks_stay_readable() {
+    let db = journal();
+    let mut versions: Vec<Vec<u8>> = Vec::new();
+    for n in 0..6u8 {
+        // Each version repeats a long common prefix, as successive saves do.
+        let mut bytes: Vec<u8> = (0..600_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+        bytes.extend_from_slice(&[n; 64]);
+        cache(&db, &bytes).unwrap();
+        versions.push(bytes);
+    }
+    let digest = |n: usize| Some(hash(&versions[n]));
+    let pending = Transfer::Installing { before: digest(2), revision: revision(9, &versions[3]), merged: false };
+    let record =
+        Record { base: Some(revision(7, &versions[0])), local: digest(1), pending: Some(pending), ..Record::default() };
+    save(&db, "x.leo", &record).unwrap();
+    let commit = Commit {
+        digest: digest(4),
+        ..Commit::new(Uuid::new_v4(), "y.leo".into(), 0, None)
+    };
+    let sending = Transfer::Sending { before: None, commit, merged: false };
+    save(&db, "y.leo", &Record { pending: Some(sending), ..Record::default() }).unwrap();
+    prune(&db).unwrap();
+    let left: i64 = db.query_row("SELECT count(*) FROM snapshots", [], |r| r.get(0)).unwrap();
+    assert_eq!(left, 5);
+    assert!(snapshot(&db, &hash(&versions[5])).is_err());
+    let blocks = Cache::client(&db);
+    assert!(!blocks.indexed(&hash(&versions[5])).unwrap());
+    for n in 0..5 {
+        let id = hash(&versions[n]);
+        let layout = blocks.layout(&id).unwrap().unwrap();
+        assert_eq!(blocks.assemble(&layout, &id, versions[n].len()).unwrap(), versions[n]);
+    }
+
+    // Once the file settles on one version, only that copy remains.
+    let settled = Record { base: Some(revision(9, &versions[3])), local: digest(3), ..Record::default() };
+    save(&db, "x.leo", &settled).unwrap();
+    db.execute("DELETE FROM files WHERE path='y.leo'", []).unwrap();
+    prune(&db).unwrap();
+    let left: String = db.query_row("SELECT group_concat(digest) FROM snapshots", [], |r| r.get(0)).unwrap();
+    assert_eq!(left, hash(&versions[3]));
+    let layout = blocks.layout(&left).unwrap().unwrap();
+    assert_eq!(blocks.assemble(&layout, &left, versions[3].len()).unwrap(), versions[3]);
+    prune(&db).unwrap();
+}
+
+#[test]
+fn an_approved_save_hook_stays_approved_until_a_remote_revision_changes_it() {
+    let dir = Folder::new();
+    let file = dir.0.join("hook.leo");
+    let path = file.to_str().unwrap().to_owned();
+    let first = r#"<leo_file><vnodes><v t="id"><vh>Book</vh></v><v t="o"><vh>Other</vh></v></vnodes><tnodes><t tx="id">@on-save1 p.h = p.h
+text</t><t tx="o">one</t></tnodes></leo_file>"#;
+    fs::write(&file, first).unwrap();
+    let mut ws = crate::workspace::Workspace::new();
+    let id = ws.open_file(&path).unwrap();
+    let token = ws.pending_save_hooks(id, &path);
+    assert!(!token.is_empty() && ws.decide_save_hooks(id, &path, token, true));
+    let apply = |ws: &mut crate::workspace::Workspace, old: &str, new: &str| {
+        let bytes = Some(new.as_bytes());
+        ws.apply_sync(&file, bytes, false, || files::install(&dir.0, "hook.leo", &Some(hash(old.as_bytes())), bytes))
+            .unwrap();
+    };
+
+    // Another device edited a different node. Auto-save goes on without a new prompt.
+    let second = first.replace(">one<", ">two<");
+    apply(&mut ws, first, &second);
+    assert!(ws.pending_save_hooks(id, &path).is_empty());
+    ws.active_doc_mut().unwrap().outline.set_body(&[1], "three".into()).unwrap();
+    ws.auto_save_doc(id).unwrap();
+    let saved = fs::read_to_string(&file).unwrap();
+
+    // Another device changed the script itself.
+    let third = saved.replace("p.h = p.h", "p.h = 'remote'");
+    assert_ne!(third, saved);
+    apply(&mut ws, &saved, &third);
+    assert!(!ws.pending_save_hooks(id, &path).is_empty());
+    ws.active_doc_mut().unwrap().outline.set_body(&[1], "four".into()).unwrap();
+    assert!(ws.auto_save_doc(id).is_err());
+    assert_eq!(ws.active_doc().unwrap().outline.node_at(&[0]).unwrap().headline, "Book");
 }

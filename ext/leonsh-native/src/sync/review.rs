@@ -179,17 +179,17 @@ impl Client {
             // Journal the copy name too. Restarting halfway must never lose
             // the independent local copy the user asked to keep.
             record.keep_copy = duplicate.clone();
-            record.pending = Some(Transfer::Installing { before, revision: head });
+            record.pending = Some(Transfer::Installing { before, revision: head, merged: false });
         } else {
             let commit = self.proposal(head.file_id, path.into(), head.revision, data.as_deref().map(str::as_bytes))?;
-            record.pending = Some(Transfer::Sending { before: before.clone(), commit: commit.clone() });
+            record.pending = Some(Transfer::Sending { before: before.clone(), commit: commit.clone(), merged: false });
             save(&self.db, path, &record)?;
             let Some(revision) = remote.commit(&self.db, &commit, &self.binding.identity)? else {
                 record.pending = None;
                 save(&self.db, path, &record)?;
                 return Err("remote advanced; keep your draft and compare again".into());
             };
-            record.pending = Some(Transfer::Installing { before, revision });
+            record.pending = Some(Transfer::Installing { before, revision, merged: false });
         }
         record.problem = None;
         save(&self.db, path, &record)?;

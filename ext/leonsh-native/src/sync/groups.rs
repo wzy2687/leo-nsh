@@ -159,6 +159,7 @@ impl Client {
             }
         }
         let mut proposal = Payload::new();
+        let mut merged = BTreeSet::new();
         let mut total = 0;
         // Resolve source files before merging their owners' generated trees.
         let mut ordered: Vec<_> = rows.iter_mut().collect();
@@ -200,6 +201,7 @@ impl Client {
                 row.keep_copy = Some(copy);
                 fetch()?
             } else if let (Some(b), Some(l), Some(_)) = (base, here, there) {
+                merged.insert(p.clone());
                 Some(
                     content::merge_file(
                         p,
@@ -219,7 +221,7 @@ impl Client {
             }
             proposal.insert(p.clone(), bytes);
         }
-        self.publish(remote, heads, rows, proposal, false, editor)
+        self.publish(remote, heads, rows, proposal, &merged, false, editor)
     }
 
     pub(super) fn publish(
@@ -228,6 +230,7 @@ impl Client {
         heads: &Heads,
         mut rows: Records,
         proposal: Payload,
+        merged: &BTreeSet<String>,
         force: bool,
         mut editor: Option<&mut desktop::Plan>,
     ) -> Result<()> {
@@ -247,6 +250,7 @@ impl Client {
             let head = heads.get(p);
             row.problem = None;
             row.batch = Some(tag);
+            let merged = merged.contains(p);
             row.pending = Some(if send {
                 let commit = self.proposal(
                     head.map_or_else(Uuid::new_v4, |h| h.file_id),
@@ -254,9 +258,9 @@ impl Client {
                     head.map_or(0, |h| h.revision),
                     data,
                 )?;
-                Transfer::Sending { before, commit }
+                Transfer::Sending { before, commit, merged }
             } else {
-                Transfer::Installing { before, revision: head.ok_or("missing remote member")?.clone() }
+                Transfer::Installing { before, revision: head.ok_or("missing remote member")?.clone(), merged }
             });
         }
         if let Some(plan) = editor.as_deref_mut() {
@@ -290,8 +294,8 @@ impl Client {
                 return Err("concurrent update; sync again".into());
             };
             for (row, revision) in rows.values_mut().zip(revisions) {
-                let Some(Transfer::Sending { before, .. }) = row.pending.take() else { unreachable!() };
-                row.pending = Some(Transfer::Installing { before, revision });
+                let Some(Transfer::Sending { before, merged, .. }) = row.pending.take() else { unreachable!() };
+                row.pending = Some(Transfer::Installing { before, revision, merged });
             }
             self.store_records(&rows)?;
         }
@@ -317,7 +321,7 @@ impl Client {
         let mut edited = false;
         for path in paths {
             let row = load(&self.db, path)?;
-            let Some(Transfer::Installing { before, revision }) = &row.pending else {
+            let Some(Transfer::Installing { before, revision, .. }) = &row.pending else {
                 return Err("incomplete group installation".into());
             };
             let actual = files::digest(root, path)?;
@@ -330,13 +334,15 @@ impl Client {
         }
         if edited {
             for (p, row) in &mut rows {
-                if let Some(Transfer::Installing { before, revision }) = row.pending.take()
-                    && (before == revision.digest || files::digest(root, p)? == revision.digest)
+                // A member that already holds the new revision has it as its base.
+                if let Some(Transfer::Installing { revision, .. }) = &row.pending
+                    && files::digest(root, p)? == revision.digest
                 {
-                    row.base = Some(revision);
+                    row.base = Some(revision.clone());
+                    row.pending = None;
                 }
+                row.interrupt(&self.db)?;
                 row.batch = None;
-                row.keep_copy = None;
             }
             self.store_records(&rows)?;
             return Err("edited during sync; rescan before continuing".into());

@@ -87,10 +87,43 @@ struct Record {
 
 // Write-ahead states. A lost HTTP response reuses exactly the same payload
 // and request ID. A crash during installation retries the checked disk step.
+//
+// `merged` marks a commit that an automatic merge derived from `before`.
+// Journals written before this flag existed read as false.
 #[derive(Serialize, Deserialize)]
 enum Transfer {
-    Sending { before: Digest, commit: Commit },
-    Installing { before: Digest, revision: Revision },
+    Sending {
+        before: Digest,
+        commit: Commit,
+        #[serde(default)]
+        merged: bool,
+    },
+    Installing {
+        before: Digest,
+        revision: Revision,
+        #[serde(default)]
+        merged: bool,
+    },
+}
+
+impl Record {
+    /// The file changed again before a staged revision could replace it. Keep
+    /// the edit and choose the base of its next merge. An acknowledged upload
+    /// is that base as it is. After a merge, the snapshot that went into it
+    /// is an ancestor of both the new edit and the committed revision. The
+    /// older base would report this device's own accepted changes as conflicts.
+    fn interrupt(&mut self, db: &Connection) -> Result<()> {
+        if let Some(Transfer::Installing { before, revision, merged }) = self.pending.take() {
+            if revision.digest == before {
+                self.base = Some(revision);
+            } else if let Some(digest) = before.filter(|_| merged) {
+                let size = db.query_row("SELECT length(content) FROM snapshots WHERE digest=?1", [&digest], |r| r.get(0))?;
+                self.base = Some(Revision { digest: Some(digest), size, ..revision });
+            }
+        }
+        self.keep_copy = None;
+        Ok(())
+    }
 }
 
 impl Transfer {
@@ -162,6 +195,52 @@ fn load(db: &Connection, path: &str) -> Result<Record> {
 fn paths(db: &Connection) -> Result<BTreeSet<String>> {
     let mut q = db.prepare("SELECT path FROM files")?;
     Ok(q.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Snapshots are a local cache. Keep the ones a record still names: its merge
+/// base, the scanned file and both sides of a journaled transfer. Every save
+/// otherwise leaves one more full copy of the file in the state directory.
+fn prune(db: &Connection) -> Result<()> {
+    let mut keep = BTreeSet::new();
+    for path in paths(db)? {
+        let record = load(db, &path)?;
+        keep.extend(record.base.and_then(|b| b.digest));
+        keep.extend(record.local);
+        match record.pending {
+            Some(Transfer::Sending { before, commit, .. }) => keep.extend(before.into_iter().chain(commit.digest)),
+            Some(Transfer::Installing { before, revision, .. }) => {
+                keep.extend(before.into_iter().chain(revision.digest))
+            }
+            None => {}
+        }
+    }
+    let stored: Vec<String> = {
+        let mut q = db.prepare("SELECT digest FROM snapshots")?;
+        q.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+    };
+    let (kept, unused): (Vec<_>, Vec<_>) = stored.iter().partition(|d| keep.contains(*d));
+    if unused.is_empty() {
+        return Ok(());
+    }
+    let tx = db.unchecked_transaction()?;
+    let cache = Cache::client(&tx);
+    let mut lost = BTreeSet::new();
+    for digest in unused {
+        lost.extend(cache.forget(digest)?);
+        tx.execute("DELETE FROM snapshots WHERE digest=?1", [digest])?;
+    }
+    for digest in kept {
+        cache.restore(digest, &lost)?;
+    }
+    tx.commit()?;
+    // SQLite reuses freed pages but does not return them. Compact once most of
+    // a large file is free, as after the first cleanup of an older directory.
+    let pragma = |name: &str| db.query_row(&format!("PRAGMA {name}"), [], |r| r.get::<_, i64>(0));
+    let (free, pages, size) = (pragma("freelist_count")?, pragma("page_count")?, pragma("page_size")?);
+    if free * 2 > pages && free * size > 32 * 1024 * 1024 {
+        db.execute_batch("VACUUM")?;
+    }
+    Ok(())
 }
 
 fn lock(state: &Path) -> Result<fs::File> {
@@ -468,6 +547,8 @@ impl Client {
             record.problem = result.err().map(|e| e.to_string());
             save(&self.db, &name, &record)?;
         }
+        // Housekeeping never fails a pass. The next one tries again.
+        let _ = prune(&self.db);
         self.status()
     }
 
@@ -522,13 +603,14 @@ impl Client {
             if let Some(transfer) = &record.pending {
                 files::check_size(transfer.size(), self.limits)?;
             }
-            if let Some(Transfer::Sending { before, commit }) = &record.pending {
+            if let Some(Transfer::Sending { before, commit, merged }) = &record.pending {
                 match remote.commit(&self.db, commit, &self.binding.identity)? {
                     Some(revision) => {
                         if heads.get(path).is_none_or(|head| head.revision < revision.revision) {
                             heads.insert(path.into(), revision.clone());
                         }
-                        record.pending = Some(Transfer::Installing { before: before.clone(), revision });
+                        record.pending =
+                            Some(Transfer::Installing { before: before.clone(), revision, merged: *merged });
                     }
                     None => {
                         record.pending = None;
@@ -551,19 +633,14 @@ impl Client {
                 save(&self.db, path, record)?;
                 continue;
             }
-            if let Some(Transfer::Installing { before, revision }) = &record.pending {
+            if let Some(Transfer::Installing { before, revision, .. }) = &record.pending {
                 let actual = files::digest(&self.binding.root, path)?;
                 if actual != revision.digest {
                     if actual != *before {
-                        // A new local edit arrived. Keep it. An acknowledged
-                        // pure upload can safely be its next merge base.
-                        if revision.digest == *before {
-                            record.base = Some(revision.clone());
-                        }
-                        record.pending = None;
-                        record.keep_copy = None;
-                        // Keep the scanned snapshot until the next scan
-                        // persists the newer bytes and their hash together.
+                        // A new local edit arrived. Keep the scanned snapshot
+                        // until the next scan persists the newer bytes and
+                        // their hash together.
+                        record.interrupt(&self.db)?;
                         save(&self.db, path, record)?;
                         return Err("edited during sync; rescan before continuing".into());
                     }
@@ -623,9 +700,11 @@ impl Client {
                     validate(&bytes, Version::Remote)?;
                     cache(&self.db, &bytes)?;
                 }
-                record.pending = Some(Transfer::Installing { before: record.local.clone(), revision: h.clone() });
+                record.pending =
+                    Some(Transfer::Installing { before: record.local.clone(), revision: h.clone(), merged: false });
             } else {
-                let data = if there == ancestor {
+                let merged = there != ancestor;
+                let data = if !merged {
                     if head.is_some() && there.is_none() {
                         return Err("deleted path requires explicit restore".into());
                     }
@@ -652,7 +731,7 @@ impl Client {
                 }
                 let id = head.map_or_else(Uuid::new_v4, |h| h.file_id);
                 let commit = self.proposal(id, path.into(), head.map_or(0, |h| h.revision), data.as_deref())?;
-                record.pending = Some(Transfer::Sending { before: record.local.clone(), commit });
+                record.pending = Some(Transfer::Sending { before: record.local.clone(), commit, merged });
             }
             save(&self.db, path, record)?;
         }

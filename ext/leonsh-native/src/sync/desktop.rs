@@ -265,13 +265,12 @@ impl Batch {
         let client = &self.client;
         let root = &client.binding.root;
         let mut record = load(&client.db, path)?;
-        let Some(Transfer::Installing { before, revision }) = &record.pending else {
+        let Some(Transfer::Installing { before, revision, .. }) = &record.pending else {
             return Err("missing staged revision".into());
         };
         let actual = files::digest(root, path)?;
         if actual != *before && actual != revision.digest {
-            record.pending = None;
-            record.keep_copy = None;
+            record.interrupt(&client.db)?;
             save(&client.db, path, &record)?;
             return Err("file changed while downloading; rescan".into());
         }

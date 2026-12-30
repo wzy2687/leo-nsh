@@ -9,6 +9,8 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
+import sqlite3
+import stat
 import subprocess
 import tempfile
 import threading
@@ -181,6 +183,67 @@ def lost_reply(server, client, data, address, temp, grouped=False):
         finally:
             proxy.shutdown()
             worker.join()
+
+
+def continued_edit(server, client, temp):
+    """An edit made before a merged revision is installed must not conflict with that merge."""
+    data = temp / "continued-db"
+    ws = invoke(server, "init", data, "continued")["workspace_id"]
+    keys = [invoke(server, "register", data, ws, n)["token"] for n in ("typing", "other")]
+    roots = [temp / f"continued-{i}" for i in range(2)]
+    states = [temp / f"continued-state-{i}" for i in range(2)]
+    for path in roots + states:
+        path.mkdir()
+    files = [root / "notes.leo" for root in roots]
+
+    def note(body, other="other"):
+        return (f'<leo_file><vnodes><v t="n"><vh>N</vh></v><v t="o"><vh>{other}</vh></v></vnodes>'
+                f'<tnodes><t tx="n">{body}</t><t tx="o"></t></tnodes></leo_file>').encode()
+
+    def call(i, code=0):
+        return invoke(client, "sync", states[i], token=keys[i], exit_code=code)
+
+    def snapshots(i):
+        db = sqlite3.connect(states[i] / "client.db")
+        try:
+            return db.execute("SELECT count(*) FROM snapshots").fetchone()[0]
+        finally:
+            db.close()
+
+    files[0].write_bytes(note("one\n"))
+    proc, addr = start(server, data, "127.0.0.1:0")
+    try:
+        for i in range(2):
+            invoke(client, "enable", states[i], roots[i], f"http://{addr}", ws, token=keys[i])
+            call(i)
+        files[1].write_bytes(note("one\n", "renamed"))
+        call(1)
+        # The merge is committed, but a read-only file keeps it from being
+        # installed, as an editor with unsaved input does.
+        files[0].write_bytes(note("one\ntwo\n"))
+        files[0].chmod(stat.S_IREAD)
+        assert call(0, code=1)["problems"] == {"notes.leo": "read-only local file"}
+        files[0].chmod(stat.S_IREAD | stat.S_IWRITE)
+        files[0].write_bytes(note("one\ntwo\nthree\n"))
+        assert "edited during sync" in call(0, code=1)["problems"]["notes.leo"]
+        status = call(0)
+        assert not status["pending"] and not status["problems"], status
+        call(1)
+        merged = ET.fromstring(files[0].read_bytes())
+        assert merged.find("tnodes/t[@tx='n']").text == "one\ntwo\nthree\n"
+        assert [v.findtext("vh") for v in merged.find("vnodes")] == ["N", "renamed"]
+        assert files[0].read_bytes() == files[1].read_bytes()
+        # Later saves replace the cached copies instead of adding to them.
+        for n in range(6):
+            files[0].write_bytes(note("one\ntwo\nthree\n" + "more\n" * (n + 1), "renamed"))
+            call(0)
+        assert snapshots(0) == 1, snapshots(0)
+        call(1)
+        assert snapshots(1) == 1, snapshots(1)
+        assert files[0].read_bytes() == files[1].read_bytes()
+        print("Continued edit after a merged upload and snapshot cleanup passed.")
+    finally:
+        stop(proc)
 
 
 def check(server, client, temp):
@@ -397,3 +460,4 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="leo-sync-test-") as work:
         check(args.server.resolve(), args.client.resolve(), Path(work))
         watch_reconnect(args.server.resolve(), args.client.resolve(), Path(work))
+        continued_edit(args.server.resolve(), args.client.resolve(), Path(work))
