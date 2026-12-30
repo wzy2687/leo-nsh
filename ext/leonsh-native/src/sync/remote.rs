@@ -1,10 +1,18 @@
 use super::{Result, desktop::Cancellation, snapshot};
 use leo_sync_blocks::Cache;
-use leo_sync_protocol::chunks;
-use leo_sync_protocol::{Commit, Identity, Limits, Manifest, Revision, ServerInfo, hash};
+use leo_sync_protocol::{Commit, Identity, Limits, Manifest, Revision, ServerInfo, chunks, hash, tailscale};
 use rusqlite::Connection;
-use std::time::Duration;
-use std::{borrow::Cow, cell::Cell, collections::BTreeSet};
+use std::{
+    borrow::Cow,
+    cell::Cell,
+    collections::BTreeSet,
+    net::{IpAddr, SocketAddr},
+    time::Duration,
+};
+use ureq::unversioned::{
+    resolver::DefaultResolver,
+    transport::{ConnectionDetails, Connector, TcpConnector},
+};
 use url::{Host, Url};
 
 // Metadata is independent of a workspace's file size policy.
@@ -21,6 +29,27 @@ fn transfer_timeout(bytes: u64) -> Duration {
     Duration::from_secs(30 + bytes / (512 * 1024))
 }
 
+/// Check each new TCP connection, including reconnects during a transfer.
+/// The same verified keep-alive connection can carry multiple chunk requests.
+#[derive(Debug)]
+struct TailnetConnector(SocketAddr);
+
+impl Connector for TailnetConnector {
+    type Out = <TcpConnector as Connector<()>>::Out;
+
+    fn connect(
+        &self,
+        details: &ConnectionDetails,
+        chained: Option<()>,
+    ) -> std::result::Result<Option<Self::Out>, ureq::Error> {
+        if details.addrs.len() != 1 || details.addrs[0] != self.0 {
+            return Err(std::io::Error::other("unexpected address for Tailscale sync").into());
+        }
+        tailscale::check_route(self.0)?;
+        TcpConnector::default().connect(details, chained)
+    }
+}
+
 pub(super) struct Remote {
     agent: ureq::Agent,
     url: String,
@@ -34,7 +63,19 @@ impl Remote {
         let url = Url::parse(server)?;
         let local = matches!(url.host(),Some(Host::Ipv4(ip)) if ip.is_loopback())
             || matches!(url.host(),Some(Host::Ipv6(ip)) if ip.is_loopback());
-        if !(url.scheme() == "https" || (url.scheme() == "http" && local))
+        let tailnet = match (url.scheme(), url.host()) {
+            ("http", Some(Host::Ipv4(ip))) if tailscale::in_range(IpAddr::V4(ip)) => {
+                // URL parsing also accepts decimal, octal and shortened IPv4 forms.
+                // Only the explicit dotted address is a direct Tailscale opt-in.
+                let literal = server.split_once("://").and_then(|(_, s)| s.split([':', '/']).next());
+                if literal != Some(ip.to_string().as_str()) || url.port() == Some(0) {
+                    return Err("use a literal Tailscale IPv4 address and a valid port".into());
+                }
+                Some(SocketAddr::from((ip, url.port_or_known_default().unwrap_or(80))))
+            }
+            _ => None,
+        };
+        if !(url.scheme() == "https" || (url.scheme() == "http" && local) || tailnet.is_some())
             || url.cannot_be_a_base()
             || !url.has_host()
             || !url.username().is_empty()
@@ -42,7 +83,7 @@ impl Remote {
             || url.query().is_some()
             || url.fragment().is_some()
         {
-            return Err("expected an HTTPS service URL (HTTP only on a loopback IP)".into());
+            return Err("expected HTTPS or HTTP on a loopback or verified Tailscale IPv4 address".into());
         }
         if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("missing or invalid device token".into());
@@ -53,8 +94,12 @@ impl Remote {
             .http_status_as_error(false)
             .max_redirects(0)
             .build();
+        let agent = match tailnet {
+            Some(target) => ureq::Agent::with_parts(config, TailnetConnector(target), DefaultResolver::default()),
+            None => ureq::Agent::new_with_config(config),
+        };
         Ok(Self {
-            agent: ureq::Agent::new_with_config(config),
+            agent,
             url: url.as_str().trim_end_matches('/').into(),
             auth: format!("Bearer {token}"),
             chunked: Cell::new(false),

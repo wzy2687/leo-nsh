@@ -6,6 +6,7 @@ use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 
 pub mod chunks;
+pub mod tailscale;
 
 const MIB: usize = 1024 * 1024;
 pub const MAX_MEMBERS: usize = 256;

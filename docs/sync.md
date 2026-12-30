@@ -46,7 +46,7 @@ python tests/leo_merge_compat.py ext/leonsh-native/target/debug/examples/leo-mer
 
 ### 配置与试用
 
-1. 在一台机器上按 [服务端说明](../leo-nsh-sync/README.md) 构建服务，创建一个工作区并为每台设备分别注册令牌。远程连接使用 HTTPS，回环地址上的 HTTP 仅用于同机测试。
+1. 在一台机器上按 [服务端说明](../leo-nsh-sync/README.md) 构建服务，创建一个工作区并为每台设备分别注册令牌。多机可选 [Tailscale 直连或 HTTPS 反向代理](../leo-nsh-sync/README.md#跨机器连接)。未配置时只监听本机回环地址。
 2. 在每台设备上准备好本地根目录和**位于工作区外**的独立状态目录。状态目录保存 `client.db`，包含设备绑定、共同版本、待处理操作和内容快照，不随工作区传输。目录路径可以因机器而异。
 3. 在仓库根目录构建客户端，设置本进程的 `LEO_SYNC_TOKEN`，先预览要同步的文件。下例适用于 PowerShell，路径和工作区 ID 按本机情况替换。
 
@@ -110,10 +110,13 @@ cargo +1.98.0 test --locked --manifest-path ext/leonsh-native/Cargo.toml --featu
 cargo +1.98.0 build --locked --manifest-path leo-nsh-sync/Cargo.toml
 python tests/sync_e2e.py leo-nsh-sync/target/debug/leo-nsh-sync.exe ext/leonsh-native/target/debug/examples/leo-sync.exe
 python tests/sync_files.py leo-nsh-sync/target/debug/leo-nsh-sync.exe ext/leonsh-native/target/debug/examples/leo-sync.exe
+python tests/sync_access.py leo-nsh-sync/target/debug/leo-nsh-sync.exe ext/leonsh-native/target/debug/examples/leo-sync.exe
 python tests/sync_limits.py leo-nsh-sync/target/debug/leo-nsh-sync.exe ext/leonsh-native/target/debug/examples/leo-sync.exe
 python tests/sync_chunks.py leo-nsh-sync/target/debug/leo-nsh-sync.exe ext/leonsh-native/target/debug/examples/leo-sync.exe
 python tests/sync_editor.py leo-nsh-sync/target/debug/leo-nsh-sync.exe
 ```
+
+`tests/sync_access.py` 默认在回环地址验证监听限制、IP 白名单、伪造转发头、独立令牌和撤销。要验证 Tailscale 直连，在该测试命令末尾加 `--tailscale-ip` 和本机的 Tailscale IPv4 地址。测试会在该地址上短暂监听随机端口，使用临时数据库和两个本机客户端，不连接其他设备。
 
 ## 工作区与设备
 
@@ -146,8 +149,8 @@ python tests/sync_editor.py leo-nsh-sync/target/debug/leo-nsh-sync.exe
 
 ### 第三期 · 桌面工作区设置与首次启用
 
-1. 在服务端运行一次 `init` 创建工作区，对每台设备分别运行 `register`。保留工作区 ID 和各自的令牌。多机访问请先配置 HTTPS 反向代理。
-2. 在 LeoNSH 左下角选择 **Sync → Settings**，或打开 **Settings → Sync**。用 **Browse…** 选择已有的本地目录，填写 **Server address** 和本机的 **Device token**。例如同机试用可填 `http://127.0.0.1:7816`。设备显示名只在本机使用。
+1. 在服务端运行一次 `init` 创建工作区，对每台设备分别运行 `register`。保留工作区 ID 和各自的令牌。多机访问可在服务端 `limits.json` 中指定本机 Tailscale IPv4 和设备 IP 白名单，或配置 HTTPS 反向代理。
+2. 在 LeoNSH 左下角选择 **Sync → Settings**，或打开 **Settings → Sync**。用 **Browse…** 选择已有的本地目录，填写 **Server address** 和本机的 **Device token**。默认同机试用可填 `http://127.0.0.1:7816`。Tailscale 直连时统一填写服务端地址，例如 `http://100.64.0.1:7816`。设备显示名只在本机使用。
 3. **Test Connection** 只验证身份和工作区，不发送本地路径、文件清单或内容。按需选择扩展范围和排除项。点击 **Preview** 显式扫描本地并下载远端清单。确认工作区 ID、上传与下载计划。没有共同版本的同名文本差异需人工处理，二进制附件会保留两份。
 4. 点击 **Save & Enable** 开始同步。改变目录、地址或令牌后要重新预览。第二台设备可以从空目录开始，收到更新后可直接打开相应文件。未点击启用时，关闭窗口不会启用或保存新配置。
 5. **Disable Sync** 取消后续传输和重连，保留工作区、令牌和同步历史。已经发出的请求可能在服务器端完成。**Resume Sync** 沿用原绑定。要更换目录、服务器或设备，停用后在下方重新配置并确认。废弃设备应在服务端运行 `revoke`。
@@ -174,7 +177,7 @@ python tests/sync_editor.py leo-nsh-sync/target/debug/leo-nsh-sync.exe
 | Revision | 由服务端分配，标识文件或文件组的已提交版本 |
 | 内容哈希 | 校验传输内容、识别重复文件和本机同步写入产生的事件 |
 
-第二期服务端采用 Rust、Axum 和 SQLite。SQLite 记录工作区清单、版本、文件关系、删除记录和提交来源，并按内容哈希存储文件字节。跨机器连接通过 HTTPS 反向代理，每台设备使用可单独撤销的令牌。SSE 通知客户端拉取变更，重连时通过清单补齐遗漏。
+第二期服务端采用 Rust、Axum 和 SQLite。SQLite 记录工作区清单、版本、文件关系、删除记录和提交来源，并按内容哈希存储文件字节。跨机器连接支持 Tailscale IPv4 直连和 HTTPS 反向代理，每台设备使用可单独撤销的令牌。SSE 通知客户端拉取变更，重连时通过清单补齐遗漏。
 
 客户端在工作区外保存设备绑定、上次成功同步的快照和持久化待同步队列。开发客户端从环境变量读取令牌，不将其写入数据库。个人设置 `~/leo-nsh/mySettings.leo`、编辑器标签、分栏、光标和缓存默认留在本机。工作区内的临时文件、锁文件和同步备份不上传。
 

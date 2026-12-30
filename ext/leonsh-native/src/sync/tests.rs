@@ -53,6 +53,17 @@ fn transport_rejects_insecure_or_ambiguous_endpoints() {
     let token = "a".repeat(64);
     for url in [
         "http://example.com",
+        "http://100.63.255.255:7816",
+        "http://100.128.0.0:7816",
+        "http://100.64.1",
+        "http://0x64400001:7816",
+        "http://100.64.0.1:0",
+        "http://[::ffff:100.64.0.1]:7816",
+        "http://100.64.0.1.example.com",
+        "http://10.0.0.1:7816",
+        "http://192.168.1.2:7816",
+        "http://100.64.0.1:7816/?token=bad",
+        "http://user@100.64.0.1:7816",
         "https://device:secret@host",
         "file:///workspace",
         "https://example.com/?token=bad",
@@ -60,7 +71,13 @@ fn transport_rejects_insecure_or_ambiguous_endpoints() {
     ] {
         assert!(Remote::new(url, &token).is_err());
     }
-    for url in ["http://127.0.0.1:1234", "http://[::1]:7816", "https://example.com/sync/"] {
+    for url in [
+        "http://127.0.0.1:1234",
+        "http://[::1]:7816",
+        "https://example.com/sync/",
+        "http://100.64.0.1:7816",
+        "http://100.127.255.254:7816",
+    ] {
         assert!(Remote::new(url, &token).is_ok());
     }
     assert!(Remote::new("https://example.com", "").is_err());

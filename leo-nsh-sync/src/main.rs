@@ -1,8 +1,8 @@
 //! Workspace service and local administration.
+mod config;
 mod http;
 mod store;
 
-use leo_sync_protocol::Limits;
 use serde_json::json;
 use std::{env, net::SocketAddr, path::Path};
 use store::Store;
@@ -11,23 +11,9 @@ const HELP: &str = "leo-nsh-sync init DATA_DIR WORKSPACE_NAME
 leo-nsh-sync register DATA_DIR WORKSPACE_ID DEVICE_NAME
 leo-nsh-sync list DATA_DIR
 leo-nsh-sync revoke DATA_DIR DEVICE_ID
-leo-nsh-sync serve DATA_DIR [127.0.0.1:7816]
-Optional DATA_DIR/limits.json: max_file_mib (128), max_group_mib (512). Restart serve to reload.";
-
-fn load_limits(dir: &Path) -> Result<Limits, String> {
-    let path = dir.join("limits.json");
-    let text = match std::fs::read_to_string(&path) {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Limits::default()),
-        Err(e) => return Err(format!("{}: {e}", path.display())),
-    };
-    let text = text.trim_start_matches('\u{feff}').trim_start();
-    if !text.starts_with('{') {
-        return Err("limits.json must be a JSON object".into());
-    }
-    let limits: Limits = serde_json::from_str(text).map_err(|e| format!("limits.json: {e}"))?;
-    limits.validate().map_err(|e| format!("limits.json: {e}"))
-}
+leo-nsh-sync serve DATA_DIR [IP:PORT]
+Optional DATA_DIR/limits.json: listen (127.0.0.1:7816), allowed_ips, max_file_mib (128), max_group_mib (512).
+Tailscale IPv4 requires an explicit address and non-empty allowed_ips. Restart serve to reload.";
 
 #[tokio::main]
 async fn main() -> Result<(), String> {
@@ -54,18 +40,15 @@ async fn main() -> Result<(), String> {
         ("list", []) => store.inventory().map(|devices| json!(devices)),
         ("revoke", [id]) => store.revoke(uuid(id)?).map(|_| json!({"revoked":true})),
         ("serve", [] | [_]) => {
-            let addr: SocketAddr =
-                rest.first().map_or("127.0.0.1:7816", String::as_str).parse().map_err(|_| "invalid listen address")?;
-            if !addr.ip().is_loopback() {
-                return Err("Listen on loopback and use an HTTPS reverse proxy for other devices".into());
-            }
-            store.limits = load_limits(dir)?;
-            let listener = tokio::net::TcpListener::bind(addr).await.map_err(|e| e.to_string())?;
+            let config = config::load(dir, rest.first().map(String::as_str))?;
+            store.limits = config.limits;
+            let listener = tokio::net::TcpListener::bind(config.listen).await.map_err(|e| e.to_string())?;
             println!(
                 "{}",
                 json!({"limits":store.limits, "listening":listener.local_addr().map_err(|e|e.to_string())?.to_string()})
             );
-            return axum::serve(listener, http::router(store)).await.map_err(|e| e.to_string());
+            let app = http::router(store, config.peers).into_make_service_with_connect_info::<SocketAddr>();
+            return axum::serve(listener, app).await.map_err(|e| e.to_string());
         }
         _ => return Err(HELP.into()),
     };

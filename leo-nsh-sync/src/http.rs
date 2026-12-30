@@ -1,8 +1,9 @@
+use crate::config::Peers;
 use crate::store::{Error, Result, Store};
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{DefaultBodyLimit, Path, Request, State},
+    extract::{ConnectInfo, DefaultBodyLimit, Path, Request, State},
     http::{HeaderMap, StatusCode, header},
     middleware::{Next, from_fn_with_state},
     response::{
@@ -16,6 +17,7 @@ use leo_sync_protocol::{Commit, Identity, ServerInfo, chunks, hash};
 use serde_json::json;
 use std::{
     convert::Infallible,
+    net::SocketAddr,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -79,7 +81,20 @@ async fn authorize_upload(State(app): State<App>, request: Request, next: Next) 
     Ok(next.run(request).await)
 }
 
-pub fn router(db: Store) -> Router {
+// Always use the actual TCP peer, never a client-supplied forwarding header.
+async fn restrict_source(
+    State(peers): State<Arc<Peers>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if !peers.allows(peer.ip()) {
+        return (StatusCode::FORBIDDEN, Json(json!({"error":"ip_not_allowed"}))).into_response();
+    }
+    next.run(request).await
+}
+
+pub fn router(db: Store, peers: Peers) -> Router {
     let limits = db.limits;
     let state = App { store: Arc::new(Mutex::new(db)), wake: watch::channel(()).0 };
     Router::new()
@@ -96,6 +111,7 @@ pub fn router(db: Store) -> Router {
         .route("/v1/revisions/{revision}", get(download))
         .route("/v1/groups/{revision}", get(group))
         .route("/v1/events", get(events))
+        .layer(from_fn_with_state(Arc::new(peers), restrict_source))
         .layer(axum::middleware::map_response(|mut r: Response| async move {
             r.headers_mut().insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
             r

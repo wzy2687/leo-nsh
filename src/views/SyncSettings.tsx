@@ -146,7 +146,7 @@ export function SyncSettings() {
           </View>
           <Text class={label}>Server address</Text>
           <View class="flex-row">
-            <Input testID="sync-server" value={server()} placeholder="https://sync.example.com" accessibilityLabel="Server address"
+            <Input testID="sync-server" value={server()} placeholder="https://sync.example.com or http://100.64.0.1:7816" accessibilityLabel="Server address"
               onChange={({ value }) => { invalidate(); server.set(value); }} class={field} />
           </View>
           <Text class={label}>Device token</Text>
