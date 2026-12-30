@@ -218,9 +218,19 @@ def continued_edit(server, client, temp):
             call(i)
         files[1].write_bytes(note("one\n", "renamed"))
         call(1)
+        # Keep only the common ancestor and the most recent offline edit.
+        # A fresh process on each attempt also exercises crash-safe persistence.
+        stop(proc)
+        for n in range(5):
+            files[0].write_bytes(note("one\ntwo\n" if n == 4 else f"one\ndraft {n}\n"))
+            if n % 2:
+                invoke(client, "scan", states[0])
+            else:
+                call(0, code=2)
+            assert snapshots(0) == 2, (n, snapshots(0))
+        proc, _ = start(server, data, addr)
         # The merge is committed, but a read-only file keeps it from being
         # installed, as an editor with unsaved input does.
-        files[0].write_bytes(note("one\ntwo\n"))
         files[0].chmod(stat.S_IREAD)
         assert call(0, code=1)["problems"] == {"notes.leo": "read-only local file"}
         files[0].chmod(stat.S_IREAD | stat.S_IWRITE)
@@ -241,7 +251,7 @@ def continued_edit(server, client, temp):
         call(1)
         assert snapshots(1) == 1, snapshots(1)
         assert files[0].read_bytes() == files[1].read_bytes()
-        print("Continued edit after a merged upload and snapshot cleanup passed.")
+        print("Offline cache bounds, reconnect, continued edits and snapshot cleanup passed.")
     finally:
         stop(proc)
 

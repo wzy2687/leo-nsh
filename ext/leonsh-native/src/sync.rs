@@ -452,6 +452,12 @@ impl Client {
 
     /// No HTTP here. Commit the entire directory scan or none of it.
     pub fn scan(&mut self) -> Result<()> {
+        self.scan_disk()?;
+        let _ = prune(&self.db);
+        Ok(())
+    }
+
+    fn scan_disk(&mut self) -> Result<()> {
         if !self.binding.enabled {
             return Err("sync disabled".into());
         }
@@ -501,8 +507,17 @@ impl Client {
         self.synchronize(token, None)
     }
 
-    fn synchronize(&mut self, token: &str, mut editor: Option<&mut desktop::Plan>) -> Result<Status> {
-        self.scan()?;
+    fn synchronize(&mut self, token: &str, editor: Option<&mut desktop::Plan>) -> Result<Status> {
+        self.scan_disk()?;
+        let result = self.transfer(token, editor);
+        // A committed scan creates snapshots even if fetching the manifest fails.
+        // Cleanup must neither mask the original error nor invalidate the journal.
+        let _ = prune(&self.db);
+        result?;
+        self.status()
+    }
+
+    fn transfer(&mut self, token: &str, mut editor: Option<&mut desktop::Plan>) -> Result<()> {
         if let Some(plan) = &editor {
             plan.cancel.check()?;
         }
@@ -514,7 +529,7 @@ impl Client {
         if manifest.limits != self.limits {
             self.limits = manifest.limits;
             self.save_config()?;
-            self.scan()?;
+            self.scan_disk()?;
         }
         self.cursor = manifest.files.iter().map(|r| r.revision).max().unwrap_or(0);
         let mut heads = index(manifest, &self.binding.scope)?;
@@ -547,9 +562,7 @@ impl Client {
             record.problem = result.err().map(|e| e.to_string());
             save(&self.db, &name, &record)?;
         }
-        // Housekeeping never fails a pass. The next one tries again.
-        let _ = prune(&self.db);
-        self.status()
+        Ok(())
     }
 
     /// Foreground development mode, opt-in only. Release the state lock
