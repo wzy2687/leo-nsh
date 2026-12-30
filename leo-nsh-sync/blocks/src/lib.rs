@@ -44,6 +44,43 @@ pub fn init(db: &Connection) -> rusqlite::Result<()> {
     )
 }
 
+/// Only clients discard full snapshots. Track the other byte ranges that can
+/// serve each chunk so eviction never needs to parse unrelated layouts.
+pub fn init_client(db: &Connection) -> rusqlite::Result<()> {
+    init(db)?;
+    if db.table_exists(None, "sync_chunk_refs")? {
+        return Ok(());
+    }
+    // This runs both on first open and inside the enable transaction. Populate
+    // the index once for existing clients. Triggers also cover writes by older
+    // binaries sharing this database. Repeated blocks need only one offset.
+    db.execute_batch(
+        "SAVEPOINT client_refs;
+        CREATE INDEX sync_by_source ON sync_chunks(scope,source) WHERE source IS NOT NULL;
+        CREATE TABLE sync_chunk_refs (
+            chunk TEXT NOT NULL, source TEXT NOT NULL, offset INTEGER NOT NULL,
+            PRIMARY KEY(chunk,source)
+        ) WITHOUT ROWID;
+        CREATE INDEX refs_by_source ON sync_chunk_refs(source);
+        INSERT OR IGNORE INTO sync_chunk_refs
+            SELECT json_extract(b.value, '$.digest'), l.digest,
+                   coalesce(sum(json_extract(b.value, '$.size')) OVER (
+                       PARTITION BY l.digest ORDER BY b.key ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0)
+            FROM sync_layouts l, json_each(l.layout) b WHERE l.scope='';
+        CREATE TRIGGER index_client_layout AFTER INSERT ON sync_layouts WHEN new.scope='' BEGIN
+            INSERT OR IGNORE INTO sync_chunk_refs
+                SELECT json_extract(b.value, '$.digest'), new.digest,
+                       coalesce(sum(json_extract(b.value, '$.size')) OVER (
+                           ORDER BY b.key ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0)
+                FROM json_each(new.layout) b;
+        END;
+        CREATE TRIGGER forget_client_layout AFTER DELETE ON sync_layouts WHEN old.scope='' BEGIN
+            DELETE FROM sync_chunk_refs WHERE source=old.digest;
+        END;
+        RELEASE client_refs;",
+    )
+}
+
 pub struct Cache<'a> {
     db: &'a Connection,
     scope: String,
@@ -102,22 +139,30 @@ impl<'a> Cache<'a> {
         Ok(())
     }
 
-    /// Call in the transaction that deletes a snapshot. Returns the blocks it
-    /// served, for `restore` to find in the snapshots that remain.
-    pub fn forget(&self, digest: &str) -> Result<Vec<String>> {
-        let mut served = self.db.prepare_cached("SELECT digest FROM sync_chunks WHERE scope=?1 AND source=?2")?;
-        let lost = served.query_map(params![self.scope, digest], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-        self.db.execute("DELETE FROM sync_chunks WHERE scope=?1 AND source=?2", params![self.scope, digest])?;
-        self.db.execute("DELETE FROM sync_layouts WHERE scope=?1 AND digest=?2", params![self.scope, digest])?;
-        Ok(lost)
-    }
-
-    /// Serve from a remaining snapshot the blocks that `forget` dropped.
-    pub fn restore(&self, digest: &str, lost: &std::collections::BTreeSet<String>) -> Result<()> {
-        match self.layout(digest)? {
-            Some(layout) if layout.iter().any(|b| lost.contains(&b.digest)) => self.point(digest, &layout),
-            _ => Ok(()),
+    /// Remove all obsolete layouts before selecting replacement sources, so a
+    /// shared block changes hands at most once per cleanup transaction.
+    pub fn forget(&self, unused: &[String]) -> Result<()> {
+        if !self.scope.is_empty() || self.db.is_autocommit() {
+            return Err(Error::Invalid("snapshot cleanup requires a client transaction"));
         }
+        let mut remove = self.db.prepare_cached("DELETE FROM sync_layouts WHERE scope='' AND digest=?1")?;
+        for digest in unused {
+            remove.execute([digest])?;
+        }
+        let mut drop_unique = self.db.prepare_cached(
+            "DELETE FROM sync_chunks WHERE scope='' AND source=?1
+             AND NOT EXISTS(SELECT 1 FROM sync_chunk_refs WHERE chunk=sync_chunks.digest)",
+        )?;
+        let mut reassign = self.db.prepare_cached(
+            "UPDATE sync_chunks SET (source,offset)=(
+                SELECT source,offset FROM sync_chunk_refs WHERE chunk=sync_chunks.digest LIMIT 1
+             ) WHERE scope='' AND source=?1",
+        )?;
+        for digest in unused {
+            drop_unique.execute([digest])?;
+            reassign.execute([digest])?;
+        }
+        Ok(())
     }
 
     pub fn missing(&self, ids: &[String]) -> Result<Vec<String>> {
@@ -267,28 +312,74 @@ mod tests {
     }
 
     #[test]
-    fn a_remaining_snapshot_serves_the_blocks_of_a_deleted_one() {
+    fn legacy_and_new_layouts_supply_shared_blocks_after_eviction() {
         let db = Connection::open_in_memory().unwrap();
         db.execute("CREATE TABLE snapshots (digest TEXT PRIMARY KEY,content BLOB NOT NULL)", []).unwrap();
         init(&db).unwrap();
+        assert!(!db.table_exists(None, "sync_chunk_refs").unwrap());
         let cache = Cache::client(&db);
-        let old = vec![7; chunks::MAX];
-        let mut new = old.clone();
-        new.extend_from_slice(b"appended");
-        let (first, second) = (hash(&old), hash(&new));
-        for (digest, bytes) in [(&first, &old), (&second, &new)] {
+        let add = |bytes: &[u8]| {
+            let digest = hash(bytes);
             db.execute("INSERT INTO snapshots VALUES (?1,?2)", params![digest, bytes]).unwrap();
-            cache.index(digest, bytes).unwrap();
-        }
-        let layout = cache.layout(&second).unwrap().unwrap();
-        let shared = layout[0].digest.clone();
-        let lost = cache.forget(&first).unwrap();
-        db.execute("DELETE FROM snapshots WHERE digest=?1", [&first]).unwrap();
-        assert_eq!(lost, [shared.clone()]);
+            let layout = cache.index(&digest, bytes).unwrap();
+            (digest, layout)
+        };
+        let shared = vec![7; chunks::MAX];
+        let (first, _) = add(&shared);
+        let mut old = vec![0; chunks::MAX];
+        old.extend_from_slice(&shared);
+        let (second, old_layout) = add(&old);
+        init_client(&db).unwrap();
+        init_client(&db).unwrap();
+        let evict = |ids: &[String]| {
+            let tx = db.unchecked_transaction().unwrap();
+            Cache::client(&tx).forget(ids).unwrap();
+            for id in ids {
+                tx.execute("DELETE FROM snapshots WHERE digest=?1", [id]).unwrap();
+            }
+            tx.commit().unwrap();
+        };
+        evict(std::slice::from_ref(&first));
         assert!(!cache.indexed(&first).unwrap());
-        assert_eq!(cache.missing(&[shared.clone()]).unwrap(), [shared.clone()]);
-        cache.restore(&second, &lost.into_iter().collect()).unwrap();
-        assert!(cache.missing(&[shared]).unwrap().is_empty());
-        assert_eq!(cache.assemble(&layout, &second, new.len()).unwrap(), new);
+        assert_eq!(cache.assemble(&old_layout, &second, old.len()).unwrap(), old);
+
+        let mut new = vec![8; chunks::MAX];
+        new.extend_from_slice(&shared);
+        new.extend_from_slice(&shared);
+        let (third, new_layout) = add(&new);
+        let (fourth, _) = add(&shared);
+        evict(&[second, fourth]);
+        assert_eq!(cache.assemble(&new_layout, &third, new.len()).unwrap(), new);
+        assert_eq!(cache.missing(&[old_layout[0].digest.clone()]).unwrap().len(), 1);
+        evict(&[third]);
+        for table in ["sync_chunk_refs", "sync_chunks", "sync_layouts"] {
+            let count: usize = db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0)).unwrap();
+            assert_eq!(count, 0);
+        }
+    }
+
+    #[test]
+    fn cleanup_uses_a_source_index_and_rolls_back_with_the_snapshot() {
+        let db = Connection::open_in_memory().unwrap();
+        init_client(&db).unwrap();
+        let plan: String = db
+            .query_row(
+                "EXPLAIN QUERY PLAN SELECT digest FROM sync_chunks WHERE scope='' AND source=?1",
+                ["snapshot"],
+                |r| r.get(3),
+            )
+            .unwrap();
+        assert!(plan.contains("sync_by_source"), "{plan}");
+        let digest = hash(b"one");
+        let cache = Cache::client(&db);
+        cache.index(&digest, b"one").unwrap();
+        assert!(cache.forget(std::slice::from_ref(&digest)).is_err());
+        let tx = db.unchecked_transaction().unwrap();
+        let pending = Cache::client(&tx);
+        pending.forget(std::slice::from_ref(&digest)).unwrap();
+        assert!(!pending.indexed(&digest).unwrap());
+        tx.rollback().unwrap();
+        assert!(cache.indexed(&digest).unwrap());
+        assert!(cache.missing(&[digest]).unwrap().is_empty());
     }
 }

@@ -117,7 +117,8 @@ impl Record {
             if revision.digest == before {
                 self.base = Some(revision);
             } else if let Some(digest) = before.filter(|_| merged) {
-                let size = db.query_row("SELECT length(content) FROM snapshots WHERE digest=?1", [&digest], |r| r.get(0))?;
+                let size =
+                    db.query_row("SELECT length(content) FROM snapshots WHERE digest=?1", [&digest], |r| r.get(0))?;
                 self.base = Some(Revision { digest: Some(digest), size, ..revision });
             }
         }
@@ -200,10 +201,11 @@ fn paths(db: &Connection) -> Result<BTreeSet<String>> {
 /// Snapshots are a local cache. Keep the ones a record still names: its merge
 /// base, the scanned file and both sides of a journaled transfer. Every save
 /// otherwise leaves one more full copy of the file in the state directory.
-fn prune(db: &Connection) -> Result<()> {
+fn unused_snapshots(db: &Connection) -> Result<Vec<String>> {
     let mut keep = BTreeSet::new();
-    for path in paths(db)? {
-        let record = load(db, &path)?;
+    let mut records = db.prepare("SELECT state FROM files")?;
+    for json in records.query_map([], |row| row.get::<_, String>(0))? {
+        let record: Record = serde_json::from_str(&json?)?;
         keep.extend(record.base.and_then(|b| b.digest));
         keep.extend(record.local);
         match record.pending {
@@ -214,23 +216,30 @@ fn prune(db: &Connection) -> Result<()> {
             None => {}
         }
     }
-    let stored: Vec<String> = {
-        let mut q = db.prepare("SELECT digest FROM snapshots")?;
-        q.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
-    };
-    let (kept, unused): (Vec<_>, Vec<_>) = stored.iter().partition(|d| keep.contains(*d));
+    // Only scan the keys. Don't load snapshot contents or retained block layouts.
+    let mut unused = Vec::new();
+    let mut keys = db.prepare("SELECT digest FROM snapshots")?;
+    for key in keys.query_map([], |row| row.get::<_, String>(0))? {
+        let digest = key?;
+        if !keep.contains(&digest) {
+            unused.push(digest);
+        }
+    }
+    Ok(unused)
+}
+
+fn prune(db: &Connection) -> Result<()> {
+    let unused = unused_snapshots(db)?;
     if unused.is_empty() {
         return Ok(());
     }
     let tx = db.unchecked_transaction()?;
-    let cache = Cache::client(&tx);
-    let mut lost = BTreeSet::new();
-    for digest in unused {
-        lost.extend(cache.forget(digest)?);
-        tx.execute("DELETE FROM snapshots WHERE digest=?1", [digest])?;
-    }
-    for digest in kept {
-        cache.restore(digest, &lost)?;
+    Cache::client(&tx).forget(&unused)?;
+    {
+        let mut delete = tx.prepare("DELETE FROM snapshots WHERE digest=?1")?;
+        for digest in unused {
+            delete.execute([digest])?;
+        }
     }
     tx.commit()?;
     // SQLite reuses freed pages but does not return them. Compact once most of
@@ -399,7 +408,7 @@ impl Client {
             CREATE TABLE files (path TEXT PRIMARY KEY, state TEXT NOT NULL);
             CREATE INDEX by_identity ON files(json_extract(state,'$.base.file_id'));",
         )?;
-        leo_sync_blocks::init(&db)?;
+        leo_sync_blocks::init_client(&db)?;
         let config = SavedConfig { binding: binding.clone(), limits };
         db.execute("INSERT INTO binding VALUES(1,?1)", [serde_json::to_string(&config)?])?;
         db.execute_batch("COMMIT;")?;
@@ -413,7 +422,7 @@ impl Client {
         }
         let guard = lock(state)?;
         let db = Connection::open(path)?;
-        leo_sync_blocks::init(&db)?;
+        leo_sync_blocks::init_client(&db)?;
         let json: String = db.query_row("SELECT config FROM binding WHERE id=1", [], |r| r.get(0))?;
         let SavedConfig { binding, limits } = serde_json::from_str(&json)?;
         limits.validate()?;

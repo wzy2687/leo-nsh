@@ -143,7 +143,8 @@ def check(server, client, folder):
             for path in [db / "sync.db", *(s / "client.db" for s in states)]:
                 conn = sqlite3.connect(path)
                 try:
-                    conn.executescript("DROP TABLE sync_chunks; DROP TABLE sync_layouts;")
+                    conn.executescript("DROP TABLE sync_chunks; DROP TABLE sync_layouts; "
+                                       "DROP TABLE IF EXISTS sync_chunk_refs;")
                 finally:
                     conn.close()
             proc, _ = start(server, db, proxy.addr)

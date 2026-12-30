@@ -283,7 +283,7 @@ fn installation_resumes_from_either_side_of_atomic_replace() {
         CREATE TABLE snapshots(digest TEXT PRIMARY KEY,content BLOB);",
     )
     .unwrap();
-    leo_sync_blocks::init(&db).unwrap();
+    leo_sync_blocks::init_client(&db).unwrap();
     let device_id = Uuid::new_v4();
     let server = "http://127.0.0.1:1";
     let client = Client {
@@ -364,7 +364,7 @@ fn journal() -> Connection {
         CREATE TABLE snapshots(digest TEXT PRIMARY KEY,content BLOB);",
     )
     .unwrap();
-    leo_sync_blocks::init(&db).unwrap();
+    leo_sync_blocks::init_client(&db).unwrap();
     db
 }
 
@@ -436,10 +436,7 @@ fn snapshots_no_record_names_are_dropped_and_shared_blocks_stay_readable() {
     let record =
         Record { base: Some(revision(7, &versions[0])), local: digest(1), pending: Some(pending), ..Record::default() };
     save(&db, "x.leo", &record).unwrap();
-    let commit = Commit {
-        digest: digest(4),
-        ..Commit::new(Uuid::new_v4(), "y.leo".into(), 0, None)
-    };
+    let commit = Commit { digest: digest(4), ..Commit::new(Uuid::new_v4(), "y.leo".into(), 0, None) };
     let sending = Transfer::Sending { before: None, commit, merged: false };
     save(&db, "y.leo", &Record { pending: Some(sending), ..Record::default() }).unwrap();
     prune(&db).unwrap();
