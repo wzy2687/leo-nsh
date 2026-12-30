@@ -337,6 +337,8 @@ python scripts/package.py
 
 Use [scripts/package.py](scripts/package.py) for desktop releases. Pass `--nsh path/to/nsh` if needed. It stages the editor, CLI, Skill template, setup guide, examples and license notices under a fresh `target/desktop-*` directory and rebuilds the Windows or Linux archive. The macOS app is ad hoc signed for local use.
 
+The desktop bundle includes the sync server guide, command reference and `to_md.js` for offline reading. Links to source files open the matching GitHub revision, or `main` when packaging from a source archive. Run `python tests/package_docs.py` to check the staged guides and links for all three desktop platforms without building a release.
+
 The app embeds the offline assets in [preview/dist](preview/dist). Only maintainers changing the browser renderer or its dependencies need Node.js. Run the following commands and commit the updated assets together with the source.
 
 ```sh
