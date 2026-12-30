@@ -50,7 +50,72 @@ def stop(process):
     if process.poll() is None:
         process.terminate()
         process.wait(timeout=10)
-    process.stdout.close()
+    if process.stdout:
+        process.stdout.close()
+
+
+def watch_reconnect(server, client, temp):
+    """Two offline edits must converge without a manual sync after the restart."""
+    data = temp / "restart-db"
+    ws = invoke(server, "init", data, "reconnect")["workspace_id"]
+    keys = [invoke(server, "register", data, ws, n)["token"] for n in ("a", "b")]
+    roots = [temp / f"work-{i}" for i in range(2)]
+    states = [temp / f"journal-{i}" for i in range(2)]
+    for path in roots + states:
+        path.mkdir()
+    files = [root / "project.leo" for root in roots]
+    files[0].write_bytes(document("first", text="one\ntwo\nthree\n"))
+    proc, addr = start(server, data, "127.0.0.1:0")
+    watchers = []
+    reports = [state / "watch.log" for state in states]
+    errors = [state / "watch-errors.log" for state in states]
+
+    def wait_for(condition, message):
+        until = time.monotonic() + 20
+        while not condition():
+            assert all(w.poll() is None for w in watchers)
+            assert time.monotonic() < until, message
+            time.sleep(0.1)
+
+    try:
+        for i in range(2):
+            invoke(client, "enable", states[i], roots[i], f"http://{addr}", ws, token=keys[i])
+            invoke(client, "sync", states[i], token=keys[i])
+            with reports[i].open("wb") as report, errors[i].open("wb") as log:
+                watchers.append(subprocess.Popen(
+                    [client, "watch", states[i]], env=dict(os.environ, LEO_SYNC_TOKEN=keys[i]),
+                    stdout=report, stderr=log,
+                ))
+        wait_for(lambda: all(p.stat().st_size for p in reports), "watchers did not connect")
+        assert files[0].read_bytes() == files[1].read_bytes()
+        stop(proc)
+        # Both devices make the same middle edit, a different neighbouring
+        # edit and an independent append to the same parent.
+        ids = [str(uuid.uuid4()) for _ in roots]
+        for i, text in enumerate(("A\nshared\nthree\n", "one\nshared\nB\n")):
+            files[i].write_bytes(document("first", ids[i], text=text))
+        wait_for(lambda: all(p.stat().st_size for p in errors), "watchers did not observe the outage")
+        proc, bound = start(server, data, addr)
+        assert bound == addr
+        wait_for(lambda: files[0].read_bytes() == files[1].read_bytes(), "watchers did not converge")
+        doc = ET.parse(files[0])
+        assert doc.findtext("./tnodes/t[@tx='root']") == "A\nshared\nB\n"
+        children = [v.get("t") for v in doc.findall("./vnodes/v/v")]
+        assert children[0] == "first" and sorted(children[1:]) == sorted(ids)
+        for watcher in watchers:
+            stop(watcher)
+        watchers.clear()
+        # Replay any interrupted installation and check that neither device
+        # duplicates a node or creates another revision on the next pass.
+        for i in range(2):
+            assert not invoke(client, "sync", states[i], token=keys[i])["pending"]
+        versions = invoke(client, "history", states[0], "project.leo", token=keys[0])["versions"]
+        assert len(versions) == 3
+        print("Both watchers reconnected, merging shared lines and UUID siblings exactly once.")
+    finally:
+        for watcher in watchers:
+            stop(watcher)
+        stop(proc)
 
 
 def lost_reply(server, client, data, address, temp, grouped=False):
@@ -331,3 +396,4 @@ if __name__ == "__main__":
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="leo-sync-test-") as work:
         check(args.server.resolve(), args.client.resolve(), Path(work))
+        watch_reconnect(args.server.resolve(), args.client.resolve(), Path(work))

@@ -67,6 +67,8 @@ test("editors refresh clean files, keep drafts, resolve a field conflict and dis
   await b.waitUntil(() => b.value("id:body-editor") === a.value("id:body-editor"), wait);
   await b.waitUntil(() => b.texts().some(t => t.includes("draft (local ")), wait);
   await a.waitUntil(() => a.texts().some(t => t.includes("draft (local ")), wait);
+  // The follow-up sync for Keep Both can still own the journal when A sees the copy.
+  await b.waitUntil(() => b.enabled("id:history-draft.leo"), wait);
   await b.press("id:history-draft.leo");
   await b.waitFor("id:version-4", wait);
   await b.press("id:version-4");
