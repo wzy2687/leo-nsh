@@ -847,6 +847,7 @@ export function SettingsWindow() {
     <Window
       id="settings"
       title="Settings"
+      kind="dialog"
       parent="main"
       open={store.settingsOpen()}
       onOpenChange={({ open }) => {
@@ -856,8 +857,8 @@ export function SettingsWindow() {
       }}
       defaultSize={{ width: 780, height: 620 }}
       minSize={{ width: 600, height: 380 }}
-      minimizable={false}
-      maximizable={false}
+      // Escape cancels shortcut recording without closing Settings.
+      closeOnEscape={false}
       restoreBounds
     >
       <View class="flex-1 flex-row bg-background">
